@@ -1,8 +1,10 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <string_view>
 
 namespace kinet::vm {
@@ -11,8 +13,13 @@ namespace kinet::vm {
 // Старшие 2 бита байта 23 кодируют режим:
 //   00 = SSO (до 23 байт в bytes[0..22], длина в младших 6 битах байта 23)
 //   01 = Static (.rodata в ConstantPool, 0 аллокаций, FREE = no-op)
-//   10 = Owned Heap (malloc-буфер, освобождается при StrFree)
+//   10 = Owned Heap (CoW буфер с atomic refCount перед строковыми байтами)
 struct alignas(8) StringFrame {
+    struct alignas(8) RefHeader {
+        std::atomic<uint32_t> refCount;
+        uint32_t reserved;
+    };
+
     static constexpr uint8_t kTagMask   = 0xC0u;
     static constexpr uint8_t kLenMask   = 0x3Fu;
     static constexpr uint8_t kTagSso    = 0x00u;
@@ -45,11 +52,14 @@ struct alignas(8) StringFrame {
         }
 
         const uint64_t len = sv.size();
-        auto* buf = static_cast<char*>(std::malloc(len));
-        if (buf) {
-            std::memcpy(buf, sv.data(), len);
+        auto* raw = static_cast<RefHeader*>(std::malloc(sizeof(RefHeader) + len));
+        char* dataPtr = nullptr;
+        if (raw) {
+            new (raw) RefHeader{1u, 0u};
+            dataPtr = reinterpret_cast<char*>(raw + 1);
+            std::memcpy(dataPtr, sv.data(), len);
         }
-        std::memcpy(f.bytes, &buf, sizeof(buf));
+        std::memcpy(f.bytes, &dataPtr, sizeof(dataPtr));
         std::memcpy(f.bytes + 8, &len, sizeof(len));
         f.bytes[23] = kTagOwned;
         return f;
@@ -81,12 +91,15 @@ struct alignas(8) StringFrame {
         }
 
         const uint64_t len = total;
-        auto* buf = static_cast<char*>(std::malloc(len));
-        if (buf) {
-            if (!sa.empty()) std::memcpy(buf, sa.data(), sa.size());
-            if (!sb.empty()) std::memcpy(buf + sa.size(), sb.data(), sb.size());
+        auto* raw = static_cast<RefHeader*>(std::malloc(sizeof(RefHeader) + len));
+        char* dataPtr = nullptr;
+        if (raw) {
+            new (raw) RefHeader{1u, 0u};
+            dataPtr = reinterpret_cast<char*>(raw + 1);
+            if (!sa.empty()) std::memcpy(dataPtr, sa.data(), sa.size());
+            if (!sb.empty()) std::memcpy(dataPtr + sa.size(), sb.data(), sb.size());
         }
-        std::memcpy(f.bytes, &buf, sizeof(buf));
+        std::memcpy(f.bytes, &dataPtr, sizeof(dataPtr));
         std::memcpy(f.bytes + 8, &len, sizeof(len));
         f.bytes[23] = kTagOwned;
         return f;
@@ -96,14 +109,25 @@ struct alignas(8) StringFrame {
         if (tag() != kTagOwned) {
             return *this; // SSO и Static копируются побайтово за 3 регистра без malloc
         }
-        return makeFromView(view());
+        char* ptr = nullptr;
+        std::memcpy(&ptr, bytes, sizeof(ptr));
+        if (ptr) {
+            auto* hdr = reinterpret_cast<RefHeader*>(ptr) - 1;
+            hdr->refCount.fetch_add(1u, std::memory_order_relaxed);
+        }
+        return *this;
     }
 
     void destroy() noexcept {
         if (tag() == kTagOwned) {
             char* ptr = nullptr;
             std::memcpy(&ptr, bytes, sizeof(ptr));
-            std::free(ptr);
+            if (ptr) {
+                auto* hdr = reinterpret_cast<RefHeader*>(ptr) - 1;
+                if (hdr->refCount.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+                    std::free(hdr);
+                }
+            }
         }
         std::memset(bytes, 0, sizeof(bytes));
     }

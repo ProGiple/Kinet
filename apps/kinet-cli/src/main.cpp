@@ -2,6 +2,7 @@
 #include "kinet/frontend/Lexer.hpp"
 #include "kinet/frontend/Parser.hpp"
 #include "kinet/ir/Compiler.hpp"
+#include "kinet/ir/Optimizer.hpp"
 #include "kinet/ir/Serializer.hpp"
 #include "kinet/sema/TypeChecker.hpp"
 #include "kinet/vm/MarkProcessorBridge.hpp"
@@ -4138,6 +4139,260 @@ class PolyReflectApp {
         "x:1:true",
         "foo:1:true"
     });
+
+    t.expectVmOutput("145. Ergonomics 6.2: Cascade operator '..' (fields, compound, flow calls, zero-arg, new, scoped, ranges)", R"kn(
+*no-gc
+class Box {
+    public field val: int = 0;
+    public field tag: string = "init";
+
+    add (int) {
+        -arg d: int;
+        val += d;
+        return val;
+    }
+
+    bump {
+        val += 1;
+    }
+}
+
+*no-gc
+class CascadeDemo {
+    main {
+        scoped b: Box = new Box ..val = 10 ..val += 5 ..tag = "ok" ..add <- 7 ..bump;
+        Console.log <- b.val;
+        Console.log <- b.tag;
+
+        sum: int = 0;
+        for i in 0..4 {
+            sum += i;
+        }
+        Console.log <- sum;
+
+        w: string = when 5 {
+            1..10 => "in-range";
+            other => "out";
+        };
+        Console.log <- w;
+    }
+}
+)kn", "CascadeDemo::main", {"23", "ok", "10", "in-range"});
+
+    t.expectVmOutput("146. Ergonomics 6.2: Cascade '..' on CompileClassBuilder + right-associative '<-' without parens", R"kn(
+*applicate <- Application.CLASS
+public mark AutoCounter {}
+
+public mark-processor AutoCounterProcessor {
+    compileExecute {
+        -arg mk: AutoCounter;
+        -arg cls: CompileClass;
+
+        (cls.fieldBuilder
+            ..setName <- "count"
+            ..setType <- classOf(int)
+            ..setAccess <- Access.PUBLIC).build.register;
+
+        (cls.methodBuilder
+            ..setName <- "inc"
+            ..setAccess <- Access.PUBLIC
+            ..setNoGc <- true
+            ..body <- ([] => {
+                this.count += 1;
+                return this.count;
+            })).build.register;
+    }
+}
+
+*auto-counter
+class CounterModel {}
+
+class CascadeMetaDemo {
+    fmt (string) {
+        -arg x: int;
+        return "val=" + x;
+    }
+
+    main {
+        m: CounterModel = new CounterModel;
+        Console.log <- fmt <- m.inc;
+        Console.log <- fmt <- m.inc;
+    }
+}
+)kn", "CascadeMetaDemo::main", {"val=1", "val=2"});
+
+    t.expectVmOutput("147. Ergonomics 6.2: Flow-sensitive '!= null' and '== null' narrowing (if, &&, early return, else)", R"kn(
+class Node {
+    public field label: string = "";
+    constructor { -arg l: string; label = l; }
+}
+
+class NullNarrowDemo {
+    pick (string) {
+        -arg a: Node?;
+        -arg b: Node?;
+        if a != null && b != null {
+            return a.label + "+" + b.label;
+        }
+        if a == null {
+            return "a-null";
+        } else {
+            return "only-a:" + a.label;
+        }
+    }
+
+    early (string) {
+        -arg x: Node?;
+        if x == null {
+            return "none";
+        }
+        return x.label;
+    }
+
+    main {
+        n1: Node = new Node <- "L";
+        n2: Node = new Node <- "R";
+        Console.log <- pick <- n1, n2;
+        Console.log <- pick <- n1, null;
+        Console.log <- pick <- null, n2;
+        Console.log <- early <- null;
+        Console.log <- early <- n1;
+    }
+}
+)kn", "NullNarrowDemo::main", {"L+R", "only-a:L", "a-null", "none", "L"});
+
+    t.expectSema("147b. Sema 6.2: Nullable access without null check still rejected", R"kn(
+class Box {
+    public field v: int = 1;
+}
+class BadNull {
+    main {
+        b: Box? = null;
+        Console.log <- b.v;
+    }
+}
+)kn", true);
+
+    t.expectVmOutput("148. Ergonomics 6.2: Immutable handle types (Class/RuntimeField) pass to normal '-arg' without 'link'", R"kn(
+class Item {
+    public field price: int = 10;
+}
+
+class HandleArgDemo {
+    describe (string) {
+        -arg rt: ReflectTarget;
+        return rt.name;
+    }
+
+    main {
+        c: Class = classOf(Item);
+        Console.log <- describe <- c;
+        f: RuntimeField? = c.getField <- "price";
+        if f != null {
+            Console.log <- describe <- f;
+        }
+    }
+}
+)kn", "HandleArgDemo::main", {"Item", "price"});
+
+    t.expectVmOutput("149. Stdlib 6.2: Functional.kn (*no-gc lambda-contracts Action/Predicate/UnaryOp/BinaryOp/Consumer/Supplier)", R"kn(
+*no-gc
+class FunctionalDemo {
+    runAction {
+        -arg act: Action;
+        act.run;
+    }
+
+    filterCheck (bool) {
+        -arg v: int;
+        -arg pred: IntPredicate;
+        return pred.test <- v;
+    }
+
+    mapAndFold (int) {
+        -arg a: int;
+        -arg b: int;
+        -arg unary: IntUnaryOp;
+        -arg bin: IntBinaryOp;
+        return bin.apply <- (unary.apply <- a), (unary.apply <- b);
+    }
+
+    consumeStr {
+        -arg sup: StringSupplier;
+        -arg con: StringConsumer;
+        con.accept <- sup.get;
+    }
+
+    main {
+        runAction <- ([] => { Console.log <- "action-ok"; });
+        Console.log <- filterCheck <- 12, ([x] => x > 10);
+        Console.log <- mapAndFold <- 3, 4, ([x] => x * 2), ([l, r] => l + r);
+        consumeStr <- ([] => "hello-functional"), ([s] => { Console.log <- s; });
+    }
+}
+)kn", "FunctionalDemo::main", {"action-ok", "true", "14", "hello-functional"});
+
+    t.expectVmOutput("150. Perf 6.2: CoW refcounted heap strings (>23B) across fields, arrays, concat & self-assign with 0 leaks", R"kn(
+*no-gc
+class StrBox {
+    public field text: string = "";
+}
+
+*no-gc
+class CowStringDemo {
+    main {
+        prefix: string = "very-long-prefix-exceeding-23-bytes-";
+        full: string = prefix + "suffix-payload";
+        scoped box: StrBox = new StrBox ..text = full;
+        box.text = box.text;
+        copyStr: string = box.text;
+        arr: string[] = [copyStr, full + "-v2"];
+        Console.log <- box.text;
+        Console.log <- arr[0];
+        Console.log <- arr[1];
+    }
+}
+)kn", "CowStringDemo::main", {
+        "very-long-prefix-exceeding-23-bytes-suffix-payload",
+        "very-long-prefix-exceeding-23-bytes-suffix-payload",
+        "very-long-prefix-exceeding-23-bytes-suffix-payload-v2"
+    });
+
+    {
+        BytecodeModule optMod;
+        FunctionChunk fn;
+        fn.name = "Opt::main";
+        fn.maxRegs = 4;
+        fn.code = {
+            encodeAsBx(OpCode::LoadI16, 1, 42),        // 0: r1 = 42
+            encodeAsBx(OpCode::Jmp, 0, 2),             // 1: jmp -> 4 (jumps over dead code)
+            encodeAsBx(OpCode::LoadI16, 1, 99),        // 2: dead!
+            encodeAsBx(OpCode::LoadI16, 1, 100),       // 3: dead!
+            encodeAsBx(OpCode::Jmp, 0, 1),             // 4: jmp -> 6 (threaded target)
+            encodeAsBx(OpCode::LoadI16, 1, 77),        // 5: dead!
+            encodeABC(OpCode::PrintI64, 1),            // 6: print r1
+            encodeABC(OpCode::Ret, 0, 0),              // 7: ret
+            encodeAsBx(OpCode::LoadI16, 1, 123)        // 8: dead after Ret!
+        };
+        fn.lines = std::vector<uint32_t>(fn.code.size(), 1u);
+        optMod.functions.push_back(std::move(fn));
+        optMod.funcIndex.emplace("Opt::main", 0);
+
+        const OptimizationStats stats = BytecodeOptimizer::optimize(optMod);
+        std::string vErr;
+        const bool valid = VirtualMachine::validateModule(optMod, vErr);
+        VirtualMachine vm;
+        const VmResult res = vm.execute(optMod, "Opt::main");
+        const bool ok = valid && res.ok &&
+                        stats.threadedJumps > 0 &&
+                        stats.removedDeadCode > 0 &&
+                        res.output.size() == 1 && res.output[0] == "42" &&
+                        res.liveOwnedAfterRun == 0;
+        t.expectBool("151. Opt 6.2: BytecodeOptimizer jump-threading & dead-code elimination", ok,
+                     ok ? ("threaded=" + std::to_string(stats.threadedJumps) +
+                           ", dead=" + std::to_string(stats.removedDeadCode))
+                        : (vErr.empty() ? res.error : vErr));
+    }
 
     return t.summary();
 }

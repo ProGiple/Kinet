@@ -666,6 +666,24 @@ inline frontend::ExprPtr cloneExpr(const frontend::Expr* src,
             return frontend::makeExpr(src->span, frontend::ExceptionalWrapExpr{
                 .inner = cloneExpr(node.inner.get(), tpl, semaCtx, st)
             });
+        } else if constexpr (std::is_same_v<T, frontend::CascadeExpr>) {
+            std::vector<frontend::CallArg> clonedArgs;
+            clonedArgs.reserve(node.args.size());
+            for (const auto& a : node.args) {
+                clonedArgs.push_back(frontend::CallArg{
+                    .name = a.name,
+                    .value = cloneExpr(a.value.get(), tpl, semaCtx, st),
+                    .span = a.span
+                });
+            }
+            return frontend::makeExpr(src->span, frontend::CascadeExpr{
+                .target = cloneExpr(node.target.get(), tpl, semaCtx, st),
+                .member = node.member,
+                .assignOp = node.assignOp,
+                .assignRhs = cloneExpr(node.assignRhs.get(), tpl, semaCtx, st),
+                .hasFlowArgs = node.hasFlowArgs,
+                .args = std::move(clonedArgs)
+            });
         } else {
             return frontend::makeExpr(src->span, frontend::LiteralExpr{
                 .kind = frontend::TokenKind::KwNull, .value = "null"
@@ -2569,6 +2587,10 @@ inline void attachNativeMarkProcessors(sema::TypeChecker& checker) {
         }
 
         auto mod = std::make_shared<ir::BytecodeModule>(std::move(compiled.module));
+        std::string validErr;
+        if (!VirtualMachine::validateModule(*mod, validErr)) {
+            return;
+        }
         auto sharedVm = std::make_shared<VirtualMachine>();
 
         for (const frontend::Program* prog : programs) {
@@ -2596,6 +2618,7 @@ inline void attachNativeMarkProcessors(sema::TypeChecker& checker) {
                             });
 
                             VmConfig cfg;
+                            cfg.skipValidation = true;
                             cfg.initRegs = [rootH](VmHeap&, const ir::BytecodeModule&, uint64_t* regs) {
                                 regs[1] = rootH;
                             };
@@ -2661,6 +2684,7 @@ inline void attachNativeMarkProcessors(sema::TypeChecker& checker) {
                         });
 
                         VmConfig cfg;
+                        cfg.skipValidation = true;
                         cfg.initRegs = [&mctx, markClassName, isBatch, rootH](VmHeap& heap, const ir::BytecodeModule& m, uint64_t* regs) {
                             if (!mctx.sema) return;
                             if (isBatch) {

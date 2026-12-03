@@ -2907,6 +2907,11 @@ uint8_t Compiler::compileLambdaExpr(const frontend::LambdaExpr& expr, uint8_t ds
                 [&](const frontend::CopyExpr& c) { selfE(selfE, c.operand.get()); },
                 [&](const frontend::FunExpr& f) { selfE(selfE, f.target.get()); },
                 [&](const frontend::ExceptionalWrapExpr& ew) { selfE(selfE, ew.inner.get()); },
+                [&](const frontend::CascadeExpr& cas) {
+                    selfE(selfE, cas.target.get());
+                    selfE(selfE, cas.assignRhs.get());
+                    for (const auto& a : cas.args) selfE(selfE, a.value.get());
+                },
                 [&](const frontend::RangeExpr& r) { selfE(selfE, r.start.get()); selfE(selfE, r.end.get()); },
                 [&](const frontend::WhenExpr& w) {
                     selfE(selfE, w.subject.get());
@@ -3666,6 +3671,7 @@ uint8_t Compiler::compileExpr(const frontend::Expr& expr,
         [&](const frontend::CopyExpr& e)            { return compileCopyExpr(e, dst, allocOwned, expr.span); },
         [&](const frontend::LambdaExpr& e)          { return compileLambdaExpr(e, dst, allocOwned, expr.span); },
         [&](const frontend::ExceptionalWrapExpr& e) { return compileExceptionalWrap(e, dst, expectedType, expr.span); },
+        [&](const frontend::CascadeExpr& e)         { return compileCascade(expr, e, dst, t, allocOwned, expr.span); },
         [&](const frontend::BuiltinOpExpr& e) {
             if (e.opName == "sizeOf") {
                 if (auto cit = sema_->constIntValues.find(&expr); cit != sema_->constIntValues.end()) {
@@ -4394,55 +4400,83 @@ uint8_t Compiler::compileCall(const frontend::CallExpr& expr,
                             !sig->isClassManage &&
                             !(sig->decl && (sig->decl->isConstructor || sig->decl->isDestructor)) &&
                             !sig->overrideQualifier.has_value();
-    auto fit = sigToFuncIdx_.find(sig);
+
+    std::optional<uint8_t> recvReg;
+    const uint8_t savedRecv = regTop_;
+    if (!sig->isClassManage) {
+        const frontend::Expr* target = expr.callee.get();
+        if (const auto* fun = std::get_if<frontend::FunExpr>(&target->node)) target = fun->target.get();
+        if (const auto* uni = std::get_if<frontend::UnifierExpr>(&target->node)) target = uni->target.get();
+        if (const auto* mem = std::get_if<frontend::MemberExpr>(&target->node)) {
+            recvReg = compileExpr(*mem->object);
+        } else if (hasThisReg_) {
+            recvReg = 0;
+        }
+    }
+    const uint8_t res = compileMethodCallWithRecv(*sig, recvReg, expr.args, expr.callee.get(), dst, span, useVirtual, packVararg);
+    regTop_ = savedRecv;
+    return res;
+}
+
+uint8_t Compiler::compileMethodCallWithRecv(const sema::MethodSig& sig,
+                                            std::optional<uint8_t> receiverReg,
+                                            const std::vector<frontend::CallArg>& args,
+                                            const frontend::Expr* callSite,
+                                            uint8_t dst,
+                                            core::Span span,
+                                            bool useVirtual,
+                                            bool packVararg) {
+    auto fit = sigToFuncIdx_.find(&sig);
     if (!useVirtual && fit == sigToFuncIdx_.end()) {
-        reportError("Method '" + std::string(sig->name) + "' has no compiled body", span);
+        reportError("Method '" + std::string(sig.name) + "' has no compiled body", span);
         return dst;
     }
 
-    std::vector<const frontend::Expr*> ordered(sig->params.size(), nullptr);
-    std::vector<std::string_view> providedLocalNames(sig->params.size());
-    if (packVararg && !sig->params.empty()) {
-        const size_t fixedCount = sig->params.size() - 1;
-        for (size_t i = 0; i < fixedCount && i < expr.args.size(); ++i) {
-            if (!isDefaultPlaceholder(*expr.args[i].value)) {
-                ordered[i] = expr.args[i].value.get();
+    std::vector<const frontend::Expr*> ordered(sig.params.size(), nullptr);
+    std::vector<std::string_view> providedLocalNames(sig.params.size());
+    if (packVararg && !sig.params.empty()) {
+        const size_t fixedCount = sig.params.size() - 1;
+        for (size_t i = 0; i < fixedCount && i < args.size(); ++i) {
+            if (!isDefaultPlaceholder(*args[i].value)) {
+                ordered[i] = args[i].value.get();
             }
         }
     } else {
         size_t posCursor = 0;
-        for (size_t i = 0; i < expr.args.size(); ++i) {
-            size_t pIdx = sig->params.size();
-            if (expr.args[i].name) {
-                for (size_t p = 0; p < sig->params.size(); ++p) {
-                    if (sig->params[p].name == *expr.args[i].name) { pIdx = p; break; }
+        for (size_t i = 0; i < args.size(); ++i) {
+            size_t pIdx = sig.params.size();
+            if (args[i].name) {
+                for (size_t p = 0; p < sig.params.size(); ++p) {
+                    if (sig.params[p].name == *args[i].name) { pIdx = p; break; }
                 }
             } else {
-                while (posCursor < sig->params.size() && sig->params[posCursor].isProvided) ++posCursor;
+                while (posCursor < sig.params.size() && sig.params[posCursor].isProvided) ++posCursor;
                 pIdx = posCursor++;
             }
-            if (pIdx < ordered.size() && !isDefaultPlaceholder(*expr.args[i].value)) {
-                ordered[pIdx] = expr.args[i].value.get();
+            if (pIdx < ordered.size() && !isDefaultPlaceholder(*args[i].value)) {
+                ordered[pIdx] = args[i].value.get();
             }
         }
     }
-    if (auto pbit = sema_->providedBindings.find(expr.callee.get()); pbit != sema_->providedBindings.end()) {
-        for (const auto& pb : pbit->second) {
-            for (size_t p = 0; p < sig->params.size(); ++p) {
-                if (sig->params[p].isProvided && sig->params[p].name == pb.paramName) {
-                    if (pb.provideExpr) ordered[p] = pb.provideExpr;
-                    else providedLocalNames[p] = pb.localName;
-                    break;
+    if (callSite) {
+        if (auto pbit = sema_->providedBindings.find(callSite); pbit != sema_->providedBindings.end()) {
+            for (const auto& pb : pbit->second) {
+                for (size_t p = 0; p < sig.params.size(); ++p) {
+                    if (sig.params[p].isProvided && sig.params[p].name == pb.paramName) {
+                        if (pb.provideExpr) ordered[p] = pb.provideExpr;
+                        else providedLocalNames[p] = pb.localName;
+                        break;
+                    }
                 }
             }
         }
     }
 
     const uint8_t savedTop = regTop_;
-    const bool needsThis = !sig->isClassManage;
-    const uint8_t retSlots = slotWidth(sig->returnType);
+    const bool needsThis = !sig.isClassManage;
+    const uint8_t retSlots = slotWidth(sig.returnType);
     uint8_t paramSlots = needsThis ? 1 : 0;
-    for (const auto& p : sig->params) {
+    for (const auto& p : sig.params) {
         paramSlots = static_cast<uint8_t>(paramSlots + slotWidth(p.type));
     }
 
@@ -4450,26 +4484,19 @@ uint8_t Compiler::compileCall(const frontend::CallExpr& expr,
     uint8_t cursor = callBase;
 
     if (needsThis) {
-        const frontend::Expr* target = expr.callee.get();
-        if (const auto* fun = std::get_if<frontend::FunExpr>(&target->node)) target = fun->target.get();
-        if (const auto* uni = std::get_if<frontend::UnifierExpr>(&target->node)) target = uni->target.get();
-
-        if (const auto* mem = std::get_if<frontend::MemberExpr>(&target->node)) {
-            const uint8_t recvReg = compileExpr(*mem->object, cursor);
-            if (recvReg != cursor) emit(encodeABC(OpCode::Mov, cursor, recvReg), span.line);
-        } else if (hasThisReg_) {
-            emit(encodeABC(OpCode::Mov, cursor, 0), span.line);
+        if (receiverReg) {
+            if (*receiverReg != cursor) emit(encodeABC(OpCode::Mov, cursor, *receiverReg), span.line);
         } else {
             emit(encodeABC(OpCode::LoadNull, cursor), span.line);
         }
         cursor = static_cast<uint8_t>(cursor + 1);
     }
 
-    for (size_t p = 0; p < sig->params.size(); ++p) {
-        if (packVararg && p + 1 == sig->params.size()) {
-            const size_t fixedCount = sig->params.size() - 1;
-            const size_t varCount = (expr.args.size() > fixedCount) ? (expr.args.size() - fixedCount) : 0;
-            const sema::TypeID elemType = sema_->types.get(sig->params[p].type).inner;
+    for (size_t p = 0; p < sig.params.size(); ++p) {
+        if (packVararg && p + 1 == sig.params.size()) {
+            const size_t fixedCount = sig.params.size() - 1;
+            const size_t varCount = (args.size() > fixedCount) ? (args.size() - fixedCount) : 0;
+            const sema::TypeID elemType = sema_->types.get(sig.params[p].type).inner;
             const uint8_t elemSlots = std::max<uint8_t>(1, slotWidth(elemType));
             const bool isRefElem = isHeapRefType(elemType);
             const uint8_t flags = static_cast<uint8_t>(
@@ -4484,7 +4511,7 @@ uint8_t Compiler::compileCall(const frontend::CallExpr& expr,
             for (size_t vi = 0; vi < varCount; ++vi) {
                 const uint8_t elemSaved = regTop_;
                 emitIntConst(idxReg, static_cast<int64_t>(vi), span.line);
-                const uint8_t valReg = compileExpr(*expr.args[fixedCount + vi].value, std::nullopt, elemType, false);
+                const uint8_t valReg = compileExpr(*args[fixedCount + vi].value, std::nullopt, elemType, false);
                 emit(encodeABC(OpCode::ArrSet, cursor, idxReg, valReg), span.line);
                 if (elemType == sema::kStringType && valReg >= elemSaved) {
                     emit(encodeABC(OpCode::StrFree, valReg), span.line);
@@ -4497,15 +4524,15 @@ uint8_t Compiler::compileCall(const frontend::CallExpr& expr,
         }
         const frontend::Expr* argExpr = ordered[p]
             ? ordered[p]
-            : (sig->params[p].defaultValueExpr
-                ? sig->params[p].defaultValueExpr
-                : (sig->decl && p < sig->decl->params.size() ? sig->decl->params[p].defaultValue.get() : nullptr));
-        const uint8_t w = slotWidth(sig->params[p].type);
-        const bool argOwned = (sig->params[p].mode == sema::ParamMode::MoveScoped);
+            : (sig.params[p].defaultValueExpr
+                ? sig.params[p].defaultValueExpr
+                : (sig.decl && p < sig.decl->params.size() ? sig.decl->params[p].defaultValue.get() : nullptr));
+        const uint8_t w = slotWidth(sig.params[p].type);
+        const bool argOwned = (sig.params[p].mode == sema::ParamMode::MoveScoped);
         if (argExpr) {
-            const uint8_t r = compileExpr(*argExpr, cursor, sig->params[p].type, argOwned);
+            const uint8_t r = compileExpr(*argExpr, cursor, sig.params[p].type, argOwned);
             if (r != cursor) {
-                if (sig->params[p].type == sema::kStringType) {
+                if (sig.params[p].type == sema::kStringType) {
                     emit(encodeABC(OpCode::StrClone, cursor, r), span.line);
                 } else {
                     emit(encodeABC(OpCode::MovN, cursor, r, w), span.line);
@@ -4520,7 +4547,7 @@ uint8_t Compiler::compileCall(const frontend::CallExpr& expr,
             }
         } else if (!providedLocalNames[p].empty()) {
             if (LocalVar* lv = findLocal(providedLocalNames[p])) {
-                if (sig->params[p].type == sema::kStringType) {
+                if (sig.params[p].type == sema::kStringType) {
                     emit(encodeABC(OpCode::StrClone, cursor, lv->reg), span.line);
                 } else {
                     emit(encodeABC(OpCode::MovN, cursor, lv->reg, w), span.line);
@@ -4531,7 +4558,7 @@ uint8_t Compiler::compileCall(const frontend::CallExpr& expr,
     }
 
     if (useVirtual) {
-        const uint16_t vslot = module_.getOrCreateVtableSlot(vtableKey(*sig));
+        const uint16_t vslot = module_.getOrCreateVtableSlot(vtableKey(sig));
         emit(encodeABx(OpCode::CallVirtual, callBase, vslot), span.line);
     } else {
         emit(encodeABx(OpCode::Call, callBase, fit->second), span.line);
@@ -4541,6 +4568,142 @@ uint8_t Compiler::compileCall(const frontend::CallExpr& expr,
         emit(encodeABC(OpCode::MovN, dst, callBase, retSlots), span.line);
     }
 
+    regTop_ = savedTop;
+    return dst;
+}
+
+uint8_t Compiler::compileCascade(const frontend::Expr& exprNode,
+                                 const frontend::CascadeExpr& expr,
+                                 uint8_t dst,
+                                 sema::TypeID targetType,
+                                 bool allocOwned,
+                                 core::Span span) {
+    const uint8_t objReg = compileExpr(*expr.target, dst, targetType, allocOwned);
+    const uint8_t targetW = std::max<uint8_t>(1, slotWidth(targetType));
+    if (objReg != dst) {
+        emit(encodeABC(OpCode::MovN, dst, objReg, targetW), span.line);
+    }
+
+    const sema::TypeID baseType = sema_->types.unwrapExact(targetType);
+
+    if (expr.assignOp.has_value()) {
+        const FieldLayout* fl = findFieldLayout(baseType, expr.member);
+        if (!fl) {
+            reportError("Unresolved field '" + std::string(expr.member) + "' in cascade", span);
+            return dst;
+        }
+        const uint8_t savedTop = regTop_;
+        const auto* fCls = sema_->findClassByType(fl->type);
+        const bool fieldOwned =
+            (fl->decl && (fl->decl->memoryColor == frontend::TokenKind::KwScoped ||
+                          fl->decl->memoryColor == frontend::TokenKind::KwManual)) ||
+            (fCls && (fCls->classMemoryColor == sema::MemoryColor::Scoped ||
+                      fCls->classMemoryColor == sema::MemoryColor::Manual));
+        const bool isScopedField = (fl->decl && fl->decl->memoryColor == frontend::TokenKind::KwScoped) ||
+                                   (fCls && fCls->classMemoryColor == sema::MemoryColor::Scoped);
+
+        auto storeField = [&](uint8_t valReg) {
+            if (fl->bitFieldIdx >= 0) {
+                emit(encodeABC(OpCode::SetBits, dst, valReg, static_cast<uint8_t>(fl->bitFieldIdx)), span.line);
+            } else if (fl->type == sema::kStringType) {
+                emit(encodeABC(OpCode::SetFieldStr, dst, valReg, fl->slotOffset), span.line);
+            } else {
+                if (isScopedField && isHeapRefType(fl->type)) {
+                    const uint8_t oldReg = allocRegs(1);
+                    emit(encodeABC(OpCode::GetField, oldReg, dst, fl->slotOffset), span.line);
+                    emitDestroyAndFree(oldReg, fl->type, span.line);
+                }
+                emit(encodeABC(OpCode::SetField, dst, valReg, fl->slotOffset), span.line);
+            }
+        };
+
+        if (*expr.assignOp == frontend::TokenKind::Assign) {
+            const uint8_t valReg = compileExpr(*expr.assignRhs, std::nullopt, fl->type, fieldOwned);
+            storeField(valReg);
+            if (fl->type == sema::kStringType && valReg >= savedTop) {
+                emit(encodeABC(OpCode::StrFree, valReg), span.line);
+            }
+        } else if (*expr.assignOp == frontend::TokenKind::QuestionEq) {
+            const uint8_t curReg = allocRegs(std::max<uint8_t>(1, fl->slots));
+            emit(encodeABC(fl->type == sema::kStringType ? OpCode::GetFieldStr : OpCode::GetField,
+                           curReg, dst, fl->slotOffset), span.line);
+            const size_t skipJmp = emitJump(OpCode::JmpIfTrue, curReg, span.line);
+            const uint8_t valReg = compileExpr(*expr.assignRhs, std::nullopt, fl->type, fieldOwned);
+            storeField(valReg);
+            if (fl->type == sema::kStringType && valReg >= savedTop) {
+                emit(encodeABC(OpCode::StrFree, valReg), span.line);
+            }
+            patchJump(skipJmp, chunk_->code.size());
+        } else {
+            const uint8_t curReg = allocRegs(std::max<uint8_t>(1, fl->slots));
+            if (fl->bitFieldIdx >= 0) {
+                emit(encodeABC(OpCode::GetBits, curReg, dst, static_cast<uint8_t>(fl->bitFieldIdx)), span.line);
+            } else {
+                emit(encodeABC(fl->type == sema::kStringType ? OpCode::GetFieldStr : OpCode::GetField,
+                               curReg, dst, fl->slotOffset), span.line);
+            }
+            const sema::TypeID rhsType = exprType(*expr.assignRhs);
+            const uint8_t rhsReg = compileExpr(*expr.assignRhs, std::nullopt, fl->type);
+            const uint8_t resReg = allocRegs(std::max<uint8_t>(1, fl->slots));
+            if (*expr.assignOp == frontend::TokenKind::PlusEq && fl->type == sema::kStringType) {
+                uint8_t strRhs = rhsReg;
+                if (rhsType != sema::kStringType) {
+                    strRhs = allocRegs(kStringSlots);
+                    emitToString(strRhs, rhsReg, rhsType, span.line);
+                }
+                emit(encodeABC(OpCode::StrConcat, resReg, curReg, strRhs), span.line);
+                storeField(resReg);
+                emit(encodeABC(OpCode::StrFree, curReg), span.line);
+                emit(encodeABC(OpCode::StrFree, resReg), span.line);
+                if (rhsType != sema::kStringType) emit(encodeABC(OpCode::StrFree, strRhs), span.line);
+                else if (rhsReg >= savedTop) emit(encodeABC(OpCode::StrFree, rhsReg), span.line);
+            } else {
+                const bool isF = sema_->types.isFloat(fl->type);
+                OpCode op = OpCode::AddI64;
+                switch (*expr.assignOp) {
+                    case frontend::TokenKind::PlusEq:    op = isF ? OpCode::AddF64 : OpCode::AddI64; break;
+                    case frontend::TokenKind::MinusEq:   op = isF ? OpCode::SubF64 : OpCode::SubI64; break;
+                    case frontend::TokenKind::StarEq:    op = isF ? OpCode::MulF64 : OpCode::MulI64; break;
+                    case frontend::TokenKind::SlashEq:   op = isF ? OpCode::DivF64 : OpCode::DivI64; break;
+                    case frontend::TokenKind::PercentEq: op = isF ? OpCode::ModF64 : OpCode::ModI64; break;
+                    case frontend::TokenKind::ShlEq:     op = OpCode::ShlI64; break;
+                    case frontend::TokenKind::ShrEq:     op = OpCode::ShrI64; break;
+                    default: break;
+                }
+                emit(encodeABC(op, resReg, curReg, rhsReg), span.line);
+                storeField(resReg);
+            }
+        }
+        regTop_ = savedTop;
+        return dst;
+    }
+
+    const sema::MethodSig* sig = nullptr;
+    if (auto it = sema_->resolvedCalls.find(&exprNode); it != sema_->resolvedCalls.end()) {
+        sig = it->second;
+    }
+    if (!sig) {
+        reportError("Unresolved cascade method '" + std::string(expr.member) + "'", span);
+        return dst;
+    }
+
+    const uint8_t savedTop = regTop_;
+    const uint8_t tmpDst = allocRegs(std::max<uint8_t>(1, slotWidth(sig->returnType)));
+    const bool packVararg = sema_->varargCallSites.contains(&exprNode);
+
+    if (isHandleClass(sig->ownerClass)) {
+        compileHostCall(*sig, dst, expr.hasFlowArgs ? &expr.args : nullptr, tmpDst, span, packVararg);
+    } else if (!expr.hasFlowArgs) {
+        compileZeroArgCall(*sig, dst, tmpDst, span, true, &exprNode);
+    } else {
+        const bool useVirtual = !sig->isClassManage &&
+                                !(sig->decl && (sig->decl->isConstructor || sig->decl->isDestructor)) &&
+                                !sig->overrideQualifier.has_value();
+        compileMethodCallWithRecv(*sig, dst, expr.args, &exprNode, tmpDst, span, useVirtual, packVararg);
+    }
+    if (sig->returnType == sema::kStringType) {
+        emit(encodeABC(OpCode::StrFree, tmpDst), span.line);
+    }
     regTop_ = savedTop;
     return dst;
 }

@@ -19,6 +19,7 @@ struct ParseError {
 enum class Precedence : uint8_t {
     None         = 0,
     Assign       = 10,  // = += -= *= /= %= <<= >>= ?=
+    Cascade      = 12,  // ..
     Ternary      = 15,  // cond ? a : b
     FlowCall     = 20,  // <-
     NullCoalesce = 25,  // ??
@@ -138,6 +139,7 @@ private:
     ExprPtr parsePrefix();
     ExprPtr parseInfix(ExprPtr left, Precedence prec);
     ExprPtr parseFlowCall(ExprPtr callee);
+    ExprPtr parseCascade(ExprPtr target);
     ExprPtr parseIndex(ExprPtr object);
     ExprPtr parseMember(ExprPtr object, bool isNullSafe);
     ExprPtr parseArrayLiteral();

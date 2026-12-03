@@ -172,6 +172,15 @@ struct ExceptionalWrapExpr {
     ExprPtr inner{};
 };
 
+struct CascadeExpr {
+    ExprPtr target{};
+    std::string_view member{};
+    std::optional<TokenKind> assignOp{};
+    ExprPtr assignRhs{};
+    bool hasFlowArgs = false;
+    std::vector<CallArg> args{};
+};
+
 using ExprNode = std::variant<
     LiteralExpr,
     IdentExpr,
@@ -193,7 +202,8 @@ using ExprNode = std::variant<
     WhenExpr,
     CopyExpr,
     LambdaExpr,
-    ExceptionalWrapExpr
+    ExceptionalWrapExpr,
+    CascadeExpr
 >;
 
 struct Expr {

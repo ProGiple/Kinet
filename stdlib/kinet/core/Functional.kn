@@ -1,0 +1,59 @@
+namespace kinet.core;
+
+*no-gc
+public lambda-contract Action {
+    embody run;
+}
+
+*no-gc
+public lambda-contract IntPredicate {
+    embody test (bool) {
+        -arg value: int;
+    }
+}
+
+*no-gc
+public lambda-contract StringPredicate {
+    embody test (bool) {
+        -arg value: string;
+    }
+}
+
+*no-gc
+public lambda-contract IntUnaryOp {
+    embody apply (int) {
+        -arg value: int;
+    }
+}
+
+*no-gc
+public lambda-contract IntBinaryOp {
+    embody apply (int) {
+        -arg left: int;
+        -arg right: int;
+    }
+}
+
+*no-gc
+public lambda-contract IntConsumer {
+    embody accept {
+        -arg value: int;
+    }
+}
+
+*no-gc
+public lambda-contract StringConsumer {
+    embody accept {
+        -arg value: string;
+    }
+}
+
+*no-gc
+public lambda-contract IntSupplier {
+    embody get (int);
+}
+
+*no-gc
+public lambda-contract StringSupplier {
+    embody get (string);
+}

@@ -4,6 +4,7 @@
 #include "kinet/vm/Heap.hpp"
 #include "kinet/vm/StringFrame.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -16,6 +17,7 @@ namespace kinet::vm {
 
 struct VmConfig {
     bool debugTrace = false;
+    bool skipValidation = false;
     std::ostream* traceOut = nullptr;
     std::function<void(VmHeap&, const ir::BytecodeModule&, uint64_t* regs)> initRegs{};
 };
@@ -61,6 +63,8 @@ public:
                      std::string_view entryFunc,
                      const VmConfig& config = {});
 
+    static bool validateModule(const ir::BytecodeModule& module, std::string& outError);
+
 private:
     struct CallFrame {
         const ir::FunctionChunk* fn = nullptr;
@@ -84,7 +88,8 @@ private:
 
     std::vector<uint64_t> stack_;
     std::vector<uint64_t> globals_;
-    std::vector<CallFrame> frames_;
+    std::array<CallFrame, kMaxCallDepth> frames_{};
+    size_t frameCount_ = 0;
     VmHeap heap_;
     HostCallHandler hostHandler_{};
     std::vector<ir::ReflectTypeEntry> dynReflectTypes_{};

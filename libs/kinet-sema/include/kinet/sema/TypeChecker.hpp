@@ -138,6 +138,7 @@ private:
     TypeID checkCopyExpr(const frontend::CopyExpr& expr);
     TypeID checkLambdaExpr(const frontend::LambdaExpr& expr, core::Span span, TypeID expectedType);
     TypeID checkExceptionalWrapExpr(const frontend::ExceptionalWrapExpr& expr, core::Span span, TypeID expectedType);
+    TypeID checkCascadeExpr(const frontend::Expr& exprNode, const frontend::CascadeExpr& expr, TypeID expectedType);
 
     struct ResolvedOverload {
         const MethodSig* method = nullptr;
@@ -169,7 +170,9 @@ private:
     void applyNarrowingInCurrentScope(std::string_view varName, TypeID targetType);
     void invalidateBoolFactsFor(std::string_view varName);
     std::optional<NarrowingFact> extractPositiveNarrowing(const frontend::Expr& cond, bool& isNegated);
+    void extractPositiveNarrowings(const frontend::Expr& cond, std::vector<NarrowingFact>& outFacts);
 
+    bool isHandleType(TypeID type) const noexcept;
     bool isLockTarget(const frontend::Expr& expr) const noexcept;
     bool isSubtypeOf(TypeID sub, TypeID super) const noexcept;
     bool isAssignableWithHierarchy(TypeID target, TypeID source) const noexcept;

@@ -185,8 +185,10 @@ bool validateBytecodeModule(const ir::BytecodeModule& mod, std::string& outErr) 
 
 } // namespace
 
-VirtualMachine::VirtualMachine() : stack_(kStackSlots, 0) {
-    frames_.reserve(64);
+VirtualMachine::VirtualMachine() : stack_(kStackSlots, 0) {}
+
+bool VirtualMachine::validateModule(const ir::BytecodeModule& module, std::string& outError) {
+    return validateBytecodeModule(module, outError);
 }
 
 void VirtualMachine::scanGcRoots(const ir::BytecodeModule& module,
@@ -198,7 +200,8 @@ void VirtualMachine::scanGcRoots(const ir::BytecodeModule& module,
             if (ObjectHeader* obj = asObjPtr(globals_[gSlot])) markRoot(obj);
         }
     }
-    for (const auto& f : frames_) {
+    for (size_t fi = 0; fi < frameCount_; ++fi) {
+        const auto& f = frames_[fi];
         if (!f.fn) continue;
         const uint64_t* baseRegs = stack_.data() + f.base;
         for (const uint8_t slot : f.fn->refRegSlots) {
@@ -233,11 +236,13 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
     using namespace ir;
 
     VmResult result;
-    std::string validErr;
-    if (!validateBytecodeModule(module, validErr)) {
-        result.ok = false;
-        result.error = std::move(validErr);
-        return result;
+    if (!config.skipValidation) {
+        std::string validErr;
+        if (!validateBytecodeModule(module, validErr)) {
+            result.ok = false;
+            result.error = std::move(validErr);
+            return result;
+        }
     }
     const FunctionChunk* entry = module.findFunction(entryFunc);
     if (!entry) {
@@ -247,7 +252,7 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
     }
 
     heap_.reset();
-    frames_.clear();
+    frameCount_ = 0;
     dynReflectTypes_.clear();
     globals_.assign(module.globalSlots, 0u);
 
@@ -255,13 +260,21 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
     const FunctionChunk* startFn = runningInit ? &module.functions[*module.initFuncIdx] : entry;
     std::fill_n(stack_.begin(), startFn->maxRegs + 4, 0u);
     if (!runningInit && config.initRegs) config.initRegs(heap_, module, stack_.data());
-    frames_.push_back(CallFrame{.fn = startFn, .base = 0, .ip = 0});
+    frames_[frameCount_++] = CallFrame{.fn = startFn, .base = 0, .ip = 0};
 
-    CallFrame* frame = &frames_.back();
+    CallFrame* frame = &frames_[frameCount_ - 1];
     const uint32_t* code = frame->fn->code.data();
+    const uint32_t* ip = code;
     uint64_t* regs = stack_.data() + frame->base;
     uint32_t inst = 0;
+    uint64_t opCount = 0;
     ObjectHeader* activeException = nullptr;
+
+    auto syncIp = [&]() noexcept {
+        if (frameCount_ > 0 && code) {
+            frame->ip = static_cast<size_t>(ip - code);
+        }
+    };
 
     auto rootScanner = [&](const std::function<void(ObjectHeader*)>& markRoot) {
         scanGcRoots(module, markRoot, activeException);
@@ -270,6 +283,7 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
     auto finish = [&](bool ok, std::string errMsg = {}) -> VmResult {
         result.ok = ok;
         result.error = std::move(errMsg);
+        result.instructionsExecuted = opCount;
         result.liveOwnedAfterRun = heap_.liveOwnedCount();
         result.liveGcAfterRun = heap_.liveGcCount();
         result.totalOwnedAllocs = heap_.totalOwnedAllocs();
@@ -285,16 +299,18 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
     };
 
     auto fail = [&](std::string msg) -> VmResult {
+        syncIp();
         result.stackTrace.clear();
-        for (auto it = frames_.rbegin(); it != frames_.rend(); ++it) {
-            const size_t lIdx = (it->ip > 0) ? (it->ip - 1) : 0;
-            const uint32_t ln = (lIdx < it->fn->lines.size()) ? it->fn->lines[lIdx] : 0;
-            result.stackTrace.push_back(it->fn->name + " (line " + std::to_string(ln) + ")");
+        for (size_t fi = frameCount_; fi > 0; --fi) {
+            const CallFrame& f = frames_[fi - 1];
+            const size_t lIdx = (f.ip > 0) ? (f.ip - 1) : 0;
+            const uint32_t ln = (lIdx < f.fn->lines.size()) ? f.fn->lines[lIdx] : 0;
+            result.stackTrace.push_back(f.fn->name + " (line " + std::to_string(ln) + ")");
         }
         std::string fnName = "<unknown>";
         uint32_t line = 0;
-        if (!frames_.empty()) {
-            const CallFrame& top = frames_.back();
+        if (frameCount_ > 0) {
+            const CallFrame& top = frames_[frameCount_ - 1];
             fnName = top.fn->name;
             const size_t lineIdx = (top.ip > 0) ? (top.ip - 1) : 0;
             line = (lineIdx < top.fn->lines.size()) ? top.fn->lines[lineIdx] : 0;
@@ -314,13 +330,13 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
 
     auto dispatchException = [&](ObjectHeader* exObj) -> bool {
         activeException = exObj;
-        while (!frames_.empty()) {
-            CallFrame& cur = frames_.back();
+        while (frameCount_ > 0) {
+            CallFrame& cur = frames_[frameCount_ - 1];
             const uint32_t throwIp = (cur.ip > 0) ? static_cast<uint32_t>(cur.ip - 1) : 0u;
             for (const auto& h : cur.fn->exceptionHandlers) {
                 if (throwIp >= h.tryStart && throwIp < h.tryEnd) {
                     heap_.exitArenasDownTo(cur.arenaBaseDepth + h.arenaDepth, module);
-                    frame = &frames_.back();
+                    frame = &frames_[frameCount_ - 1];
                     code = frame->fn->code.data();
                     regs = stack_.data() + frame->base;
                     if (!h.isUnwind) {
@@ -328,11 +344,12 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
                         activeException = nullptr;
                     }
                     frame->ip = h.handlerIp;
+                    ip = code + h.handlerIp;
                     return true;
                 }
             }
             heap_.exitArenasDownTo(cur.arenaBaseDepth, module);
-            frames_.pop_back();
+            --frameCount_;
         }
         return false;
     };
@@ -369,10 +386,10 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
     };
 
 #define DISPATCH() do { \
-        const size_t curIp = frame->ip++; \
-        inst = code[curIp]; \
-        ++result.instructionsExecuted; \
+        inst = *ip++; \
+        ++opCount; \
         if constexpr (DebugTrace) { \
+            const size_t curIp = static_cast<size_t>((ip - 1) - code); \
             (*config.traceOut) << "  [VM] " << frame->fn->name << "@" << std::setw(4) << std::setfill('0') << curIp \
                                << std::setfill(' ') << "  " << std::left << std::setw(14) << opName(decodeOp(inst)) \
                                << std::right << " A=" << static_cast<int>(decodeA(inst)) \
@@ -388,7 +405,8 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
 #define DISPATCH() continue
 #define CASE_OP(name) case OpCode::name:
     while (true) {
-        inst = code[frame->ip++];
+        inst = *ip++;
+        ++opCount;
         switch (decodeOp(inst)) {
 #endif
 
@@ -558,10 +576,11 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
         ObjectHeader* obj = asObjPtr(regs[decodeA(inst)]);
         if (!obj) return fail("NullPointerException on string field write");
         uint64_t* dstSlots = heap_.objectSlots(obj) + decodeC(inst);
+        const StringFrame newVal = StringFrame::loadFromSlots(regs + decodeB(inst));
+        const StringFrame cloned = newVal.clone();
         StringFrame oldVal = StringFrame::loadFromSlots(dstSlots);
         oldVal.destroy();
-        const StringFrame newVal = StringFrame::loadFromSlots(regs + decodeB(inst));
-        StringFrame::storeToSlots(dstSlots, newVal.clone());
+        StringFrame::storeToSlots(dstSlots, cloned);
         DISPATCH();
     }
 
@@ -619,10 +638,11 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
         }
         uint64_t* elemPtr = heap_.arrayData(arr) + static_cast<uint64_t>(idx) * arr->elemSlots;
         if ((arr->header.flags & kHdrFlagStringElem) != 0) {
+            const StringFrame newVal = StringFrame::loadFromSlots(regs + decodeC(inst));
+            const StringFrame cloned = newVal.clone();
             StringFrame oldVal = StringFrame::loadFromSlots(elemPtr);
             oldVal.destroy();
-            const StringFrame newVal = StringFrame::loadFromSlots(regs + decodeC(inst));
-            StringFrame::storeToSlots(elemPtr, newVal.clone());
+            StringFrame::storeToSlots(elemPtr, cloned);
         } else if (arr->elemSlots == 1) {
             if ((arr->header.flags & kHdrFlagRefElem) != 0 &&
                 arr->header.color == static_cast<uint8_t>(HeapColor::Safe)) {
@@ -789,23 +809,23 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
         DISPATCH();
 
     CASE_OP(JMP)
-        frame->ip = static_cast<size_t>(static_cast<ptrdiff_t>(frame->ip) + decodeSBx(inst));
+        ip += decodeSBx(inst);
         DISPATCH();
 
     CASE_OP(JMP_IF_FALSE)
         if (regs[decodeA(inst)] == 0) {
-            frame->ip = static_cast<size_t>(static_cast<ptrdiff_t>(frame->ip) + decodeSBx(inst));
+            ip += decodeSBx(inst);
         }
         DISPATCH();
 
     CASE_OP(JMP_IF_TRUE)
         if (regs[decodeA(inst)] != 0) {
-            frame->ip = static_cast<size_t>(static_cast<ptrdiff_t>(frame->ip) + decodeSBx(inst));
+            ip += decodeSBx(inst);
         }
         DISPATCH();
 
     CASE_OP(CALL) {
-        if (frames_.size() >= kMaxCallDepth) return fail("StackOverflowError");
+        if (frameCount_ >= kMaxCallDepth) return fail("StackOverflowError");
         const FunctionChunk* callee = &module.functions[decodeBx(inst)];
         const uint32_t newBase = frame->base + decodeA(inst);
         if (newBase + callee->maxRegs >= stack_.size()) return fail("RegisterStackOverflowError");
@@ -814,9 +834,11 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
             std::memset(stack_.data() + newBase + callee->paramSlots, 0,
                         static_cast<size_t>(callee->maxRegs - callee->paramSlots) * sizeof(uint64_t));
         }
-        frames_.push_back(CallFrame{.fn = callee, .base = newBase, .ip = 0, .arenaBaseDepth = heap_.arenaDepth()});
-        frame = &frames_.back();
+        frame->ip = static_cast<size_t>(ip - code);
+        frames_[frameCount_++] = CallFrame{.fn = callee, .base = newBase, .ip = 0, .arenaBaseDepth = heap_.arenaDepth()};
+        frame = &frames_[frameCount_ - 1];
         code = frame->fn->code.data();
+        ip = code;
         regs = stack_.data() + frame->base;
         DISPATCH();
     }
@@ -825,14 +847,15 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
         const uint8_t retBase = decodeA(inst);
         const uint8_t retSlots = decodeB(inst);
 
-        if (frames_.size() == 1) {
+        if (frameCount_ == 1) {
             if (runningInit) {
                 runningInit = false;
                 std::fill_n(stack_.begin(), entry->maxRegs + 4, 0u);
                 if (config.initRegs) config.initRegs(heap_, module, stack_.data());
                 frames_[0] = CallFrame{.fn = entry, .base = 0, .ip = 0};
-                frame = &frames_.back();
+                frame = &frames_[0];
                 code = frame->fn->code.data();
+                ip = code;
                 regs = stack_.data();
                 DISPATCH();
             }
@@ -843,9 +866,10 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
         if (retSlots > 0 && retBase != 0) {
             std::memmove(regs, regs + retBase, static_cast<size_t>(retSlots) * sizeof(uint64_t));
         }
-        frames_.pop_back();
-        frame = &frames_.back();
+        --frameCount_;
+        frame = &frames_[frameCount_ - 1];
         code = frame->fn->code.data();
+        ip = code + frame->ip;
         regs = stack_.data() + frame->base;
         DISPATCH();
     }
@@ -930,7 +954,7 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
     DISPATCH();
 
     CASE_OP(CALL_VIRTUAL) {
-        if (frames_.size() >= kMaxCallDepth) return fail("StackOverflowError");
+        if (frameCount_ >= kMaxCallDepth) return fail("StackOverflowError");
         const uint8_t callBaseOff = decodeA(inst);
         const uint16_t vslot = decodeBx(inst);
         ObjectHeader* obj = asObjPtr(regs[callBaseOff]);
@@ -948,9 +972,11 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
             std::memset(stack_.data() + newBase + callee->paramSlots, 0,
                         static_cast<size_t>(callee->maxRegs - callee->paramSlots) * sizeof(uint64_t));
         }
-        frames_.push_back(CallFrame{.fn = callee, .base = newBase, .ip = 0, .arenaBaseDepth = heap_.arenaDepth()});
-        frame = &frames_.back();
+        frame->ip = static_cast<size_t>(ip - code);
+        frames_[frameCount_++] = CallFrame{.fn = callee, .base = newBase, .ip = 0, .arenaBaseDepth = heap_.arenaDepth()};
+        frame = &frames_[frameCount_ - 1];
         code = frame->fn->code.data();
+        ip = code;
         regs = stack_.data() + frame->base;
     }
     DISPATCH();
@@ -1039,15 +1065,17 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
     }
 
     CASE_OP(THROW) {
+        syncIp();
         const uint8_t exReg = decodeA(inst);
         ObjectHeader* exObj = asObjPtr(regs[exReg]);
         regs[exReg] = 0; // transfer ownership to exception dispatch so thrower's unwind won't free it
         std::vector<std::string> savedTrace;
-        savedTrace.reserve(frames_.size());
-        for (auto it = frames_.rbegin(); it != frames_.rend(); ++it) {
-            const size_t lIdx = (it->ip > 0) ? (it->ip - 1) : 0;
-            const uint32_t ln = (lIdx < it->fn->lines.size()) ? it->fn->lines[lIdx] : 0;
-            savedTrace.push_back(it->fn->name + " (line " + std::to_string(ln) + ")");
+        savedTrace.reserve(frameCount_);
+        for (size_t fi = frameCount_; fi > 0; --fi) {
+            const CallFrame& f = frames_[fi - 1];
+            const size_t lIdx = (f.ip > 0) ? (f.ip - 1) : 0;
+            const uint32_t ln = (lIdx < f.fn->lines.size()) ? f.fn->lines[lIdx] : 0;
+            savedTrace.push_back(f.fn->name + " (line " + std::to_string(ln) + ")");
         }
         const std::string throwFnName = frame->fn->name;
         const size_t throwLIdx = (frame->ip > 0) ? (frame->ip - 1) : 0;
@@ -1063,12 +1091,14 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
     DISPATCH();
 
     CASE_OP(RETHROW) {
+        syncIp();
         std::vector<std::string> savedTrace;
-        savedTrace.reserve(frames_.size());
-        for (auto it = frames_.rbegin(); it != frames_.rend(); ++it) {
-            const size_t lIdx = (it->ip > 0) ? (it->ip - 1) : 0;
-            const uint32_t ln = (lIdx < it->fn->lines.size()) ? it->fn->lines[lIdx] : 0;
-            savedTrace.push_back(it->fn->name + " (line " + std::to_string(ln) + ")");
+        savedTrace.reserve(frameCount_);
+        for (size_t fi = frameCount_; fi > 0; --fi) {
+            const CallFrame& f = frames_[fi - 1];
+            const size_t lIdx = (f.ip > 0) ? (f.ip - 1) : 0;
+            const uint32_t ln = (lIdx < f.fn->lines.size()) ? f.fn->lines[lIdx] : 0;
+            savedTrace.push_back(f.fn->name + " (line " + std::to_string(ln) + ")");
         }
         const std::string throwFnName = frame->fn->name;
         const size_t throwLIdx = (frame->ip > 0) ? (frame->ip - 1) : 0;
@@ -1086,12 +1116,14 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
     CASE_OP(TRAP_EXCEPTIONAL) {
         ObjectHeader* exObj = asObjPtr(regs[decodeA(inst)]);
         if (exObj) {
+            syncIp();
             std::vector<std::string> savedTrace;
-            savedTrace.reserve(frames_.size());
-            for (auto it = frames_.rbegin(); it != frames_.rend(); ++it) {
-                const size_t lIdx = (it->ip > 0) ? (it->ip - 1) : 0;
-                const uint32_t ln = (lIdx < it->fn->lines.size()) ? it->fn->lines[lIdx] : 0;
-                savedTrace.push_back(it->fn->name + " (line " + std::to_string(ln) + ")");
+            savedTrace.reserve(frameCount_);
+            for (size_t fi = frameCount_; fi > 0; --fi) {
+                const CallFrame& f = frames_[fi - 1];
+                const size_t lIdx = (f.ip > 0) ? (f.ip - 1) : 0;
+                const uint32_t ln = (lIdx < f.fn->lines.size()) ? f.fn->lines[lIdx] : 0;
+                savedTrace.push_back(f.fn->name + " (line " + std::to_string(ln) + ")");
             }
             const std::string throwFnName = frame->fn->name;
             const size_t throwLIdx = (frame->ip > 0) ? (frame->ip - 1) : 0;

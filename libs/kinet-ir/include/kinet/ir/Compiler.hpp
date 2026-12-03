@@ -163,6 +163,20 @@ private:
                                core::Span span,
                                bool forceDirect = false,
                                const frontend::Expr* callSite = nullptr);
+    uint8_t compileMethodCallWithRecv(const sema::MethodSig& sig,
+                                      std::optional<uint8_t> receiverReg,
+                                      const std::vector<frontend::CallArg>& args,
+                                      const frontend::Expr* callSite,
+                                      uint8_t dst,
+                                      core::Span span,
+                                      bool useVirtual,
+                                      bool packVararg);
+    uint8_t compileCascade(const frontend::Expr& exprNode,
+                           const frontend::CascadeExpr& expr,
+                           uint8_t dst,
+                           sema::TypeID targetType,
+                           bool allocOwned,
+                           core::Span span);
     uint8_t compileLambdaExpr(const frontend::LambdaExpr& expr, uint8_t dst, bool allocOwned, core::Span span);
     uint8_t compileCopyExpr(const frontend::CopyExpr& expr, uint8_t dst, bool allocOwned, core::Span span);
     std::optional<int64_t> tryEvalConstInt(const frontend::Expr& expr) const noexcept;

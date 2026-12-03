@@ -1277,16 +1277,16 @@ StmtPtr Parser::parseForStmt(bool isReverse) {
         stmt.varName = previous().lexeme;
         if (!expect(TokenKind::KwIn, "Expected 'in' after loop variable")) return nullptr;
 
-        stmt.startOrIterable = parseExpression(Precedence::None);
+        stmt.startOrIterable = parseExpression(Precedence::Ternary);
         if (!stmt.startOrIterable) return nullptr;
 
         if (match(TokenKind::DotDot)) {
             stmt.isExclusive = false;
-            stmt.rangeEnd = parseExpression(Precedence::None);
+            stmt.rangeEnd = parseExpression(Precedence::Ternary);
             if (!stmt.rangeEnd) return nullptr;
         } else if (match(TokenKind::DotDotLess)) {
             stmt.isExclusive = true;
-            stmt.rangeEnd = parseExpression(Precedence::None);
+            stmt.rangeEnd = parseExpression(Precedence::Ternary);
             if (!stmt.rangeEnd) return nullptr;
         }
 
@@ -1511,11 +1511,11 @@ std::vector<WhenBranch> Parser::parseWhenBranches() {
             }
         } else {
             do {
-                ExprPtr pat = parseExpression(Precedence::None);
+                ExprPtr pat = parseExpression(Precedence::Ternary);
                 if (!pat) break;
                 if (match(TokenKind::DotDot) || match(TokenKind::DotDotLess)) {
                     const bool isExcl = (previous().kind == TokenKind::DotDotLess);
-                    ExprPtr endExpr = parseExpression(Precedence::None);
+                    ExprPtr endExpr = parseExpression(Precedence::Ternary);
                     if (endExpr) {
                         const core::Span rs = mergeSpan(pat->span, endExpr->span);
                         pat = makeExpr(rs, RangeExpr{
@@ -1829,6 +1829,9 @@ Precedence Parser::infixPrecedence(TokenKind kind) noexcept {
         case TokenKind::QuestionEq:
             return Precedence::Assign;
 
+        case TokenKind::DotDot:
+            return Precedence::Cascade;
+
         case TokenKind::LeftArrow:
             return Precedence::FlowCall;
 
@@ -2130,6 +2133,8 @@ ExprPtr Parser::parseInfix(ExprPtr left, Precedence prec) {
         }
         case TokenKind::LeftArrow:
             return parseFlowCall(std::move(left));
+        case TokenKind::DotDot:
+            return parseCascade(std::move(left));
         case TokenKind::LBracket:
             return parseIndex(std::move(left));
         case TokenKind::Dot:
@@ -2235,6 +2240,75 @@ ExprPtr Parser::parseFlowCall(ExprPtr callee) {
         .callee = std::move(callee),
         .args = std::move(args),
         .isFlowCall = true
+    });
+}
+
+ExprPtr Parser::parseCascade(ExprPtr target) {
+    if (!match(TokenKind::KwBit) && !match(TokenKind::KwSbit) &&
+        !expect(TokenKind::Identifier, "Expected member name after '..'")) {
+        return nullptr;
+    }
+    const Token& memberTok = previous();
+
+    std::optional<TokenKind> assignOp;
+    ExprPtr assignRhs;
+    bool hasFlowArgs = false;
+    std::vector<CallArg> args;
+
+    switch (peek().kind) {
+        case TokenKind::Assign:
+        case TokenKind::PlusEq:
+        case TokenKind::MinusEq:
+        case TokenKind::StarEq:
+        case TokenKind::SlashEq:
+        case TokenKind::PercentEq:
+        case TokenKind::ShlEq:
+        case TokenKind::ShrEq:
+        case TokenKind::QuestionEq: {
+            assignOp = advance().kind;
+            assignRhs = parseExpression(Precedence::Ternary);
+            if (!assignRhs) return nullptr;
+            break;
+        }
+        default: {
+            if (match(TokenKind::LeftArrow)) {
+                hasFlowArgs = true;
+                bool seenNamed = false;
+                do {
+                    const core::Span argStart = peek().span;
+                    std::optional<std::string_view> argName;
+
+                    if (check(TokenKind::Identifier) && peekNext().kind == TokenKind::Colon) {
+                        argName = advance().lexeme;
+                        advance(); // ':'
+                        seenNamed = true;
+                    } else if (seenNamed) {
+                        reportError("Positional argument cannot follow a named argument", peek().span);
+                    }
+
+                    ExprPtr value = parseExpression(Precedence::FlowCall);
+                    if (!value) return nullptr;
+
+                    const core::Span argSpan = mergeSpan(argStart, value->span);
+                    args.push_back(CallArg{
+                        .name = argName,
+                        .value = std::move(value),
+                        .span = argSpan
+                    });
+                } while (match(TokenKind::Comma));
+            }
+            break;
+        }
+    }
+
+    const core::Span span = mergeSpan(target->span, previous().span);
+    return makeExpr(span, CascadeExpr{
+        .target = std::move(target),
+        .member = memberTok.lexeme,
+        .assignOp = assignOp,
+        .assignRhs = std::move(assignRhs),
+        .hasFlowArgs = hasFlowArgs,
+        .args = std::move(args)
     });
 }
 
