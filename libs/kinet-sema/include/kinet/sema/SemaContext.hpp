@@ -1,0 +1,257 @@
+#pragma once
+
+#include "kinet/core/PropsConfig.hpp"
+#include "kinet/core/Span.h"
+#include "kinet/frontend/Ast.hpp"
+#include "kinet/sema/Types.hpp"
+
+#include <algorithm>
+#include <deque>
+#include <memory>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace kinet::sema {
+
+struct SemaDiagnostic {
+    std::string message;
+    core::Span span;
+    bool isWarning = false;
+    std::string contextLabel{};
+    std::optional<core::Span> secondarySpan{};
+    std::string secondaryLabel{};
+};
+
+enum class ParamMode : uint8_t {
+    Value,
+    Safe,
+    BorrowLink,
+    MoveScoped,
+    Manual,
+    Copy
+};
+
+struct ParamSig {
+    std::string_view name;
+    TypeID type = kErrorType;
+    ParamMode mode = ParamMode::Safe;
+    bool isLock = false;
+    bool isAsyncThreadApplicate = false;
+    bool isProvided = false;
+    bool hasDefault = false;
+    const frontend::Expr* defaultValueExpr = nullptr;
+    std::vector<std::string> appliedMarks{};
+    std::vector<const frontend::Mark*> appliedMarkAsts{};
+};
+
+struct MethodSig {
+    uint64_t uniqueId = 0;
+    const frontend::MethodDecl* decl = nullptr;
+    std::string_view ownerClass;
+    std::string_view name;
+    std::string accessModifier = "public";
+    std::string_view unifier = "0";
+    bool isLock = false;
+    bool isEmbody = false;
+    bool isNoGc = false;
+    bool isClassManage = false;
+    bool isLazy = false;
+    bool isAsyncThreadApplicate = false;
+    bool isAutoProviding = false;
+    bool inferReturnType = false;
+    bool replaceOriginalBody = false;
+    uint32_t requiredPhaseMask = 0xFFFFFFFFu;
+    uint32_t exitPhaseMask = 0;
+    bool hasPhaseTransition = false;
+    std::optional<std::string_view> overrideQualifier{};
+    std::vector<ParamSig> params;
+    TypeID returnType = kNoneType;
+    std::vector<std::string> appliedMarks{};
+    std::vector<const frontend::Mark*> appliedMarkAsts{};
+    std::vector<const frontend::Expr*> generatedRequires{};
+    std::vector<const frontend::Expr*> generatedEnsures{};
+    std::vector<const frontend::Stmt*> generatedPrepends{};
+    std::vector<const frontend::Stmt*> generatedAppends{};
+    std::vector<const frontend::DeferStmt*> generatedDefers{};
+    std::vector<const frontend::ConstructStmt*> generatedConstructs{};
+};
+
+struct FieldSig {
+    const frontend::FieldDecl* decl = nullptr;
+    std::string_view name;
+    TypeID type = kErrorType;
+    std::string accessModifier = "public";
+    std::optional<MemoryColor> memoryColor{};
+    bool isLock = false;
+    bool isEmbody = false;
+    bool isClassManage = false;
+    bool isChain = false;
+    std::string_view chainTargetBase{};
+    std::string_view chainTargetField{};
+    uint16_t bitOffset = 0;
+    uint8_t bitWidth = 0;
+    bool isBitSigned = false;
+    std::vector<std::string> appliedMarks{};
+    std::vector<const frontend::Mark*> appliedMarkAsts{};
+};
+
+struct ClassSymbol {
+    TypeID typeId = kErrorType;
+    const frontend::ClassDecl* decl = nullptr;
+    const frontend::Program* program = nullptr;
+    std::string namespaceName{};
+    std::string fqn{};
+    std::string accessModifier = "public";
+    std::optional<MemoryColor> classMemoryColor{};
+    bool isFrame = false;
+    bool isContract = false;
+    bool isLambdaContract = false;
+    bool isTemplate = false;
+    bool isEnum = false;
+    bool isMark = false;
+    bool isMarkProcessor = false;
+    bool isSealed = false;
+    bool isLock = false;
+    bool isAbstract = false;
+    bool isNoGc = false;
+    bool isCheckRequired = false;
+    bool isPacked = false;
+    uint32_t packedTotalBits = 0;
+    uint32_t packedByteSize = 0;
+    bool isSharedPhase = false;
+    std::vector<std::string_view> phases{};
+    uint32_t terminalPhaseMask = 0;
+    std::vector<TypeID> bases{};
+
+    int findPhaseIndex(std::string_view pName) const noexcept {
+        for (size_t i = 0; i < phases.size(); ++i) {
+            if (phases[i] == pName) return static_cast<int>(i);
+        }
+        return -1;
+    }
+    std::unordered_map<std::string_view, FieldSig> fields{};
+    std::vector<std::string_view> fieldOrder{};
+    std::vector<MethodSig> methods{};
+    std::vector<std::string> appliedMarks{};
+    std::vector<const frontend::Mark*> appliedMarkAsts{};
+
+    bool hasField(std::string_view name) const noexcept {
+        return fields.contains(name);
+    }
+
+    bool hasMethod(std::string_view name) const noexcept {
+        return std::any_of(methods.begin(), methods.end(),
+                           [name](const MethodSig& m) { return m.name == name; });
+    }
+
+    void addGeneratedMethod(MethodSig sig) {
+        methods.push_back(std::move(sig));
+    }
+};
+
+struct LocalSymbol {
+    std::string_view name;
+    TypeID type = kErrorType;
+    MemoryColor color = MemoryColor::Safe;
+    bool isLock = false;
+    bool isParam = false;
+    bool isClassManage = false;
+    bool isLazy = false;
+    bool isMoved = false;
+    bool isDeleted = false;
+    bool isUsed = false;
+    bool isCheckRequired = false;
+    bool isChecked = false;
+    uint32_t arenaDepth = 0;
+    uint32_t currentPhaseMask = 0;
+    uint32_t slotIndex = 0;
+    core::Span declSpan;
+    std::vector<std::string> appliedMarks{};
+    std::vector<const frontend::Mark*> appliedMarkAsts{};
+};
+
+struct ProvidedBinding {
+    std::string_view paramName{};
+    const frontend::Expr* provideExpr = nullptr;
+    std::string_view localName{};
+};
+
+struct SemaContext {
+    core::ProjectProps props{};
+    TypeRegistry types;
+    std::unordered_map<std::string, ClassSymbol, TransparentStringHash, std::equal_to<>> classes; // key = FQN
+    std::unordered_map<TypeID, std::string> typeIdToFqn;
+    std::unordered_map<const frontend::ClassDecl*, std::string> declToFqn;
+
+    std::unordered_map<const frontend::Expr*, TypeID> exprTypes;
+    std::unordered_map<const frontend::Expr*, bool> implicitVarDecls;
+    std::unordered_map<const frontend::Expr*, const MethodSig*> resolvedCalls;
+    std::unordered_map<const frontend::EnumEntryDecl*, const MethodSig*> resolvedEnumEntries;
+    std::unordered_map<const frontend::ConstructStmt*, const MethodSig*> resolvedConstructs;
+    std::unordered_map<const frontend::LambdaExpr*, TypeID> lambdaTargets;
+    std::unordered_map<const frontend::MemberExpr*, TypeID> qualifiedBaseMember;
+    std::unordered_map<const frontend::TupleUnpackStmt*, std::vector<TypeID>> tupleUnpackTypes;
+    std::unordered_map<const frontend::Expr*, int64_t> constIntValues;
+    std::unordered_map<const frontend::Expr*, std::vector<ProvidedBinding>> providedBindings;
+    std::unordered_map<const frontend::BinaryExpr*, uint32_t> phaseTransitions;
+    std::unordered_set<const frontend::Expr*> arenaEscapeMoves;
+    std::unordered_set<const frontend::Stmt*> fullSplitStmts;
+    std::unordered_map<const frontend::Expr*, TypeID> builtinTypeTargets;
+    std::unordered_map<const frontend::Expr*, bool> varargCallSites;
+    bool userUsesReflection = false;
+    std::deque<std::string> ownedStrings;
+    std::vector<std::unique_ptr<frontend::ClassDecl>> ownedClassDecls;
+    std::vector<std::unique_ptr<frontend::MethodDecl>> ownedMethodDecls;
+    std::vector<std::unique_ptr<frontend::FieldDecl>> ownedFieldDecls;
+    std::vector<std::unique_ptr<frontend::Stmt>> ownedStmts;
+    std::vector<std::unique_ptr<frontend::Expr>> ownedExprs;
+    std::vector<std::unique_ptr<frontend::Mark>> ownedMarks;
+    std::vector<ClassSymbol*> generatedClasses;
+    uint64_t nextMethodUid = 1;
+    std::vector<SemaDiagnostic> diagnostics;
+
+    std::string_view internString(std::string s) {
+        ownedStrings.push_back(std::move(s));
+        return ownedStrings.back();
+    }
+
+    const ClassSymbol* findClassByType(TypeID id) const noexcept {
+        const TypeID base = types.unwrapExact(id);
+        if (auto it = typeIdToFqn.find(base); it != typeIdToFqn.end()) {
+            if (auto cit = classes.find(it->second); cit != classes.end()) {
+                return &cit->second;
+            }
+        }
+        return nullptr;
+    }
+
+    ClassSymbol* findClassByDecl(const frontend::ClassDecl* decl) noexcept {
+        if (auto it = declToFqn.find(decl); it != declToFqn.end()) {
+            if (auto cit = classes.find(it->second); cit != classes.end()) {
+                return &cit->second;
+            }
+        }
+        return nullptr;
+    }
+
+    const ClassSymbol* findClassByDecl(const frontend::ClassDecl* decl) const noexcept {
+        if (auto it = declToFqn.find(decl); it != declToFqn.end()) {
+            if (auto cit = classes.find(it->second); cit != classes.end()) {
+                return &cit->second;
+            }
+        }
+        return nullptr;
+    }
+
+    bool hasErrors() const noexcept {
+        return std::any_of(diagnostics.begin(), diagnostics.end(),
+                           [](const SemaDiagnostic& d) { return !d.isWarning; });
+    }
+};
+
+} // namespace kinet::sema

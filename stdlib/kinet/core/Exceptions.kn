@@ -1,0 +1,99 @@
+namespace kinet.core;
+
+*no-gc
+public class Exception {
+    lock field message: string = "";
+
+    constructor {
+        -arg msg: string = "";
+        message = msg;
+    }
+
+    print {}
+    throw {}
+}
+
+*no-gc
+public class RuntimeException {
+    parent this public Exception;
+
+    constructor {
+        -arg msg: string = "";
+        construct Exception <- msg;
+    }
+}
+
+*no-gc
+public class CheckedException {
+    parent this public Exception;
+
+    constructor {
+        -arg msg: string = "";
+        construct Exception <- msg;
+    }
+}
+
+*no-gc
+public class Error {
+    parent this public Exception;
+
+    constructor {
+        -arg msg: string = "";
+        construct Exception <- msg;
+    }
+}
+
+*no-gc
+public class NullPointerException {
+    parent this public RuntimeException;
+
+    constructor {
+        -arg msg: string = "NullPointerException";
+        construct RuntimeException <- msg;
+    }
+}
+
+*no-gc
+public class IllegalStateException {
+    parent this public RuntimeException;
+
+    constructor {
+        -arg msg: string = "IllegalStateException";
+        construct RuntimeException <- msg;
+    }
+}
+
+*no-gc
+public class PhaseConflictException {
+    parent this public RuntimeException;
+
+    constructor {
+        -arg msg: string = "PhaseConflictException";
+        construct RuntimeException <- msg;
+    }
+}
+
+*no-gc
+public class ObjectIsExceptionOccuredException {
+    parent this public RuntimeException;
+
+    constructor {
+        -arg msg: string = "ObjectIsExceptionOccuredException";
+        construct RuntimeException <- msg;
+    }
+}
+
+*no-gc
+public lock class Exceptional<T> {
+    lock field err: Exception? = null;
+
+    hasException (bool) {
+        return err != null;
+    }
+
+    exception (Exception?) {
+        return err;
+    }
+
+    suppress {}
+}

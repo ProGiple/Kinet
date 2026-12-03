@@ -1,0 +1,8 @@
+build/
+cmake-build-*/
+src/build/
+.idea/
+.vscode/
+project.tar
+*.kbc
+*.o

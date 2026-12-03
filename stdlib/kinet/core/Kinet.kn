@@ -1,0 +1,6 @@
+namespace kinet.core;
+
+*no-gc
+public class Kinet {
+    class-manage lock gc {}
+}

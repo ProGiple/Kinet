@@ -1,0 +1,48 @@
+# Kinet Development Roadmap
+
+## Completed (Stages 1 – 6.1d, 144/144 tests passing)
+- **Frontend & Core:** Lexer, Pratt Parser, `props.kn` loader (`maxStructuresPerFile`, `disableGC`, `manageAccess`), `import` (`*`, `#`), strict numeric typing, `as` smart-casting, prohibition of variable shadowing.
+- **OOP & Type System:** Family Tree extending (no class diamonds + secondary base vtable specialization), `chain field`, `contract`, `embody`, `sealed`, `lambda-contract`, `template` (duck typing), `enum`, `frame` algebra (`+`/`-`), `*packed` frames (`bit[N]`/`sbit[N]` + `sizeOf`), zero-alloc union types (`||`), `when`/`that` exhaustiveness, `provide`/`provided`/`*auto-providing`, compile-time `phase` & atomic `shared phase` (`PhaseCas`).
+- **Memory & Exceptions:** Tri-color incremental Mark-and-Sweep GC + `SlabAllocator`, chunked `arena` + escape analysis, stack-unwinding `throw`/`try` + LIFO `defer` (`always`/`return`/`exception`) + zero-alloc `Exceptional<T>` (`T~`), 24B SSO/Static/Heap `StringFrame` + `$[expr]` interpolation.
+- **Compiler & Metaprogramming:** AST constant folding, dead branch elimination, static `arena` pre-sizing, peephole bytecode optimizer, binary `.kbc` serializer (`kn build` / `kn run file.kbc`), `lazy` methods (`Lazy<T>`) & `lazy class-manage` locals, `mark-processor` with child target navigation, lambda AST templates, meta-mark composition, `compileFinish`, unified `ReflectTarget`/`TypeMeta`/`FieldMeta`/`MethodMeta`/`ParamMeta` reflection, runtime `Class`/`Types`, typed builders (`CompileArgument`, `methodBuilder`, `fieldBuilder`, `constructorBuilder`, `destructorBuilder`, `classBuilder`), return-type auto-inference, and in-place AST mutations.
+
+---
+
+## Remaining Stages to v1.0
+
+### Stage 6.1d — Unified Reflection Hierarchy & Typed Builders
+- [x] **Shared Read-Only Contracts (`stdlib/kinet/core/Reflect.kn`):**
+  - `ReflectTarget` (`name`, `hasMark`, `getMark`, `getMarks`, `markCount`).
+  - `TypeMeta` (`fqn`, `namespaceName`, `fields`, `methods`, `constructors`, `parents`, `contracts`, `getField`, `getMethod`, `getMethods`, `isFrame`, `isContract`, `isEnum`, `isSealed`, `isPacked`, `isLock`, `isNoGc`, `sizeOf`).
+  - `FieldMeta`, `MethodMeta`, `ParamMeta`.
+- [x] **Runtime `Class` & `Types`:**
+  - Extend `classOf(...)` to primitives (`int`, `long`, `double`, `bool`, `string`, `none`, `any`).
+  - Type combinators on `Class`: `.nullable`, `.array`, `.exceptional`, `.exact`, `.or`, `.atPhase`, plus `Types.tuple`, `Types.bit`, `Types.sbit`.
+  - Enums `Access`, `MemoryColor`, `DeferKind`.
+- [x] **Typed Builders & `CompileArgument`:**
+  - `CompileArgument` (`classOf(...)`, auto-naming `arg0`/`arg1` with collision avoidance, `defaultValue`, `lock`, `link`, `provided`, `memoryColor`, `.select <- method`).
+  - `cls.methodBuilder` (`setName`, `setAccess`, `setUnifier`, `setNoGc`, `setOverrideFor`, `requirePhases`, `appendArguments`, `addRequire`, `body` with automatic return-type inference from all `return` statements, `.build.register`).
+  - `cls.fieldBuilder` (`setName`, `setType`, `setAccess`, `setMemoryColor`, `setLock`, `setClassManage`, `setInitializer`, `aliasTo` for `chain field`, `addMark`, `.build.register`).
+  - `cls.constructorBuilder` (instance + `constructBase` and `class-manage` static initializer) & `cls.destructorBuilder`.
+  - Project-level builders in `compileFinish` (`CompileProject`): `classBuilder`, `frameBuilder`, `contractBuilder`, `lambdaContractBuilder`, `templateBuilder`, `enumBuilder`, plus `findClass`, `classesWithMark`, `subtypesOf`.
+- [x] **In-Place Mutation:**
+  - `method.appendArguments`, `method.addDefer`, `method.replaceBody`, `method.setReturnType`, `cls.removeField`, `cls.removeMethod`, `cls.addContract`, `cls.addParent`.
+
+### Stage 6.2 — Concurrency & Multithreading
+- [ ] `scoped class Thread` (explicit `.start`, deterministic `join` in `destructor`, `*no-gc` execution without GC safepoints).
+- [ ] `Channel<T>` (thread-safe MPMC queue enforcing move semantics for `scoped` and `phase` objects + compile-time `use-after-move`).
+- [ ] `AtomicInt`, `AtomicBool`, `Shared<T>` (atomic ref-counted pointer for `*no-gc`), thread-safe `lazy class-manage` (`std::call_once`).
+- [ ] `Tasks.scope` (structured concurrency allowing safe zero-copy `link` borrows across child tasks) and `async` / `wait` (`Incoming<T>`).
+
+### Stage 6.3 — `*runtime` Marks, C/C++ FFI & `kinet.io`
+- [ ] Persist `*runtime` mark metadata in `.kbc` (`Serializer.hpp`) and invoke `runtimeExecute` in `kinet-vm` alongside `RuntimeField` / `RuntimeMethod`.
+- [ ] C/C++ FFI (`import "header.h" from cpp;` / `extern "C"` + `RawPointer<T>` + `dlopen`/`dlsym` bridge).
+- [ ] `kinet.io`: `scoped class File`, `FileReader`, `FileWriter` (`read`, `readAll`, `write`, `append`).
+
+### Stage 6.4 — `kinet.net.http` & Release v1.0
+- [ ] Non-blocking TCP/HTTP engine (`epoll`/`poll` + zero-copy parser over 24B `StringFrame`).
+- [ ] `scoped class HttpClient` (keep-alive pool) & `scoped class HttpServer` with reusable per-request `arena`.
+- [ ] Both routing styles: minimalist (`server.get <- "/ping", ([ctx] => { ... });`) and declarative controllers via `mark-processor` (`*controller`, `*get`, `*post`, `*path`, `*body`).
+
+### Stage 7 (Post-v1.0) — Dual JIT + AOT Backend
+- [ ] Extract `libkinet-rt` C-ABI runtime + LLVM/Cranelift backend selectable via `props.kn` (`targetMode = VM | JIT | AOT`) and `kn build --aot`.

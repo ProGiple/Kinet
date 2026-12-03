@@ -1,0 +1,292 @@
+namespace kinet.core;
+
+*no-gc
+public enum Access {
+    PUBLIC;
+    PRIVATE;
+    PROTECTED;
+    INTERNAL;
+    PACKAGE;
+}
+
+*no-gc
+public enum MemoryColor {
+    VALUE;
+    SAFE;
+    SCOPED;
+    MANUAL;
+    ARENA;
+    BORROW_LINK;
+}
+
+*no-gc
+public enum DeferKind {
+    ALWAYS;
+    RETURN;
+    EXCEPTION;
+}
+
+public contract Mark {}
+
+public contract ReflectTarget {
+    embody name (string);
+    embody markCount (int);
+    embody hasMark (bool) {
+        -arg markName: string;
+    }
+    embody hasMark (bool) {
+        -arg markType: Class;
+    }
+    embody getMark (Mark?) {
+        -arg markName: string;
+    }
+    embody getMark (Mark?) {
+        -arg markType: Class;
+    }
+    embody getMarks (Mark[]);
+    embody getMarks (Mark[]) {
+        -arg markType: Class;
+    }
+}
+
+public contract ParamMeta {
+    contract this public ReflectTarget;
+
+    embody type (Class);
+    embody typeName (string);
+    embody memoryColor (MemoryColor);
+    embody isLock (bool);
+    embody isLink (bool);
+    embody isProvided (bool);
+    embody hasDefault (bool);
+}
+
+public contract FieldMeta {
+    contract this public ReflectTarget;
+
+    embody ownerClass (Class);
+    embody type (Class);
+    embody typeName (string);
+    embody access (Access);
+    embody memoryColor (MemoryColor);
+    embody isLock (bool);
+    embody isEmbody (bool);
+    embody isClassManage (bool);
+    embody isChain (bool);
+    embody hasInitializer (bool);
+}
+
+public contract MethodMeta {
+    contract this public ReflectTarget;
+
+    embody ownerClass (Class);
+    embody returnType (Class);
+    embody returnTypeName (string);
+    embody access (Access);
+    embody unifier (string);
+    embody paramCount (int);
+    embody params (ParamMeta[]);
+    embody isLock (bool);
+    embody isEmbody (bool);
+    embody isClassManage (bool);
+    embody isNoGc (bool);
+    embody isAsync (bool);
+    embody isLazy (bool);
+    embody isConstructor (bool);
+    embody isDestructor (bool);
+}
+
+public contract TypeMeta {
+    contract this public ReflectTarget;
+
+    embody fqn (string);
+    embody namespaceName (string);
+    embody access (Access);
+    embody fields (FieldMeta[]);
+    embody methods (MethodMeta[]);
+    embody constructors (MethodMeta[]);
+    embody parents (TypeMeta[]);
+    embody contracts (TypeMeta[]);
+    embody fieldCount (int);
+    embody methodCount (int);
+    embody hasField (bool) {
+        -arg fieldName: string;
+    }
+    embody hasMethod (bool) {
+        -arg methodName: string;
+    }
+    embody getField (FieldMeta?) {
+        -arg fieldName: string;
+    }
+    embody getMethod (MethodMeta?) {
+        -arg methodName: string;
+    }
+    embody getMethods (MethodMeta[]) {
+        -arg methodName: string;
+    }
+    embody isFrame (bool);
+    embody isContract (bool);
+    embody isEnum (bool);
+    embody isSealed (bool);
+    embody isAbstract (bool);
+    embody isPacked (bool);
+    embody isLock (bool);
+    embody isNoGc (bool);
+    embody isPrimitive (bool);
+    embody sizeOf (int);
+}
+
+*no-gc
+public lock class RuntimeParam {
+    contract this public ParamMeta;
+
+    override name (string) { return ""; }
+    override markCount (int) { return 0; }
+    override hasMark (bool) { -arg markName: string; return false; }
+    override hasMark (bool) { -arg markType: Class; return false; }
+    override getMark (Mark?) { -arg markName: string; return null; }
+    override getMark (Mark?) { -arg markType: Class; return null; }
+    override getMarks (Mark[]) { return []; }
+    override getMarks (Mark[]) { -arg markType: Class; return []; }
+
+    override type (Class) { return classOf(none); }
+    override typeName (string) { return ""; }
+    override memoryColor (MemoryColor) { return MemoryColor.SAFE; }
+    override isLock (bool) { return false; }
+    override isLink (bool) { return false; }
+    override isProvided (bool) { return false; }
+    override hasDefault (bool) { return false; }
+}
+
+*no-gc
+public lock class RuntimeField {
+    contract this public FieldMeta;
+
+    override name (string) { return ""; }
+    override markCount (int) { return 0; }
+    override hasMark (bool) { -arg markName: string; return false; }
+    override hasMark (bool) { -arg markType: Class; return false; }
+    override getMark (Mark?) { -arg markName: string; return null; }
+    override getMark (Mark?) { -arg markType: Class; return null; }
+    override getMarks (Mark[]) { return []; }
+    override getMarks (Mark[]) { -arg markType: Class; return []; }
+
+    override ownerClass (Class) { return classOf(none); }
+    override type (Class) { return classOf(none); }
+    override typeName (string) { return ""; }
+    override access (Access) { return Access.PUBLIC; }
+    override memoryColor (MemoryColor) { return MemoryColor.SAFE; }
+    override isLock (bool) { return false; }
+    override isEmbody (bool) { return false; }
+    override isClassManage (bool) { return false; }
+    override isChain (bool) { return false; }
+    override hasInitializer (bool) { return false; }
+}
+
+*no-gc
+public lock class RuntimeMethod {
+    contract this public MethodMeta;
+
+    override name (string) { return ""; }
+    override markCount (int) { return 0; }
+    override hasMark (bool) { -arg markName: string; return false; }
+    override hasMark (bool) { -arg markType: Class; return false; }
+    override getMark (Mark?) { -arg markName: string; return null; }
+    override getMark (Mark?) { -arg markType: Class; return null; }
+    override getMarks (Mark[]) { return []; }
+    override getMarks (Mark[]) { -arg markType: Class; return []; }
+
+    override ownerClass (Class) { return classOf(none); }
+    override returnType (Class) { return classOf(none); }
+    override returnTypeName (string) { return ""; }
+    override access (Access) { return Access.PUBLIC; }
+    override unifier (string) { return "0"; }
+    override paramCount (int) { return 0; }
+    override params (RuntimeParam[]) { return []; }
+    override isLock (bool) { return false; }
+    override isEmbody (bool) { return false; }
+    override isClassManage (bool) { return false; }
+    override isNoGc (bool) { return false; }
+    override isAsync (bool) { return false; }
+    override isLazy (bool) { return false; }
+    override isConstructor (bool) { return false; }
+    override isDestructor (bool) { return false; }
+}
+
+*no-gc
+public lock class Class {
+    contract this public TypeMeta;
+
+    override name (string) { return ""; }
+    override markCount (int) { return 0; }
+    override hasMark (bool) { -arg markName: string; return false; }
+    override hasMark (bool) { -arg markType: Class; return false; }
+    override getMark (Mark?) { -arg markName: string; return null; }
+    override getMark (Mark?) { -arg markType: Class; return null; }
+    override getMarks (Mark[]) { return []; }
+    override getMarks (Mark[]) { -arg markType: Class; return []; }
+
+    override fqn (string) { return ""; }
+    override namespaceName (string) { return ""; }
+    override access (Access) { return Access.PUBLIC; }
+    override fields (RuntimeField[]) { return []; }
+    override methods (RuntimeMethod[]) { return []; }
+    override constructors (RuntimeMethod[]) { return []; }
+    override parents (Class[]) { return []; }
+    override contracts (Class[]) { return []; }
+    override fieldCount (int) { return 0; }
+    override methodCount (int) { return 0; }
+    override hasField (bool) { -arg fieldName: string; return false; }
+    override hasMethod (bool) { -arg methodName: string; return false; }
+    override getField (RuntimeField?) { -arg fieldName: string; return null; }
+    override getMethod (RuntimeMethod?) { -arg methodName: string; return null; }
+    override getMethods (RuntimeMethod[]) { -arg methodName: string; return []; }
+    override isFrame (bool) { return false; }
+    override isContract (bool) { return false; }
+    override isEnum (bool) { return false; }
+    override isSealed (bool) { return false; }
+    override isAbstract (bool) { return false; }
+    override isPacked (bool) { return false; }
+    override isLock (bool) { return false; }
+    override isNoGc (bool) { return false; }
+    override isPrimitive (bool) { return false; }
+    override sizeOf (int) { return 0; }
+
+    // Type combinators
+    nullable (Class) { return this; }
+    array (Class) { return this; }
+    exceptional (Class) { return this; }
+    exact (Class) { return this; }
+    or (Class) { -arg other: Class; return this; }
+    atPhase (Class) { -arg phaseNames: string[]; return this; }
+
+    // Introspection helpers
+    isNullable (bool) { return false; }
+    isArray (bool) { return false; }
+    isExceptional (bool) { return false; }
+    isExact (bool) { return false; }
+    isUnion (bool) { return false; }
+    isTuple (bool) { return false; }
+    isPhased (bool) { return false; }
+    innerType (Class?) { return null; }
+    elementTypes (Class[]) { return []; }
+    equals (bool) { -arg other: Class; return false; }
+}
+
+*no-gc
+public lock class Types {
+    class-manage tuple (Class) {
+        -arg elemTypes: Class[];
+        return classOf(none);
+    }
+
+    class-manage bit (Class) {
+        -arg width: int;
+        return classOf(int);
+    }
+
+    class-manage sbit (Class) {
+        -arg width: int;
+        return classOf(int);
+    }
+}

@@ -1,0 +1,219 @@
+#pragma once
+
+#include "kinet/frontend/Ast.hpp"
+#include "kinet/sema/Marks.hpp"
+#include "kinet/sema/SemaContext.hpp"
+
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace kinet::sema {
+
+class TypeChecker {
+public:
+    using ProcessorBinder = std::function<void(const std::vector<const frontend::Program*>&,
+                                               const SemaContext&,
+                                               MarkRegistry&)>;
+
+    explicit TypeChecker(bool globalNoGc = false, bool checkInfiniteLoops = true) noexcept
+        : globalNoGc_(globalNoGc), checkInfiniteLoops_(checkInfiniteLoops) {}
+
+    void setProcessorBinder(ProcessorBinder binder) noexcept { processorBinder_ = std::move(binder); }
+
+    SemaContext analyze(const std::vector<const frontend::Program*>& programs);
+    SemaContext analyze(const frontend::Program& program);
+
+    MarkRegistry& marks() noexcept { return marks_; }
+    const MarkRegistry& marks() const noexcept { return marks_; }
+
+private:
+    struct NarrowingFact {
+        std::string_view varName{};
+        TypeID targetType = kErrorType;
+    };
+
+    struct ProgramImportScope {
+        std::string namespaceName{};
+        std::unordered_map<std::string, std::string, TransparentStringHash, std::equal_to<>> explicitTypes{}; // shortName -> FQN
+        std::vector<std::string> wildcardNamespaces{};
+        bool globalWildcard = false;
+    };
+
+    struct ActiveProvide {
+        std::vector<std::string_view> path{};
+        TypeID type = kErrorType;
+        const frontend::Expr* expr = nullptr;
+        core::Span span{};
+    };
+
+    static std::string joinPath(const std::vector<std::string_view>& parts);
+    void buildImportScopes(const std::vector<const frontend::Program*>& programs);
+    TypeID resolveNamedType(std::string_view name, core::Span span);
+
+    void extractProjectProps(const std::vector<const frontend::Program*>& programs);
+    void collectDeclarations(const std::vector<const frontend::Program*>& programs);
+    void collectClassMembers(const frontend::ClassDecl& cls, ClassSymbol& sym, core::Span declSpan, bool runMarks);
+    void resolveFrameAlgebra(const frontend::ClassDecl& cls, ClassSymbol& sym, core::Span declSpan);
+    void validateFamilyTree(const ClassSymbol& sym, core::Span declSpan);
+    bool satisfiesTemplate(TypeID candidate, const ClassSymbol& tmpl) const noexcept;
+    std::optional<MemoryColor> effectiveClassColor(TypeID type) const noexcept;
+    std::string suggestClosestIdent(std::string_view name) const;
+    std::string suggestClosestType(std::string_view name) const;
+    bool isCheckRequiredType(TypeID type) const noexcept;
+    void markCheckedInExpr(const frontend::Expr& expr) noexcept;
+    void registerUserMark(const frontend::ClassDecl& cls, ClassSymbol& sym);
+    bool isAllowedMarkFieldType(TypeID type) const noexcept;
+    bool matchMarkArgs(const MarkDefinition& def,
+                       const frontend::Mark& mark,
+                       const std::vector<TypeID>& argTypes);
+    void applyMarks(const std::vector<frontend::Mark>& marks,
+                    MarkTarget target,
+                    ClassSymbol* cls = nullptr,
+                    FieldSig* field = nullptr,
+                    MethodSig* method = nullptr,
+                    ParamSig* param = nullptr,
+                    LocalSymbol* local = nullptr,
+                    const frontend::Stmt* stmt = nullptr);
+    TypeID resolveTypeRef(const frontend::TypeRef& ref);
+
+    void checkClass(ClassSymbol& cls);
+    void checkMethod(ClassSymbol& cls, MethodSig& sig);
+    void checkStmt(const frontend::Stmt& stmt);
+    void checkBlock(const frontend::BlockStmt& block);
+    void checkVarDecl(const frontend::VarDeclStmt& decl,
+                      const std::vector<frontend::Mark>& stmtMarks,
+                      core::Span span);
+    void checkIfStmt(const frontend::IfStmt& stmt);
+    void checkWhileStmt(const frontend::WhileStmt& stmt, core::Span span);
+    void checkDoWhileStmt(const frontend::DoWhileStmt& stmt, core::Span span);
+    void checkForCStmt(const frontend::ForCStmt& stmt, core::Span span);
+    void checkForInStmt(const frontend::ForInStmt& stmt);
+    void checkTryStmt(const frontend::TryStmt& stmt);
+    void checkDeleteStmt(const frontend::DeleteStmt& stmt, core::Span span);
+    void checkLoopControlStmt(const frontend::LoopControlStmt& stmt, core::Span span);
+    void checkReturnStmt(const frontend::ReturnStmt& stmt, core::Span span);
+    void checkDeferStmt(const frontend::DeferStmt& stmt);
+    void checkThatStmt(const frontend::ThatStmt& stmt, core::Span span);
+    void checkConstructStmt(const frontend::ConstructStmt& stmt, core::Span span);
+    void checkTupleUnpackStmt(const frontend::Stmt& stmtNode,
+                              const frontend::TupleUnpackStmt& stmt,
+                              const std::vector<frontend::Mark>& stmtMarks,
+                              core::Span span);
+    void checkArenaStmt(const frontend::ArenaStmt& stmt);
+    void checkProvideStmt(const frontend::ProvideStmt& stmt);
+    void finalizePackedFrame(ClassSymbol& sym, core::Span declSpan);
+    int64_t computeTypeSizeBytes(TypeID tid) const noexcept;
+    void scanMethodPhaseTransitions(const ClassSymbol& cls, MethodSig& sig);
+    std::string formatPhaseMask(const ClassSymbol& cls, uint32_t mask) const;
+    std::unordered_map<std::string_view, uint32_t> snapshotLocalPhases() const;
+    void restoreLocalPhases(const std::unordered_map<std::string_view, uint32_t>& snap);
+    void checkLoopPhaseInvariants(const std::unordered_map<std::string_view, uint32_t>& before, core::Span span);
+    TypeID checkWhenCommon(const frontend::Expr& subject,
+                           const std::vector<frontend::WhenBranch>& branches,
+                           TypeID expectedType,
+                           bool isExpr,
+                           core::Span span);
+
+    TypeID checkExpr(const frontend::Expr& expr, TypeID expectedType = kErrorType);
+    TypeID checkLiteralExpr(const frontend::LiteralExpr& expr);
+    TypeID checkIdentExpr(const frontend::Expr& exprNode, const frontend::IdentExpr& expr, TypeID expectedType);
+    TypeID checkUnaryExpr(const frontend::UnaryExpr& expr, core::Span span);
+    TypeID checkBinaryExpr(const frontend::BinaryExpr& expr, core::Span span);
+    TypeID checkTernaryExpr(const frontend::TernaryExpr& expr, core::Span span, TypeID expectedType);
+    TypeID checkMemberExpr(const frontend::Expr& exprNode, const frontend::MemberExpr& expr, TypeID expectedType);
+    TypeID checkIndexExpr(const frontend::IndexExpr& expr, core::Span span);
+    TypeID checkCallExpr(const frontend::CallExpr& expr, core::Span span, TypeID expectedType);
+    TypeID checkNewExpr(const frontend::NewExpr& expr);
+    TypeID checkUnifierExpr(const frontend::Expr& exprNode, const frontend::UnifierExpr& expr, TypeID expectedType);
+    TypeID checkCastExpr(const frontend::CastExpr& expr, core::Span span, TypeID expectedType);
+    TypeID checkArrayLiteralExpr(const frontend::ArrayLiteralExpr& expr, core::Span span, TypeID expectedType);
+    TypeID checkBuiltinOpExpr(const frontend::BuiltinOpExpr& expr, core::Span span);
+    TypeID checkLoopExpr(const frontend::LoopExpr& expr, core::Span span, TypeID expectedType);
+    TypeID checkCopyExpr(const frontend::CopyExpr& expr);
+    TypeID checkLambdaExpr(const frontend::LambdaExpr& expr, core::Span span, TypeID expectedType);
+    TypeID checkExceptionalWrapExpr(const frontend::ExceptionalWrapExpr& expr, core::Span span, TypeID expectedType);
+
+    struct ResolvedOverload {
+        const MethodSig* method = nullptr;
+        std::vector<int> argToParam{};
+        bool packTrailingVararg = false;
+    };
+
+    const FieldSig* findFieldInHierarchy(TypeID receiverType, std::string_view name) const noexcept;
+    std::vector<const MethodSig*> collectMethodCandidates(TypeID receiverType,
+                                                          std::string_view name,
+                                                          std::optional<std::string_view> unifier) const;
+    std::optional<ResolvedOverload> matchOverloadArgs(const MethodSig& sig,
+                                                      const std::vector<frontend::CallArg>& args,
+                                                      const std::vector<TypeID>& argTypes) const;
+    TypeID invokeMethodOnReceiver(const frontend::Expr* callSite,
+                                  TypeID receiverType,
+                                  std::string_view methodName,
+                                  std::optional<std::string_view> unifier,
+                                  const std::vector<frontend::CallArg>& args,
+                                  const std::vector<TypeID>& argTypes,
+                                  TypeID expectedType,
+                                  core::Span span);
+
+    void pushScope();
+    void popScope();
+    LocalSymbol* resolveLocal(std::string_view name) noexcept;
+    TypeID getEffectiveLocalType(const LocalSymbol& sym) const noexcept;
+    LocalSymbol* declareLocal(LocalSymbol sym);
+    void applyNarrowingInCurrentScope(std::string_view varName, TypeID targetType);
+    void invalidateBoolFactsFor(std::string_view varName);
+    std::optional<NarrowingFact> extractPositiveNarrowing(const frontend::Expr& cond, bool& isNegated);
+
+    bool isLockTarget(const frontend::Expr& expr) const noexcept;
+    bool isSubtypeOf(TypeID sub, TypeID super) const noexcept;
+    bool isAssignableWithHierarchy(TypeID target, TypeID source) const noexcept;
+    MemoryColor inferExprColor(const frontend::Expr& expr, TypeID type) const noexcept;
+    bool checkColorCompatible(ParamMode expected, MemoryColor actual, TypeID argType, core::Span span);
+    void validateAndTransferOwnership(MemoryColor targetColor,
+                                      const frontend::Expr& rhs,
+                                      TypeID rhsType,
+                                      core::Span span);
+
+    void checkObviousInfiniteLoop(const frontend::Expr& cond,
+                                  const frontend::Stmt& body,
+                                  const frontend::Expr* step,
+                                  core::Span span);
+
+    const ClassSymbol* findClassByType(TypeID id) const noexcept;
+    void reportError(std::string message, core::Span span,
+                     std::optional<core::Span> secondarySpan = std::nullopt,
+                     std::string secondaryLabel = {});
+    void reportWarning(std::string message, core::Span span);
+
+    bool globalNoGc_ = false;
+    bool checkInfiniteLoops_ = true;
+    ProcessorBinder processorBinder_{};
+    MarkRegistry marks_{};
+    SemaContext ctx_{};
+    std::vector<std::unordered_map<std::string_view, LocalSymbol>> scopes_{};
+    std::vector<std::unordered_map<std::string_view, TypeID>> narrowedScopes_{};
+    std::unordered_map<std::string_view, NarrowingFact> lockBoolFacts_{};
+
+    std::unordered_map<const frontend::Program*, ProgramImportScope> importScopes_{};
+    const frontend::Program* currentProgram_ = nullptr;
+    ClassSymbol* currentClass_ = nullptr;
+    MethodSig* currentMethod_ = nullptr;
+    uint32_t loopDepth_ = 0;
+    uint32_t tryDepth_ = 0;
+    uint32_t arenaDepth_ = 0;
+    bool inStaticLocalInit_ = false;
+    uint32_t nextSlot_ = 0;
+    std::vector<TypeID> whenResultStack_{};
+    std::vector<TypeID> whenInferredStack_{};
+    std::vector<std::vector<ActiveProvide>> provideScopes_{};
+    std::vector<TypeID> inferredReturns_{};
+    bool isInferringReturn_ = false;
+};
+
+} // namespace kinet::sema

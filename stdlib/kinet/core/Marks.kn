@@ -1,0 +1,79 @@
+namespace kinet.core;
+
+*no-gc
+public enum Application {
+    CLASS;
+    FRAME;
+    CONTRACT;
+    ENUM;
+    MARK;
+    MARK_PROCESSOR;
+    FIELD;
+    METHOD;
+    PARAM;
+    GENERIC_PARAM;
+    VAR;
+    LOOP;
+    STMT;
+    TYPE_DECL;
+    ANY;
+}
+
+*applicate <- Application.MARK
+public mark Applicate {
+    field targets: Application[];
+}
+
+*applicate <- Application.MARK
+public mark Repeatable {}
+
+*applicate <- Application.MARK
+public mark Runtime {}
+
+*applicate <- Application.MARK, Application.MARK_PROCESSOR
+public mark Order {
+    field priority: int;
+}
+
+*applicate <- Application.TYPE_DECL, Application.METHOD
+public mark NoGc {}
+
+*applicate <- Application.CLASS, Application.VAR
+public mark CheckRequire {}
+
+*applicate <- Application.FRAME
+public mark Packed {}
+
+*applicate <- Application.CLASS, Application.FRAME
+public mark Data {}
+
+*applicate <- Application.CLASS, Application.FRAME
+public mark AllArgsConstructor {}
+
+*applicate <- Application.FIELD, Application.CLASS, Application.FRAME
+public mark Setter {}
+
+*applicate <- Application.GENERIC_PARAM
+public mark Out {}
+
+*applicate <- Application.GENERIC_PARAM
+public mark In {}
+
+*applicate <- Application.VAR, Application.STMT
+public mark FullSplit {}
+
+*applicate <- Application.METHOD, Application.PARAM
+public mark AsyncThread {
+    field executor: any = null;
+}
+
+*applicate <- Application.METHOD
+public mark AutoProviding {}
+
+*applicate <- Application.TYPE_DECL, Application.METHOD, Application.STMT
+public mark Debug {}
+
+*applicate <- Application.METHOD
+public mark Props {
+    field path: string;
+}

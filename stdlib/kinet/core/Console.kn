@@ -1,0 +1,8 @@
+namespace kinet.core;
+
+*no-gc
+public class Console {
+    class-manage lock log {
+        lock -arg value: any;
+    }
+}

@@ -1,0 +1,83 @@
+namespace kinet.core;
+
+public mark-processor NoGcProcessor {
+    compileExecute {
+        -arg m: NoGc;
+        -arg target: CompileTarget;
+        if target as NoGcCompileTarget ng {
+            ng.setNoGc <- true;
+        }
+    }
+}
+
+public mark-processor AsyncThreadProcessor {
+    compileExecute {
+        -arg m: AsyncThread;
+        -arg target: CompileTarget;
+        if target as AsyncThreadCompileTarget at {
+            at.setAsyncThreadApplicate <- true;
+        }
+    }
+}
+
+public mark-processor CheckRequireProcessor {
+    compileExecute {
+        -arg m: CheckRequire;
+        -arg target: CompileTarget;
+        if target as CheckRequireCompileTarget cr {
+            cr.setCheckRequired <- true;
+        }
+    }
+}
+
+public mark-processor PackedProcessor {
+    compileExecute {
+        -arg m: Packed;
+        -arg target: CompileTarget;
+        if target as CompileClass cls {
+            cls.setPacked <- true;
+        }
+    }
+}
+
+public mark-processor AutoProvidingProcessor {
+    compileExecute {
+        -arg m: AutoProviding;
+        -arg target: CompileTarget;
+        if target as CompileMethod method {
+            method.setAutoProviding <- true;
+        }
+    }
+}
+
+public mark-processor FullSplitProcessor {
+    compileExecute {
+        -arg m: FullSplit;
+        -arg target: CompileTarget;
+        if target as CompileStmt stmt {
+            stmt.setFullSplit <- true;
+        }
+    }
+}
+
+public mark-processor SetterProcessor {
+    compileExecute {
+        -arg m: Setter;
+        -arg target: CompileTarget;
+        if target as CompileClass cls {
+            for f in cls.fields {
+                if !f.isLock {
+                    arg: CompileArgument = (CompileArgument.of <- f.type).build;
+                    mb: CompileMethodBuilder = cls.methodBuilder;
+                    mb.setName <- "set" + f.name.capitalize;
+                    mb.setClassManage <- f.isClassManage;
+                    mb.appendArguments <- arg;
+                    mb.body <- ([method] => {
+                        (f.select <- method) = (arg.select <- method);
+                    });
+                    mb.build.register;
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,1270 @@
+# Спецификация языка программирования Kinet
+
+> **Kinet** — статически типизированный, многопарадигмальный язык программирования общего назначения со своей регистровой виртуальной машиной (`kinet-vm`). Он сочетает строгую модульность и ООП-архитектуру Java, детерминированный контроль памяти и производительность C++, выразительный синтаксис C# и практичность Go (структурная типизация, каналы, неперемещающий инкрементальный GC без длинных пауз).
+
+## Содержание
+
+1. [Ознакомление, структура проекта и базовый синтаксис](#глава-1-ознакомление-структура-проекта-и-базовый-синтаксис)
+   * [1.1. Комбинированные данные (кортежи) и `*full-split`](#глава-11-комбинированные-данные-кортежи-и-full-split)
+   * [1.2. Именованные аргументы, значения по умолчанию (`any`) и варарги (`T[]`)](#глава-12-именованные-аргументы-значения-по-умолчанию-any-и-варарги-t)
+   * [1.3. Числа, строгая типизация, оператор `as` и запрет shadowing](#глава-13-числа-строгая-типизация-оператор-as-и-запрет-shadowing)
+2. [Точка входа](#глава-2-точка-входа)
+3. [Пропсы (`props.kn`) и режим `*no-gc`](#глава-3-пропсы-propskn-и-режим-no-gc)
+4. [Абстракция: `contract`, `embody`, `sealed` и вариантность](#глава-4-абстракция-contract-embody-sealed-и-вариантность)
+5. [Базовые структуры: `enum`, `frame`, циклы, условия, `async`, `lazy`, расширения](#глава-5-базовые-структуры-enum-frame-циклы-условия-async-lazy-расширения)
+6. [Перегрузка операторов](#глава-6-перегрузка-операторов)
+7. [Метки (`mark`), единая рефлексия (`*Meta`) и типобезопасные билдеры AST](#глава-7-метки-mark-единая-рефлексия-meta-и-типобезопасные-билдеры-ast)
+8. [Умная перегрузка методов и унификаторы (`^`)](#глава-8-умная-перегрузка-методов-и-унификаторы-)
+9. [Исключения, `try` и `Exceptional<T>` (`T~`)](#глава-9-исключения-try-и-exceptionalt-t)
+10. [Сырые указатели (`RawPointer<T>`)](#глава-10-сырые-указатели-rawpointert)
+11. [Прототипы (`Prototype<T>`)](#глава-11-прототипы-prototypet)
+12. [Дженерики и ограничения типов](#глава-12-дженерики-и-ограничения-типов)
+13. [Множественное наследование (Family Tree) и `chain field`](#глава-13-множественное-наследование-family-tree-и-chain-field)
+14. [Лямбда-контракты (`lambda-contract`)](#глава-14-лямбда-контракты-lambda-contract)
+15. [Неявные шаблоны (`template`)](#глава-15-неявные-шаблоны-template)
+16. [Точные типы (`lock Type`)](#глава-16-точные-типы-lock-type)
+17. [Контрактное программирование: `require` и `ensure`](#глава-17-контрактное-программирование-require-и-ensure)
+18. [Отложенные действия (`defer`)](#глава-18-отложенные-действия-defer)
+19. [Алгебра фреймов (`+` и `-`)](#глава-19-алгебра-фреймов--и--)
+20. [Трёхцветная модель памяти (`safe`, `scoped`, `manual`) и GC](#глава-20-трёхцветная-модель-памяти-safe-scoped-manual-и-gc)
+21. [Union-типы (`||`)](#глава-21-union-типы-)
+22. [`slice frame`, `*data`, `nameOf`, `classOf`, `wordOf`, `sizeOf`](#глава-22-slice-frame-data-nameof-classof-wordof-sizeof)
+23. [Продвинутый `when` и `that`](#глава-23-продвинутый-when-и-that)
+24. [C/C++ FFI](#глава-24-cc-ffi)
+25. [Многопоточность: `Thread`, `Tasks.scope`, `Channel<T>`](#глава-25-многопоточность-thread-tasksscope-channelt)
+26. [Строки (`StringFrame`) и интерполяция `$[expr]`](#глава-26-строки-stringframe-и-интерполяция-expr)
+27. [Проброс зависимостей: `provide`, `provided` и `*auto-providing`](#глава-27-проброс-зависимостей-provide-provided-и-auto-providing)
+28. [Арены памяти (`arena`) и escape-анализ](#глава-28-арены-памяти-arena-и-escape-анализ)
+29. [Упакованные фреймы (`*packed`, `bit[N]`, `sbit[N]`)](#глава-29-упакованные-фреймы-packed-bitn-sbitn)
+30. [Оптимизационный компилятор и `.kbc`](#глава-30-оптимизационный-компилятор-и-kbc)
+31. [Скрытые `class-manage` и `lazy class-manage` переменные методов](#глава-31-скрытые-class-manage-и-lazy-class-manage-переменные-методов)
+32. [Фазы состояний (`phase` и `shared phase`)](#глава-32-фазы-состояний-phase-и-shared-phase)
+33. [Сетевой стек и HTTP (`kinet.net.http`)](#глава-33-сетевой-стек-и-http-kinetnethttp)
+
+---
+
+## Глава 1. Ознакомление, структура проекта и базовый синтаксис
+
+### Описание
+Kinet строится по строгому структурному принципу: **никакой скриптизации вне типов**. Весь исполняемый код обязан находиться внутри одной из структур верхнего уровня: `class`, `frame`, `contract`, `lambda-contract`, `template`, `enum`, `mark`, `mark-processor` или `props`.
+
+В одном `.kn`-файле может располагаться от `1` до `N` структур (по умолчанию `N = -1` — без ограничений; лимит задаётся в `props.kn`). Пакет `kinet.core` (стандартная библиотека `Prelude`) подключается автоматически во все файлы.
+
+**Импорты поддерживают 4 формы:**
+* `import a.b.c.File;` — импорт всех публичных структур файла `File` или класса `File`.
+* `import a.b.c.File#Structure;` — точечный импорт конкретной структуры `Structure` из файла `File`.
+* `import a.b.c.*;` — импорт всех публичных структур пакета `a.b.c`.
+* `import *;` — глобальный импорт.
+
+**Ключевая особенность синтаксиса — потоковые вызовы `<-` и запрет `()` на вызовах:**
+В Kinet круглые скобки `()` на вызовах методов **строго запрещены** (ошибка парсинга). Аргументы передаются потоково через `<-`, а методы без аргументов вызываются просто по имени (`user.save;`, `str.len`). Круглые скобки используются только для группировки выражений, кортежей, списка возвращаемых типов метода, лямбд и встроенных compile-time операторов (`classOf(...)`, `wordOf(...)`, `nameOf(...)`, `sizeOf(...)`).
+
+### Пример кода
+```kinet
+namespace com.example.service;
+
+import com.example.models.User;
+import com.example.models.Entities#Order;
+import com.example.util.*;
+
+public lock class OrderProcessor<T, U> {
+    class-manage field defaultTax: int = 20;
+    class-manage lock field version: string = "1.0";
+
+    parent this private BaseProcessor<T>;
+    contract this protected Serializable<U>;
+    extend T protected U;
+
+    lock field tag: U;
+
+    constructor {
+        argument initTag: U;
+        construct BaseProcessor <- startIndex: 0;
+        tag = initTag;
+    }
+
+    constructor^"empty" {
+        construct BaseProcessor <- startIndex: 0;
+    }
+
+    destructor {
+        Console.log <- "Processor destroyed";
+    }
+
+    package-protected calcSumAndAvg (int, double) {
+        -arg a: int;
+        -arg b: int;
+        require a >= 0 && b >= 0;
+
+        sum = a + b;
+        return sum, (sum as double) / 2.0;
+    }
+
+    project-protected addRef {
+        -arg delta: int;
+        link -arg target: int;
+        target += delta;
+    }
+}
+```
+
+### Как это работает внутри
+* **Порядок секций метода:** парсер на уровне грамматики контролирует строгий порядок внутри `{ ... }` метода:
+  1. объявление всех аргументов (`argument` / `-arg`);
+  2. ограничения дженериков (`parent` / `contract` / `extend`);
+  3. предусловия `require`;
+  4. исполняемое тело метода.
+* **Разрешение конфликтов импорта:** если два wildcard-импорта (`import a.*;` и `import b.*;`) содержат тип с одинаковым именем, компилятор выдаёт ошибку неоднозначности. Явный импорт `import a.File#Item;` всегда имеет высший приоритет и снимает конфликт.
+
+### Ограничения и нюансы
+* `lock` на классе запрещает наследование от него (аналог `final` в Java).
+* `class-manage` — аналог `static` (принадлежит классу, не получает скрытый регистр `this`).
+* Вызов `Console.log("hi");` — **ошибка компиляции**; правильно: `Console.log <- "hi";`.
+* При вложенных потоковых вызовах с несколькими аргументами используйте группировку скобками: `calc <- (getA <- 1, 2), 3;`.
+
+---
+
+### Глава 1.1. Комбинированные данные (кортежи) и `*full-split`
+
+#### Описание
+Метод может возвращать несколько значений одновременно через кортеж `(T1, T2, ...)`. Доступ к элементам осуществляется по константному целочисленному индексу `tup[0]`, а также поддерживается распаковка в переменные — полная, частичная (хвост собирается в подкортеж) и с явным указанием типов.
+
+#### Пример кода
+```kinet
+*no-gc
+class TupleDemo {
+    stats (int, int, string) {
+        return 10, 20, "ok";
+    }
+
+    run {
+        // Полная распаковка с проверкой 1-к-1 через *full-split
+        *full-split
+        a, b, status = stats;
+        Console.log <- a + b;
+
+        // Частичная распаковка: tail получает подкортеж (int, string)
+        head, tail = stats;
+        Console.log <- tail[0];
+        Console.log <- tail[1];
+    }
+}
+```
+
+#### Как это работает внутри
+* Кортеж в `kinet-vm` — это **zero-allocation value-тип**, занимающий $\sum \text{slotWidth}(T_i)$ смежных 64-битных слотов на стеке регистров (например, `(int, string)` занимает $1 + 3 = 4$ слота).
+* Распаковка `a, b, c = stats;` выделяет переменные смежно и записывает результат вызова напрямую в их базовый регистр без лишнего копирования.
+* Ссылочные элементы кортежа автоматически регистрируются в GC Stack Map (`FunctionChunk::refRegSlots`), а строки внутри кортежа освобождаются при выходе из скоупа (`StrFree`).
+* Метка `*full-split` реализована без хардкода через нативный `FullSplitProcessor` в `stdlib/kinet/core/Processors.kn`.
+
+#### Ограничения и нюансы
+* Индекс кортежа обязан быть константным целочисленным литералом (`tup[0]`); динамический индекс `tup[i]` запрещён, так как элементы могут иметь разные типы и ширину в слотах.
+* Под меткой `*full-split` распаковка `a, b = stats;` (2 переменные из 3 элементов) вызывает **ошибку компиляции**.
+
+---
+
+### Глава 1.2. Именованные аргументы, значения по умолчанию (`any`) и варарги (`T[]`)
+
+#### Описание
+Методы и конструкторы поддерживают позиционные аргументы, именованные аргументы (в произвольном порядке после позиционных), вычисляемые значения по умолчанию (с пропуском через `any`) и варарги через обычные массивы `T[]`.
+
+#### Пример кода
+```kinet
+class NetClient {
+    connect {
+        -arg host: string;
+        -arg port: int = 8080;
+        -arg timeoutMs: int = 3000;
+        Console.log <- "$[host]:$[port] ($[timeoutMs]ms)";
+    }
+
+    sumAll (int) {
+        -arg nums: int[];
+        acc: int = 0;
+        for n in nums { acc += n; }
+        return acc;
+    }
+
+    demo {
+        connect <- "localhost";
+        connect <- "localhost", timeoutMs: 5000;
+        connect <- "localhost", any, 1500; // port берётся по умолчанию (8080)
+        Console.log <- sumAll <- 10, 20, 30;
+        Console.log <- sumAll <- [10, 20, 30];
+    }
+}
+```
+
+#### Ограничения и нюансы
+* Позиционный аргумент **не может** идти после именованного.
+* Передача `any` в параметр без значения по умолчанию — ошибка компиляции.
+* Литералы массивов `[1, 2]` позволяют передавать несколько массивов подряд (`merge <- [1, 2], [3, 4]`), чего нельзя сделать в языках с плоскими varargs.
+
+---
+
+### Глава 1.3. Числа, строгая типизация, оператор `as` и запрет shadowing
+
+#### Описание
+* **Примитивы:** знаковые `byte` (8), `short` (16), `int` (32), `long` (64); беззнаковые `ubyte`, `ushort`, `uint`, `ulong`; дробные `float` (32), `double` (64); `bool`, `none`, `any`; битовые `bit[N]` и `sbit[N]` (для `*packed`).
+* **Разделители разрядов:** `1_000_000`, `0xFF_00U`, `0b1010_0101`, суффиксы `L`, `U`, `UL`, `F`.
+* **Строгие числовые переменные + умные литералы:** смешивание переменных разных числовых типов (`intVar + doubleVar`) запрещено — требуется явный `intVar as double + doubleVar`. Нетипизированные литералы (`10`, `3.14`) адаптируются к контексту (`d: double = 10;`).
+* **Единый оператор `as`:** заменяет `is` и C-каст `(Type)x`. В выражениях — явное приведение или выбор перегрузки по возвращаемому типу (`val as double`, `get as int`). В булевых контекстах (`if`, `while`, `when`, `lock flag: bool = x as T`) — безопасная проверка типа с умным сужением.
+* **Запрет shadowing:** нельзя переобъявлять локальную переменную с тем же именем во вложенном блоке одного метода.
+
+#### Пример кода
+```kinet
+contract ISizeable {
+    embody size (int);
+}
+
+class Box {
+    tag (string) { return "box"; }
+}
+
+class CastDemo {
+    inspect {
+        -arg box: Box;
+        // Пересечение типов (Box & ISizeable): доступны методы обоих типов
+        if box as ISizeable {
+            Console.log <- box.tag;
+            Console.log <- box.size;
+        }
+        // С привязкой новой переменной-алиаса
+        if box as ISizeable sz {
+            Console.log <- sz.size;
+        }
+        // Через lock bool и ранний выход (guard)
+        lock ok: bool = box as ISizeable;
+        if !ok { return; }
+        Console.log <- box.size;
+    }
+}
+```
+
+#### Как это работает внутри
+* При `if x as T` без алиаса `TypeChecker` создаёт пересечение типов `Original & T` в `narrowedScopes_`. Изменяемые `bool`-переменные не сужают тип; при переприсваивании `x` факты о сужении сбрасываются.
+* В рантайме проверка ссылочного типа компилируется в `OpCode::IsInstance`, который проверяет `classIdx` и транзитивный список `baseClassIndices`.
+* Логические `&&` и `||` работают лениво (short-circuit evaluation): при `a && b` если `a == false`, выражение `b` не вычисляется.
+
+---
+
+## Глава 2. Точка входа
+
+### Описание
+Точка входа программы — метод `startProgram` (или `main`) внутри класса. К ней можно прикрепить метку `*props <- "props.kn"`, указывающую конфигурацию проекта.
+
+### Пример кода
+```kinet
+namespace ;
+
+import *;
+
+class Main {
+    *props <- "props.kn"
+    startProgram (ProgramRequest) {
+        argument args: string[];
+        Console.log <- "Kinet app started";
+        return ProgramRequest.Default;
+    }
+}
+```
+
+### Как это работает внутри
+CLI (`kn run app.kn`) автоматически ищет метод `::main` или `::startProgram` (либо запускает указанный через `--entry Class::method`). Перед вызовом точки входа ВМ автоматически исполняет синтетическую функцию `$module_init`, если в проекте есть `enum`-варианты или статические инициализаторы.
+
+---
+
+## Глава 3. Пропсы (`props.kn`) и режим `*no-gc`
+
+### Описание
+Файл `props.kn` задаёт декларативно-императивную конфигурацию сборки на самом Kinet: лимит структур на файл, зависимости, плагины, кастомные модификаторы доступа (`manageAccess`) и глобальный флаг `disableGC`.
+
+### Пример кода
+```kinet
+namespace ;
+
+import Main;
+
+props PropsClass {
+    prop maxStructuresPerFile {
+        link -arg limit: int;
+        limit = -1; // -1 = без ограничений
+    }
+
+    prop depends {
+        link -arg list: DependList;
+        list.plug <- new Depend <- "kinet-mysql", "repository.kinet.hub", Scope.SHADE;
+    }
+
+    prop disableGC {
+        link -arg value: bool;
+        value = false; // true = весь проект в *no-gc, GC-зависимости запрещены
+    }
+}
+```
+
+### Как работает режим `*no-gc`
+Метка `*no-gc` обрабатывается нативным `NoGcProcessor` из `stdlib/kinet/core/Processors.kn`:
+* Если `*no-gc` стоит на классе — все его методы автоматически становятся `*no-gc`.
+* Внутри `*no-gc` меняются дефолты: голый ссылочный параметр `-arg x: T;` по умолчанию является `link`, голая локальная переменная и возвращаемое значение имеют цвет `scoped`, а `new T` выделяется напрямую в `Owned`-аллокатор (или текущую `arena`).
+* В `*no-gc`-программе ВМ **вообще не аллоцирует** структуры GC (`grayStack_`, `gcHead_` остаются пустыми — нулевой оверхед).
+
+### Ограничения и нюансы
+* Объявление `safe`-переменной или вызов метода без `*no-gc` из `*no-gc`-контекста — **ошибка компиляции**.
+
+---
+
+## Глава 4. Абстракция: `contract`, `embody`, `sealed` и вариантность
+
+### Описание
+* `contract` — интерфейс (может содержать `embody`-методы и `embody`-поля).
+* `embody` — объявление абстрактного члена без реализации/инициализатора. Наличие `embody` в обычном `class` автоматически делает класс абстрактным.
+* `sealed` — закрытая иерархия классов/контрактов: компилятор знает все подтипы и проверяет полноту `when` без ветки `other`.
+* Вариантность дженериков задаётся метками `*out T` (ковариантность) и `*in T` (контравариантность).
+
+### Пример кода
+```kinet
+project-protected contract Repository<*out T> {
+    embody field name: string;
+    embody findById (T?) {
+        -arg id: int;
+    }
+}
+
+sealed class Shape {}
+
+class Circle {
+    parent this public Shape;
+    field r: int = 5;
+}
+
+class Rect {
+    parent this public Shape;
+    field w: int = 3;
+    field h: int = 4;
+}
+```
+
+### Ограничения и нюансы
+* `embody`-метод не может иметь тела, а `embody`-поле — инициализатора.
+* Создание экземпляра `contract` или абстрактного класса через `new` — ошибка компиляции.
+
+---
+
+## Глава 5. Базовые структуры: `enum`, `frame`, циклы, условия, `async`, `lazy`, расширения
+
+### Описание
+* **`enum`** — объектные перечисления с полями, методами, несколькими конструкторами и унификаторами `^"id"`. Автоматически имеют `lock`-поля `ordinal: int` и `name: string`.
+* **`frame`** — value-структура (аналог `struct` в C++). Не управляется GC (`safe` запрещён), поля по умолчанию `public`, допускает только `contract` (`parent` и `extend` запрещены).
+* **Условия и циклы:** `if / else-if / else / after`, `for x in collection`, `for-reverse x in collection`, диапазоны `1..10` (включительно) и `0..<10` (полуоткрытый) с `step`, C-цикл `for i: int = 0, i < 10, i++`, `while cond do { ... }`, `do { ... } while cond;`.
+* **Ветки `else` и `after` у циклов:** `else` выполняется, если цикл не сделал ни одной итерации (запрещён для `do-while`); `after` выполняется всегда (включая выход по `return` или `break`).
+* **Циклы как выражения:** `ran: bool = for i in 1..3 { }` (`true`, если $\ge 1$ итерация), `cnt: int = for i in 1..4 { }` (число итераций).
+* **Именованные выходы `loop^N`:** `loop^0.break;` / `loop^0.proceed;` обращаются к циклу по индексу вложенности от внешнего (`0`) к внутреннему.
+* **`async` / `wait` / `lazy`:** `async` оборачивает возврат в `Incoming<T>`, `lazy` — в кэшируемый `Lazy<T>` (сброс через `.suppress`).
+* **Null-безопасность:** `obj?member`, `a ?? b`, `a ?= b`, `nonNull! = expr;`.
+* **Методы расширения:** `string:toInt (int) { -arg head: string; ... }` и статические `class-manage string:fromInt (string) { ... }`.
+
+### Пример кода
+```kinet
+*no-gc
+enum Color {
+    RED <- 1;
+    GREEN^"boost" <- 2;
+
+    field code: int = 0;
+    constructor { -arg c: int; code = c; }
+    constructor^"boost" { -arg c: int; code = c * 10; }
+
+    label (string) { return "$[name]#$[ordinal]=$[code]"; }
+}
+
+*no-gc
+class FlowDemo {
+    run {
+        sum: int = 0;
+        for i in 0..<10 step 2 { sum += i; }
+        else { Console.log <- "empty"; }
+        after { Console.log <- "done: $[sum]"; }
+
+        for a in 1..5 {
+            for b in 1..5 {
+                if a == 2 && b == 3 { loop^0.break; }
+            }
+        }
+    }
+}
+```
+
+### Ограничения и нюансы
+* `new Color` для `enum` запрещён — варианты создаются один раз в `$module_init`.
+* `TypeChecker` выполняет статическую проверку на **очевидные бесконечные циклы** (если условие не зависит от вызовов, переменные условия не меняются в теле/шаге и нет `break`/`return` — ошибка компиляции).
+
+---
+
+## Глава 6. Перегрузка операторов
+
+### Описание
+Позволяет переопределять стандартные операторы (`+`, `-`, `*`, `/`, `%`, `[]`, `==`, `!=`, `<`, `>`, `<C> operatorCAST (C)`) для `class` и `frame`.
+
+### Пример кода
+```kinet
+frame Vec2 {
+    field x: int = 0;
+    field y: int = 0;
+
+    operator[] (int) {
+        -arg idx: int;
+        return idx == 0 ? x : y;
+    }
+
+    operator+ (Vec2) {
+        -arg other: Vec2;
+        res: Vec2 = new Vec2;
+        res.x = this.x + other.x;
+        res.y = this.y + other.y;
+        return res;
+    }
+}
+```
+
+### Ограничения и нюансы
+* Создавать произвольные новые символы операторов запрещено.
+* Переопределять базовые операторы доступа `.` и потокового вызова `<-` строго запрещено.
+
+---
+
+## Глава 7. Метки (`mark`), единая рефлексия (`*Meta`) и типобезопасные билдеры AST
+
+### Описание
+Система `mark` / `mark-processor` объединяет compile-time метапрограммирование (Spring + Lombok без рефлексии и прокси) и рантайм-интроспекцию в **единой иерархии контрактов**:
+
+1. **Единые read-only контракты рефлексии (`kinet.core`):**
+   * `ReflectTarget`: `name (string)`, `markCount (int)`, `hasMark <- classOf(M)`, `getMark <- classOf(M)`, `getMarks <- classOf(M)`
+   * `TypeMeta` (наследует `ReflectTarget`): `fqn`, `namespaceName`, `fields`, `methods`, `constructors`, `parents`, `contracts`, `getField <- name`, `getMethod <- name`, `getMethods <- name`, `isFrame`, `isContract`, `isEnum`, `isSealed`, `isPacked`, `isLock`, `isNoGc`, `sizeOf`
+   * `FieldMeta` (наследует `ReflectTarget`): `owner`, `type (Class)`, `isLock`, `isClassManage`, `isEmbody`, `hasInitializer`, `memoryColor (MemoryColor)`
+   * `MethodMeta` (наследует `ReflectTarget`): `owner`, `returnType (Class)`, `params`, `getParam <- name/idx`, `unifier`, `isLock`, `isClassManage`, `isAsync`, `isConstructor`, `isDestructor`
+   * `ParamMeta` (наследует `ReflectTarget`): `owner`, `type (Class)`, `index (int)`, `isLock`, `isLink`, `isProvided`, `hasDefault`, `memoryColor (MemoryColor)`
+   * Контракты мутации (только compile-time): `Lockable`, `ClassManageable`, `NoGcCapable`, `CheckRequireCapable`, `AsyncThreadCapable`.
+
+2. **Типы как объекты `Class` (`classOf` + комбинаторы):**
+   * `classOf(...)` работает для любых типов, включая примитивы (`classOf(int)`, `classOf(double)`, `classOf(string)`, `classOf(User)`).
+   * Комбинаторы типов на `Class` и `Types`: `.nullable` (`T?`), `.array` (`T[]`), `.exceptional` (`T~`), `.exact` (`lock T`), `.or <- U` (`T || U`), `.atPhase <- "Active"` (`T@Active`), `Types.tuple <- T1, T2`, `Types.bit <- 4`, `Types.sbit <- 4`.
+
+3. **Типобезопасные билдеры без сырых строк кода:**
+   * `CompileArgument` — конструирование параметров с автоименами (`arg0`, `arg1`, ... с защитой от коллизий), `defaultValue`, `lock`, `link`, `provided`, `memoryColor` и доступом в лямбде через `arg.select <- method`.
+   * `cls.methodBuilder`, `cls.fieldBuilder` (включая `aliasTo <- baseField` для `chain field`), `cls.constructorBuilder`, `cls.destructorBuilder` и билдеры уровня проекта в `compileFinish` (`project.classBuilder`, `frameBuilder`, `contractBuilder`, `lambdaContractBuilder`, `templateBuilder`, `enumBuilder`).
+   * Возвращаемый тип метода в `methodBuilder` выводится автоматически по всем `return` в теле (если не задан явно через `setReturnType`), а `ensure` пишется прямо внутри лямбды тела.
+
+4. **Редактирование уже существующих структур и композиция меток:**
+   * На существующих `CompileMethod`, `CompileField`, `CompileClass` доступны `appendArguments`, `addRequire`, `prependBody`, `appendBody`, `replaceBody`, `addDefer`, `addMark`, `addGetter`, `addSetter`, `removeField`, `removeMethod`.
+   * На объявление `mark` можно вешать другие метки (мета-метки как `@RestController` в Spring), а `compileFinish { -arg project: CompileProject; }` даёт межклассовый проход (`project.classesWithMark <- classOf(Service)`, `project.subtypesOf <- classOf(Repository)`).
+
+### Пример кода: генерация метода через `CompileArgument` и `methodBuilder`
+```kinet
+*applicate <- Application.CLASS
+public mark WithCalculator {}
+
+public mark-processor WithCalculatorProcessor {
+    compileExecute {
+        -arg m: WithCalculator;
+        -arg cls: CompileClass;
+
+        // Аргументы без сырых строк типов: автоимена "arg0" и "arg1"
+        arg1 = new CompileArgument <- classOf(int);
+        arg2 = new CompileArgument <- classOf(int), defaultValue: ([] => 40), lock: true;
+
+        builder = cls.methodBuilder;
+        builder.setName <- "calculateSum";
+        builder.appendArguments <- arg1, arg2;
+        builder.addRequire <- ([method] => (arg1.select <- method) >= 0);
+
+        // Возвращаемый тип (int) выводится автоматически по return; ensure пишется внутри
+        builder.body <- ([method] => {
+            sum = (arg1.select <- method) + (method.getArgumentValue <- arg2.name);
+            ensure sum >= 0;
+            return sum;
+        });
+
+        builder.build.register;
+    }
+}
+```
+
+### Пример кода: генерация класса в `compileFinish` и AOP-редактирование
+```kinet
+*applicate <- Application.METHOD
+public mark Timed {}
+
+public mark-processor TimedProcessor {
+    compileExecute {
+        -arg m: Timed;
+        -arg method: CompileMethod;
+
+        method.prependBody <- ([] => { Console.log <- "start:" + method.name; });
+        method.addDefer <- DeferKind.ALWAYS, ([] => { Console.log <- "end:" + method.name; });
+    }
+}
+
+public mark-processor RepoGenerator {
+    compileFinish {
+        -arg project: CompileProject;
+
+        for repo in project.subtypesOf <- classOf(Repository) {
+            cb = project.classBuilder;
+            cb.setName <- repo.name + "Impl";
+            cb.addContract <- repo, Access.PUBLIC;
+            impl: CompileClass = cb.build.register;
+
+            fb = impl.fieldBuilder;
+            fb.setName <- "tag";
+            fb.setType <- classOf(string);
+            fb.setInitializer <- ([] => "generated");
+            fb.build.register;
+        }
+    }
+}
+```
+
+### Как это работает внутри
+* **Нулевой оверхед `.select`:** во время подстановки AST-шаблона компилятор сворачивает `arg.select <- method` и `field.select <- method` напрямую в `IdentExpr` целевого параметра или поля — в итоговом байткоде нет никаких вызовов рефлексии.
+* **Отсутствие хардкода:** все стандартные метки языка (`*no-gc`, `*packed`, `*setter`, `*full-split`, `*auto-providing`, `*check-require`, `*async-thread`) написаны на самом Kinet в `stdlib/kinet/core/Processors.kn`.
+
+---
+
+## Глава 8. Умная перегрузка методов и унификаторы (`^`)
+
+### Описание
+Сигнатура метода в Kinet определяется четырьмя компонентами: именем, списком параметров, **унификатором** (`^0` по умолчанию, `^1`, `^"name"`) и **возвращаемым типом**.
+
+### Пример кода
+```kinet
+*no-gc
+class Overloads {
+    value (int)    { return 10; }
+    value (double) { return 10.5; }
+
+    step^0 { step^"fast"; }
+    step^"fast" { Console.log <- "fast"; }
+
+    run {
+        a: int = value;       // выбирает value (int)
+        b: double = value;    // выбирает value (double)
+        Console.log <- value as int;
+        step;
+    }
+}
+```
+
+### Ограничения и нюансы
+* Если перегрузки различаются только возвращаемым типом и контекст не задаёт ожидаемый тип, компилятор требует явного `as Type`.
+* Унификаторы работают и для конструкторов (`constructor^"boost"`, вызов `new Color^"boost" <- 2`).
+
+---
+
+## Глава 9. Исключения, `try` и `Exceptional<T>` (`T~`)
+
+### Описание
+Kinet сочетает классический `try` с раскруткой стека и типобезопасный контейнер `Exceptional<T>` (синтаксический сахар `T~`), который позволяет обрабатывать ошибки как значения без накладных расходов на исключения.
+
+* `try err { ... } else-if err as ChildEx e { ... } else { ... } after { ... }` — перехват в заранее объявленную переменную `err: Exception? = null;`.
+* `try { ... } else { ... } after { ... }` — форма без переменной.
+* `T~` и обёртка вызова `call~`: перехватывают исключение в значение `T~`. Поддерживаются `.hasException`, `.exception`, `.suppress`, автоматическая распаковка `v: T = res;` (кидает `ObjectIsExceptionOccuredException`, если внутри ошибка) и переприсваивание `res = "fallback";`.
+* `CheckedException` и классы/переменные с меткой `*check-require` обязаны быть проверены или обработаны до выхода из скоупа.
+
+### Пример кода
+```kinet
+*no-gc
+class ParseError {
+    parent this public CheckedException;
+}
+
+*no-gc
+class ErrDemo {
+    parse (int~) {
+        -arg x: int;
+        if x < 0 {
+            ex: ParseError = new ParseError <- "negative";
+            ex.throw;
+        }
+        return x * 2;
+    }
+
+    main {
+        res: int~ = parse <- -5;
+        if res.hasException {
+            Console.log <- "caught in T~";
+            res.suppress;
+        }
+
+        err: Exception? = null;
+        try err {
+            val: int = parse <- -1; // авто-распаковка -> TrapExceptional
+            Console.log <- val;
+        }
+        else-if err as ParseError pe {
+            Console.log <- pe.message;
+        }
+        after {
+            Console.log <- "cleanup";
+        }
+    }
+}
+```
+
+### Как это работает внутри
+* **Таблица `ExceptionHandler`:** в `FunctionChunk` хранятся диапазоны `[tryStart, tryEnd) -> handlerIp`, отсортированные от внутренних блоков к внешним. На happy-path оверхед равен **0 инструкций**.
+* **Zero-allocation `T~`:** хранится прямо в регистрах как `[value (W слотов), exPtr (1 слот)]` — работает в `*no-gc` без единой аллокации обёртки.
+
+---
+
+## Глава 10. Сырые указатели (`RawPointer<T>`)
+
+### Описание
+Нетипизированные числовые адреса удалены из языка. Для прикладного кода используется безопасный `link`, а для низкоуровневого C/C++ FFI — строго типизированный `RawPointer<T>`.
+
+### Пример кода
+```kinet
+class FfiBuffer {
+    writeByte {
+        -arg ptr: RawPointer<ubyte>;
+        -arg value: ubyte;
+    }
+}
+```
+
+### Ограничения и нюансы
+* Поскольку GC в Kinet **неперемещающий**, адреса объектов стабильны, однако передача GC-объектов в C-код требует удержания корня на время вызова.
+
+---
+
+## Глава 11. Прототипы (`Prototype<T>`)
+
+### Описание
+`Prototype<T>` — расширяемые прокси-объекты с перехватом вызовов методов (`onCallMethod`), создаваемые через `Prototype.of <- target, classOf(Handler)`.
+
+### Пример кода
+```kinet
+class LoggingPrototype {
+    extend this public Prototype<int>;
+
+    onCallMethod (any) {
+        -arg method: Method;
+        Console.log <- "calling method";
+        return method.call;
+    }
+
+    class-manage wrap (Prototype<int>) {
+        return Prototype.of <- 10, classOf(LoggingPrototype);
+    }
+}
+```
+
+---
+
+## Глава 12. Дженерики и ограничения типов
+
+### Описание
+Обобщённые классы и методы поддерживают ограничения через `parent`, `contract` и `extend` как в теле класса, так и внутри метода.
+
+### Пример кода
+```kinet
+class Sorter<T> {
+    contract T public Comparable<T>;
+
+    compareTwo (int) {
+        -arg a: T;
+        -arg b: T;
+        return a.compareTo <- b;
+    }
+}
+```
+
+### Ограничения и нюансы
+* Ограничения дженериков внутри метода должны идти строго после всех `-arg` и до секции `require`.
+
+---
+
+## Глава 13. Множественное наследование (Family Tree) и `chain field`
+
+### Описание
+Kinet использует модель **Family Tree extending**: класс может наследовать несколько независимых классов (`parent` / `extend`) и любое число `contract`.
+
+* **Запрет классовых ромбов:** два родительских класса не могут иметь общего классового предка (общие `contract` и `template` разрешены).
+* **Конфликты методов:** требуется явный общий `override m`; при необходимости можно переопределить `override Base.m` и вызывать точечно `obj.Base.m`.
+* **Конфликты полей и `chain field`:** поля разных родителей остаются раздельными (`obj.First.code`, `obj.Second.code`). `chain field` создаёт zero-cost алиас на слот поля родителя без дублирования памяти.
+* **Конструкторы:** в `constructor` разрешено писать код *до* вызова `construct Base <- args;`.
+
+### Пример кода
+```kinet
+*no-gc
+class First  { field code: int = 11; onUse (string) { return "F"; } }
+*no-gc
+class Second { field code: int = 22; onUse (string) { return "S"; } }
+
+*no-gc
+class Combined {
+    extend this public First, Second;
+    chain field primaryCode = Second.code;
+
+    override First.onUse  (string) { return "F-over"; }
+    override Second.onUse (string) { return "S-over"; }
+    override onUse        (string) { return "Main"; }
+
+    main {
+        c: Combined = new Combined;
+        c.primaryCode = 99;
+        Console.log <- c.Second.code; // 99
+        Console.log <- c.First.code;  // 11
+        Console.log <- c.First.onUse; // F-over
+    }
+}
+```
+
+### Как это работает внутри
+* При компиляции `populateVtables` для методов вторичных базовых классов автоматически генерирует **специализированные версии** с постоянным смещением `thisFieldOffset_`. Виртуальные вызовы (`OpCode::CallVirtual`) работают за $O(1)$ через `vtable` без виртуального наследования и ромбовых таблиц смещений C++.
+
+---
+
+## Глава 14. Лямбда-контракты (`lambda-contract`)
+
+### Описание
+`lambda-contract` — контракт, который можно реализовать лямбда-выражением (с одним или несколькими методами). В `[x] => ...` квадратные скобки содержат **параметры лямбды**. Модификатор `lock lambda-contract` запрещает реализацию контракта обычными классами — только лямбдами.
+
+### Пример кода
+```kinet
+*no-gc
+lambda-contract IntMapper {
+    embody apply (int) { -arg x: int; }
+}
+
+*no-gc
+lock lambda-contract DualAction {
+    embody check (bool) { -arg x: int; }
+    embody run   (int)  { -arg x: int; }
+}
+
+*no-gc
+class LambdaDemo {
+    mapVal (int) { -arg v: int; -arg fn: IntMapper; return fn.apply <- v; }
+
+    main {
+        Console.log <- mapVal <- 7, ([x] => x * 3);
+    }
+}
+```
+
+### Ограничения и нюансы
+* `lambda-contract` не может объявлять поля (ошибка компиляции).
+* Многометодная лямбда обязана явно именовать каждый метод: `(check: [x] => x > 0, run: [x] => { return x + 1; })`.
+
+---
+
+## Глава 15. Неявные шаблоны (`template`)
+
+### Описание
+Структурная (утиная) типизация в стиле Go: любой класс, обладающий нужными полями и методами с совместимыми сигнатурами, автоматически удовлетворяет `template` без явного `contract`.
+
+### Пример кода
+```kinet
+*no-gc
+template Printable {
+    embody label (string);
+}
+
+*no-gc
+class Cat   { label (string) { return "Meow"; } }
+*no-gc
+class Robot { label (string) { return "Beep"; } }
+
+*no-gc
+class Demo {
+    show { -arg p: Printable; Console.log <- p.label; }
+    main { show <- new Cat; show <- new Robot; }
+}
+```
+
+---
+
+## Глава 16. Точные типы (`lock Type`)
+
+### Описание
+`lock` перед типом переменной или параметра запрещает полиморфизм: принимается строго указанный класс, но не его наследники.
+
+### Пример кода
+```kinet
+class Base {}
+class Child { parent this public Base; }
+
+class ExactDemo {
+    take { -arg b: lock Base; }
+    run {
+        take <- new Base;  // OK
+        // take <- new Child; // Ошибка компиляции!
+    }
+}
+```
+
+### Ограничения и нюансы
+* Запрещён для `contract`, `template` и абстрактных классов (ошибка компиляции).
+
+---
+
+## Глава 17. Контрактное программирование: `require` и `ensure`
+
+### Описание
+* `require cond;` — предусловие метода, проверяемое в прологе до выполнения тела (только по аргументам). При нарушении в рантайме выбрасывается `RequireMaskThrownException`.
+* `ensure cond;` — проверка инварианта в любой точке метода (`EnsureMaskThrownException`).
+
+### Пример кода
+```kinet
+class Account {
+    withdraw (int) {
+        -arg balance: int;
+        -arg amount: int;
+        require amount > 0 && amount <= balance;
+
+        next: int = balance - amount;
+        ensure next >= 0;
+        return next;
+    }
+}
+```
+
+---
+
+## Глава 18. Отложенные действия (`defer`)
+
+### Описание
+`defer` регистрирует действие, которое выполнится при выходе из текущего скоупа/метода в обратном порядке (LIFO):
+* `defer always` (или просто `defer`) — выполняется всегда (и при нормальном выходе, и при исключении).
+* `defer return` — только при нормальном выходе (не выполняется при `throw`).
+* `defer exception` — только при раскрутке стека из-за исключения.
+
+### Пример кода
+```kinet
+*no-gc
+class DeferDemo {
+    work (int) {
+        -arg fail: bool;
+        defer always Console.log <- "always-1";
+        defer exception { Console.log <- "on-error-2"; }
+        defer return { Console.log <- "on-return-3"; }
+
+        if fail {
+            ex: RuntimeException = new RuntimeException <- "boom";
+            ex.throw;
+        }
+        return 42;
+    }
+}
+```
+
+### Ограничения и нюансы
+* Выполняются **только те `defer`, до которых реально дошло выполнение**, строго в порядке LIFO.
+* `defer` видит только переменные, объявленные *до* него; ссылка на переменную, объявленную ниже, — ошибка компиляции.
+
+---
+
+## Глава 19. Алгебра фреймов (`+` и `-`)
+
+### Описание
+Compile-time композиция value-типов `frame` через вычитание полей/фреймов (`-`) и сложение фреймов (`+`).
+
+### Пример кода
+```kinet
+*no-gc
+frame UserEntity {
+    field id: int = 7;
+    field username: string = "Vlad";
+    field email: string = "a@b.c";
+    field password: string = "secret";
+}
+
+*no-gc
+frame RoleInfo { field role: string = "admin"; }
+
+*no-gc
+frame UserDTO = UserEntity - password - email + RoleInfo {
+    field active: bool = true;
+}
+```
+
+### Ограничения и нюансы
+* Если при `+` или `-` двух фреймов одноимённые поля имеют конфликтующие типы (`int` vs `string`) — **ошибка компиляции**.
+
+---
+
+## Глава 20. Трёхцветная модель памяти (`safe`, `scoped`, `manual`) и GC
+
+### Описание
+Каждый ссылочный объект в Kinet принадлежит ровно одному аллокатору:
+* **`safe`** — управляется GC. Ручной `delete` запрещён (ошибка компиляции). Цвет по умолчанию вне `*no-gc`.
+* **`scoped`** — детерминированное RAII-владение: при выходе из скоупа вызывается `destructor`, освобождаются все `scoped field` (в обратном порядке объявления) и память возвращается аллокатору. Поддерживает move-семантику и досрочный `delete`.
+* **`manual`** — ручное управление через `delete`, не отслеживается GC.
+* **Цвет на уровне класса:** `scoped class` / `manual class` / `safe class` фиксируют цвет для всех экземпляров и наследников.
+* **Переход между цветами** всегда требует явного `copy`.
+
+### Пример кода
+```kinet
+*no-gc
+scoped class Handle {
+    field tag: string = "";
+    constructor { -arg t: string; tag = t; }
+    destructor { Console.log <- "close:" + tag; }
+}
+
+*no-gc
+scoped class Pipeline {
+    scoped field a: Handle = new Handle <- "A";
+    scoped field b: Handle = new Handle <- "B";
+}
+```
+
+### Как работает GC и аллокатор внутри (`kinet-vm`)
+* **Go-style `SlabAllocator`:** объекты до 256 байт выделяются и освобождаются за $O(1)$ через интрузивный `freelist` из ленивых 16 КБ страниц.
+* **Трёхцветный инкрементальный Mark-and-Sweep GC:** работает порциями по `kMarkBudget = 64` / `kSweepBudget = 64` объектов, с адаптивным порогом `2x`, точными Stack Maps (`refRegSlots`, `unionRegSlots`, `refFieldMask`), режимом allocate-black и гибридным write barrier (Dijkstra + Yuasa).
+
+---
+
+## Глава 21. Union-типы (`||`)
+
+### Описание
+Объединение нескольких типов `T1 || T2 || ...`. Общие по сигнатуре методы всех вариантов можно вызывать напрямую без проверки; специфичные — после сужения через `as` или `when`.
+
+### Пример кода
+```kinet
+*no-gc
+class Dog { speak (string) { return "Woof"; } fetch (string) { return "ball"; } }
+*no-gc
+class Cat { speak (string) { return "Meow"; } }
+
+*no-gc
+class UnionDemo {
+    describe (string) {
+        -arg pet: Dog || Cat;
+        Console.log <- pet.speak; // общий метод без сужения
+        return when pet {
+            as Dog d => d.fetch;
+            as Cat c => c.speak;
+        };
+    }
+}
+```
+
+### Как это работает внутри
+* **Zero-allocation value-тип в регистрах:** занимает $1 + \max(\text{slotWidth}(T_i))$ слотов: `[tag TypeID, payload...]`. Работает в `*no-gc`.
+
+---
+
+## Глава 22. `slice frame`, `*data`, `nameOf`, `classOf`, `wordOf`, `sizeOf`
+
+### Описание
+* `slice frame` — невладеющее представление диапазона памяти без копирования (аналог `std::span`).
+* `*data` — генерация `hashCode`, `==` и `!=` по всем полям.
+* Встроенные compile-time операторы:
+  * `nameOf(ident)` — строковое имя символа с проверкой существования на этапе компиляции;
+  * `classOf(Type)` — объект `Class` (работает для классов, контрактов, фреймов, enum и примитивов);
+  * `wordOf(keyword)` — токен ключевого слова для `props.kn`;
+  * `sizeOf(Type)` — точный размер типа в байтах (compile-time `int`, учитывает битовую упаковку `*packed`).
+
+### Пример кода
+```kinet
+*no-gc
+class BuiltinsDemo {
+    main {
+        Console.log <- nameOf(BuiltinsDemo);
+        Console.log <- sizeOf(int); // 4
+        Console.log <- classOf(int).name; // "int"
+    }
+}
+```
+
+---
+
+## Глава 23. Продвинутый `when` и `that`
+
+### Описание
+`when` работает и как инструкция, и как выражение (возврат значения через `=> expr;` или `that expr;` внутри блока `{ ... }`). Поддерживает литералы, перечисления через запятую (`1, 2, 3`), диапазоны (`4..10`, `0..<10`), гарды `if cond`, проверки типов `as Type alias`, фазы `as @Phase`, `sealed`-иерархии, `enum` и union-типы.
+
+### Пример кода
+```kinet
+*no-gc
+class WhenDemo {
+    classify (string) {
+        -arg n: int;
+        return when n {
+            0 => "zero";
+            1, 2, 3 => "small";
+            4..10 if n % 2 == 0 { that "even-mid"; };
+            4..10 => "odd-mid";
+            other => "big";
+        };
+    }
+}
+```
+
+### Ограничения и нюансы
+* Компилятор проверяет **полноту (exhaustiveness)** для `sealed`, `enum` и union-типов при отсутствии `other`, а также **недостижимость** веток после `other` и дублирующихся паттернов.
+
+---
+
+## Глава 24. C/C++ FFI
+
+### Описание
+Прямой импорт C/C++-заголовков (`import "test.h" from cpp;`) с автоматической привязкой простых типов и поддержкой `bridge`-классов для сложных C++-фреймворков.
+
+### Пример кода
+```kinet
+import "math_ext.h" from cpp;
+
+class NativeMath {
+    calc (int) {
+        return fastAdd <- 10, 20;
+    }
+}
+```
+
+---
+
+## Глава 25. Многопоточность: `Thread`, `Tasks.scope`, `Channel<T>`
+
+### Описание
+* `scoped class Thread` — поток с явным запуском и безопасным `join` в `destructor` до освобождения полей наследника; в `*no-gc` работает без GC safepoints (`Thread.spawnNoGc`).
+* `Tasks.scope` — структурная конкурентность: все дочерние задачи завершаются до выхода из блока, позволяя безопасно передавать `link`.
+* `Channel<T>` — типобезопасная передача данных и перемещение `scoped`/`phase`-объектов между потоками с проверкой `use-after-move`.
+
+### Пример кода
+```kinet
+class Worker {
+    contract this public ChannelThread<string>;
+    field ch: Channel<string>;
+
+    run {
+        msg: string = ch.receive;
+        Console.log <- msg;
+    }
+}
+```
+
+---
+
+## Глава 26. Строки (`StringFrame`) и интерполяция `$[expr]`
+
+### Описание
+`string` — неизменяемый 24-байтный `frame` (3 регистра ВМ) с тремя режимами хранения:
+1. **SSO (Small String Optimization):** до 23 байт хранятся прямо в стековом фрейме — **0 аллокаций**.
+2. **Static:** указатель на `.rodata` в `ConstantPool` байткода — **0 аллокаций**, `StrFree` = no-op.
+3. **Owned Heap:** буфер в куче для динамических строк $> 23$ байт, автоматически освобождается при `StrFree`.
+
+Поддерживаются многострочные литералы `"""..."""`, симметричное `+` / `+=` с автоприведением к строке и интерполяция `"User $[name], score=$[x * 2]"`.
+
+### Пример кода
+```kinet
+*no-gc
+class StrDemo {
+    main {
+        name: string = "Kinet";
+        ver: int = 6;
+        Console.log <- "Lang=$[name], v0.$[ver]";
+    }
+}
+```
+
+---
+
+## Глава 27. Проброс зависимостей: `provide`, `provided` и `*auto-providing`
+
+### Описание
+Механизм compile-time проброса контекстных зависимостей вниз по стеку вызовов без ручного протягивания параметров через промежуточные методы.
+* `provided -arg cfg: Config;` — объявление неявного параметра.
+* `provide cfg { ... }` или `provide cfg <- val { ... }` — предоставление зависимости для всех вызовов внутри блока.
+* Полные пути `provide Service.method.cfg <- val { ... }` — разрешение конфликтов одноимённых зависимостей разных методов.
+* `*auto-providing` (нативный `AutoProvidingProcessor`) — автоматически пробрасывает `provided`-требования вызываемых методов наверх.
+
+### Пример кода
+```kinet
+*no-gc
+frame Config { field port: int = 8080; }
+
+*no-gc
+class Server {
+    start {
+        -arg host: string;
+        provided -arg cfg: Config;
+        Console.log <- "$[host]:$[cfg.port]";
+    }
+
+    *auto-providing
+    boot { start <- "127.0.0.1"; }
+
+    main {
+        cfg: Config = new Config;
+        provide cfg { boot; }
+    }
+}
+```
+
+---
+
+## Глава 28. Арены памяти (`arena`) и escape-анализ
+
+### Описание
+`arena <sizeExpr> { ... }` создаёт временную чанковую кучу (bump-pointer аллокатор). Все `new` и массивы внутри блока выделяются за $O(1)$ внутри арены, не нагружают GC и мгновенно сбрасываются при выходе из блока (включая `return`, `break`, `proceed` и `throw`).
+
+### Пример кода
+```kinet
+*no-gc
+class Node { field v: int = 0; constructor { -arg x: int; v = x; } }
+
+*no-gc
+class ArenaDemo {
+    main {
+        scoped out: Node? = null;
+        arena 256 {
+            tmp: Node = new Node <- 10;
+            moved: Node = new Node <- 42;
+            out = moved; // move: продвижение в Owned-кучу, moved заблокирован
+            Console.log <- tmp.v;
+        }
+        Console.log <- out?v ?? 0;
+    }
+}
+```
+
+### Как это работает внутри
+* **Статический расчёт размера:** оптимизатор подсчитывает размер прямых аллокаций внутри `arena` и заранее выделяет чанк достаточного размера.
+* **Escape-анализ:** вынос `arena`-объекта в `safe` без `copy` запрещён. Перенос в `scoped`/`manual` или `return` выполняется через `OpCode::PromoteArenaObj`.
+
+---
+
+## Глава 29. Упакованные фреймы (`*packed`, `bit[N]`, `sbit[N]`)
+
+### Описание
+Метка `*packed` (нативный `PackedProcessor`) отключает выравнивание и упаковывает целочисленные и битовые поля фрейма линейно бит-за-битом.
+* `bit[1]` — булевый флаг (`bool`).
+* `bit[N]` ($1 \le N \le 64$) — беззнаковое $N$-битное целое ($0 \dots 2^N - 1$).
+* `sbit[N]` ($1 \le N \le 64$) — знаковое $N$-битное целое ($-2^{N-1} \dots 2^{N-1} - 1$).
+* Допускаются константные выражения ширины (`bit[8 << 1]`).
+
+### Пример кода
+```kinet
+*no-gc
+*packed
+frame PacketHeader {
+    field encrypted: bit[1];
+    field version: sbit[4];
+    field channel: bit[8];
+    field seq: bit[8 << 1];
+}
+
+*no-gc
+class PackedDemo {
+    main {
+        h: PacketHeader = new PacketHeader;
+        h.encrypted = true;
+        h.version = -3;
+        h.channel = 200;
+        h.seq = 1024;
+        Console.log <- sizeOf(PacketHeader); // 4 байта (29 бит -> ceil(29/8))
+    }
+}
+```
+
+---
+
+## Глава 30. Оптимизационный компилятор и `.kbc`
+
+### Описание
+Многопроходный оптимизатор (`Optimizer.hpp`) выполняет AST-свёртку констант (`60 * 1000L -> 60000L`, `2 ** 10 -> 1024`), удаление мёртвых веток (`if true` / `if false`), статический расчёт начального размера чанков `arena`, дедупликацию `ConstantPool` за $O(1)$ и peephole-оптимизацию байткода с пересчётом переходов и таблиц исключений.
+
+Скомпилированный модуль сохраняется в бинарный формат `.kbc` (`kn build app.kn`) и запускается напрямую в ВМ без повторного разбора исходников (`kn run app.kbc`).
+
+### Пример кода
+```kinet
+class OptDemo {
+    constTimeout (long) {
+        return 60L * 1000L; // сворачивается в константу на этапе компиляции
+    }
+}
+```
+
+---
+
+## Глава 31. Скрытые `class-manage` и `lazy class-manage` переменные методов
+
+### Описание
+Локальные статические переменные внутри метода:
+* `class-manage x: T = ...;` — инициализируется при старте модуля (не может зависеть от аргументов метода).
+* `lazy class-manage x: T = ...;` — инициализируется один раз при первом вызове метода после прохождения `require` (может использовать аргументы метода в инициализаторе).
+
+### Пример кода
+```kinet
+class CacheDemo {
+    getClient {
+        -arg url: string;
+        lazy class-manage client: HttpClient = new HttpClient <- url;
+        client.ping;
+    }
+}
+```
+
+---
+
+## Глава 32. Фазы состояний (`phase` и `shared phase`)
+
+### Описание
+Статический граф переходов жизненного цикла объекта, проверяемый компилятором:
+* Объявление фаз: `phase Opened, Active, Committed, RolledBack;` (первая фаза — начальная).
+* Ограничение и переход на методе: `phase Opened begin { phase = Active; }` или `phase Opened || Active rollback { phase = RolledBack; }`.
+* Типы с фазой: `SqlTransaction@Opened`, `SqlTransaction@(Committed || RolledBack)`.
+* Сопоставление в `when`: `when tx { as @Opened { ... }; as @Active { ... }; }`.
+* **Инварианты в циклах:** необратимый переход фазы внутри тела цикла — **ошибка компиляции**.
+* **Терминальные фазы для `scoped`:** `scoped`-переменная обязана достичь терминальной фазы до выхода из скоупа.
+* **`shared phase`:** потокобезопасный режим. Все методы с переходом обязаны возвращать `T~`; ВМ выполняет атомарный 16-битный `std::atomic_ref` CAS (`OpCode::PhaseCas`) над `ObjectHeader::phaseState` и при конфликте возвращает `PhaseConflictException` в `T~`.
+
+### Пример кода
+```kinet
+*no-gc
+class SqlTransaction {
+    phase Opened, Active, Committed, RolledBack;
+
+    phase Opened begin { phase = Active; }
+    phase Active execute { Console.log <- "exec"; }
+    phase Active commit { phase = Committed; }
+    phase Opened || Active rollback { phase = RolledBack; }
+}
+
+*no-gc
+class SharedTx {
+    shared phase Opened, Closed;
+
+    phase Opened close (bool~) {
+        phase = Closed;
+        return true;
+    }
+}
+```
+
+---
+
+## Глава 33. Сетевой стек и HTTP (`kinet.net.http`)
+
+### Описание
+Высокопроизводительный асинхронный HTTP-стек поверх M:N планировщика (`io_uring` / `epoll` / `IOCP` / `kqueue`), TLS через C-ABI и zero-copy парсера поверх 24B `StringFrame`.
+* `scoped class HttpClient` (keep-alive пул, стриминг) и `scoped class HttpServer`.
+* Два стиля роутинга: минималистичный (`server.get <- "/ping", ([ctx] => { ... });`) и декларативный на compile-time `mark-processor` (`*controller`, `*get`, `*post`, `*path`, `*body` — плоская таблица маршрутов без рефлексии).
+* **Per-request `arena`:** каждый запрос обрабатывается в переиспользуемой арене, сбрасываемой сразу после отправки ответа.
+
+### Пример кода
+```kinet
+*no-gc
+class ApiServer {
+    start {
+        scoped server: HttpServer = new HttpServer <- 8080;
+        server.get <- "/ping", ([ctx] => {
+            ctx.send <- 200, "pong";
+        });
+        server.listen;
+    }
+}
+```

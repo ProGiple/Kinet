@@ -1,0 +1,904 @@
+#pragma once
+
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <iomanip>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace kinet::frontend { struct LambdaExpr; }
+
+namespace kinet::ir {
+
+inline constexpr uint8_t kStringSlots = 3;
+
+// NewArr C-operand layout: [isOwned:1][isStringElem:1][isRefElem:1][isArena:1][elemSlots:4]
+inline constexpr uint8_t kArrFlagArena  = 0x10u;
+inline constexpr uint8_t kArrFlagRef    = 0x20u;
+inline constexpr uint8_t kArrFlagString = 0x40u;
+inline constexpr uint8_t kArrFlagOwned  = 0x80u;
+inline constexpr uint8_t kArrSlotsMask  = 0x0Fu;
+
+// 32-bit instruction encoding: [Op:8][A:8][B:8][C:8] / [Op:8][A:8][Bx:16] / [Op:8][A:8][sBx:16]
+enum class OpCode : uint8_t {
+    Nop = 0,
+
+    LoadI16,
+    LoadKI64,
+    LoadKF64,
+    LoadKStr,
+    LoadBool,
+    LoadNull,
+    Mov,
+    MovN,
+
+    StrClone,
+    StrFree,
+    StrConcat,
+    StrLen,
+    StrEq,
+    ToStrI64,
+    ToStrF64,
+    ToStrBool,
+
+    NewObjSafe,
+    NewObjOwned,
+    FreeObj,
+    GetField,
+    SetField,
+    GetFieldStr,
+    SetFieldStr,
+
+    NewArr,
+    ArrLen,
+    ArrGet,
+    ArrSet,
+
+    AddI64,
+    SubI64,
+    MulI64,
+    DivI64,
+    ModI64,
+    PowI64,
+    NegI64,
+
+    AddF64,
+    SubF64,
+    MulF64,
+    DivF64,
+    ModF64,
+    PowF64,
+    NegF64,
+
+    BandI64,
+    BorI64,
+    ShlI64,
+    ShrI64,
+
+    I64ToF64,
+    F64ToI64,
+
+    CmpEqI64,
+    CmpNeI64,
+    CmpLtI64,
+    CmpLeI64,
+    CmpGtI64,
+    CmpGeI64,
+
+    CmpEqF64,
+    CmpNeF64,
+    CmpLtF64,
+    CmpLeF64,
+    CmpGtF64,
+    CmpGeF64,
+
+    NotBool,
+
+    Jmp,
+    JmpIfFalse,
+    JmpIfTrue,
+
+    Call,
+    Ret,
+
+    PrintI64,
+    PrintF64,
+    PrintBool,
+    PrintStr,
+
+    TrapRequire,
+    TrapEnsure,
+
+    LoadGlobal,
+    SetGlobal,
+    HostCall,
+    IsInstance,
+    CallVirtual,
+    CloneObj,
+
+    // Stage 5C.1 opcodes
+    ArenaEnter,
+    ArenaExit,
+    NewObjArena,
+    PromoteArenaObj,
+    GcCollect,
+
+    // Stage 5C.2 opcodes
+    Throw,
+    Rethrow,
+    TrapExceptional,
+
+    // Stage 5C.3 opcodes
+    GetBits,
+    SetBits,
+
+    // Stage 5C.4 opcodes
+    PhaseGet,
+    PhaseSet,
+    PhaseCas,
+
+    Count
+};
+
+enum class HostFuncId : uint16_t {
+    // Common CompileTarget
+    TargetKind = 1,
+    TargetGetName = 2,
+    TargetMarkCount = 3,
+    TargetMarkIndex = 4,
+    TargetReportError = 5,
+    TargetReportWarning = 6,
+    TargetHasMark = 7,
+
+    // Runtime `as` type checks for CompileTarget hierarchy
+    TargetIsClass = 10,
+    TargetIsField = 11,
+    TargetIsMethod = 12,
+    TargetIsParam = 13,
+    TargetIsVar = 14,
+    TargetIsStmt = 15,
+    TargetIsLockable = 16,
+    TargetIsNoGcCapable = 17,
+    TargetIsCheckRequireCapable = 18,
+    TargetIsAsyncThreadCapable = 19,
+    TargetIsClassManageable = 110,
+
+    // Polymorphic contract HostFuncIds
+    ContractIsLock = 100,
+    ContractSetLock = 101,
+    ContractIsNoGc = 102,
+    ContractSetNoGc = 103,
+    ContractIsCheckRequired = 104,
+    ContractSetCheckRequired = 105,
+    ContractIsAsyncThreadApplicate = 106,
+    ContractSetAsyncThreadApplicate = 107,
+    ContractIsClassManage = 108,
+    ContractSetClassManage = 109,
+
+    // ClassCompileTarget
+    ClassFqn = 20,
+    ClassNamespace = 21,
+    ClassIsContract = 22,
+    ClassIsEnum = 23,
+    ClassIsFrame = 24,
+    ClassIsSealed = 25,
+    ClassIsAbstract = 26,
+    ClassIsLock = 27,
+    ClassIsNoGc = 28,
+    ClassIsCheckRequired = 29,
+    ClassFieldCount = 30,
+    ClassMethodCount = 31,
+    ClassHasField = 32,
+    ClassHasMethod = 33,
+    ClassSetNoGc = 34,
+    ClassSetLock = 35,
+    ClassSetCheckRequired = 36,
+    ClassIsPacked = 37,
+    ClassSetPacked = 38,
+    ClassGetFields = 39,
+    ClassGetMethods = 49,
+    ClassAddGetter = 120,
+    ClassAddSetter = 121,
+    ClassAddMethod = 122,
+    ClassAddField = 123,
+
+    // FieldCompileTarget
+    FieldOwnerClass = 40,
+    FieldTypeName = 41,
+    FieldIsLock = 42,
+    FieldIsEmbody = 43,
+    FieldIsClassManage = 44,
+    FieldHasInitializer = 45,
+    FieldSetLock = 46,
+    FieldSetClassManage = 47,
+
+    // MethodCompileTarget
+    MethodOwnerClass = 50,
+    MethodReturnTypeName = 51,
+    MethodUnifier = 52,
+    MethodParamCount = 53,
+    MethodIsLock = 54,
+    MethodIsEmbody = 55,
+    MethodIsClassManage = 56,
+    MethodIsNoGc = 57,
+    MethodIsAsync = 58,
+    MethodIsConstructor = 59,
+    MethodIsDestructor = 60,
+    MethodIsAsyncThreadApplicate = 61,
+    MethodSetNoGc = 62,
+    MethodSetLock = 63,
+    MethodSetAsyncThreadApplicate = 64,
+    MethodIsAutoProviding = 65,
+    MethodSetAutoProviding = 66,
+    MethodSetClassManage = 67,
+    MethodGetParams = 68,
+    MethodAddRequire = 124,
+    MethodAddEnsure = 125,
+    MethodPrependBody = 126,
+    MethodAppendBody = 127,
+
+    // ParamCompileTarget
+    ParamOwnerMethod = 70,
+    ParamTypeName = 71,
+    ParamIsLock = 72,
+    ParamHasDefault = 73,
+    ParamIsAsyncThreadApplicate = 74,
+    ParamSetLock = 75,
+    ParamSetAsyncThreadApplicate = 76,
+
+    // VarCompileTarget
+    VarTypeName = 80,
+    VarIsLock = 81,
+    VarIsCheckRequired = 82,
+    VarIsUsed = 83,
+    VarSetLock = 84,
+    VarSetCheckRequired = 85,
+
+    // StmtCompileTarget
+    StmtIsLoop = 90,
+    StmtIsFullSplit = 91,
+    StmtSetFullSplit = 92,
+
+    // ProjectCompileTarget (compileFinish)
+    ProjectClassCount = 130,
+    ProjectGetClasses = 131,
+    ProjectClassesWithMark = 132,
+    ProjectFindClass = 133,
+    ProjectClassesWithMarkClass = 134,
+    ProjectSubtypesOf = 135,
+    ProjectClassBuilder = 136,
+    ProjectFrameBuilder = 137,
+    ProjectContractBuilder = 138,
+    ProjectLambdaContractBuilder = 139,
+    ProjectTemplateBuilder = 140,
+    ProjectEnumBuilder = 141,
+
+    // Unified Reflection & Runtime Class / Types / StringCapitalize
+    StringCapitalize = 150,
+    TargetHasMarkClass = 151,
+    TargetGetMarkStr = 152,
+    TargetGetMarkClass = 153,
+    TargetGetMarks = 154,
+    TargetGetMarksClass = 155,
+
+    TypeAccess = 160,
+    TypeConstructors = 161,
+    TypeParents = 162,
+    TypeContracts = 163,
+    TypeGetField = 164,
+    TypeGetMethod = 165,
+    TypeGetMethods = 166,
+    TypeIsPrimitive = 167,
+    TypeSizeOf = 168,
+    ClassAsClass = 169,
+
+    ClassNullable = 170,
+    ClassArray = 171,
+    ClassExceptional = 172,
+    ClassExact = 173,
+    ClassOr = 174,
+    ClassAtPhase = 175,
+    ClassIsNullable = 176,
+    ClassIsArray = 177,
+    ClassIsExceptional = 178,
+    ClassIsExact = 179,
+    ClassIsUnion = 180,
+    ClassIsTuple = 181,
+    ClassIsPhased = 182,
+    ClassInnerType = 183,
+    ClassElementTypes = 184,
+    ClassEquals = 185,
+    TypesTuple = 186,
+    TypesBit = 187,
+    TypesSbit = 188,
+
+    FieldOwnerClassObj = 190,
+    FieldTypeObj = 191,
+    FieldAccess = 192,
+    FieldMemoryColor = 193,
+    FieldIsChain = 194,
+
+    MethodOwnerClassObj = 200,
+    MethodReturnTypeObj = 201,
+    MethodAccess = 202,
+    MethodIsLazy = 203,
+
+    ParamTypeObj = 210,
+    ParamMemoryColor = 211,
+    ParamIsLink = 212,
+    ParamIsProvided = 213,
+
+    VarTypeObj = 220,
+
+    // Class mutators & builders
+    ClassSetSealed = 230,
+    ClassSetAccess = 231,
+    ClassSetMemoryColor = 232,
+    ClassAddMarkClass = 233,
+    ClassAddMarkStr = 234,
+    ClassRemoveField = 235,
+    ClassRemoveMethodStr = 236,
+    ClassRemoveMethodHandle = 237,
+    ClassAddContract = 238,
+    ClassAddParent = 239,
+    ClassMethodBuilder = 240,
+    ClassFieldBuilder = 241,
+    ClassConstructorBuilder = 242,
+    ClassDestructorBuilder = 243,
+    ClassRegister = 244,
+
+    // Field mutators & select
+    FieldSetAccess = 250,
+    FieldSetMemoryColor = 251,
+    FieldSetType = 252,
+    FieldSetInitializer = 253,
+    FieldAddMarkClass = 254,
+    FieldSelect = 255,
+    FieldSelectZero = 256,
+    FieldRegister = 257,
+
+    // Method mutators
+    MethodSetAccess = 260,
+    MethodSetUnifier = 261,
+    MethodSetReturnType = 262,
+    MethodAppendArgs = 263,
+    MethodAddArg = 264,
+    MethodAddDefer = 265,
+    MethodReplaceBody = 266,
+    MethodRegister = 267,
+
+    // Param select
+    ParamSelect = 270,
+    ParamSelectZero = 271,
+
+    // CompileArgument & CompileArgumentBuilder
+    ArgBuilderCreate = 280,
+    ArgBuilderOfClass = 281,
+    ArgBuilderOfClassName = 282,
+    ArgBuilderSetType = 283,
+    ArgBuilderSetName = 284,
+    ArgBuilderSetDefaultValue = 285,
+    ArgBuilderSetLock = 286,
+    ArgBuilderSetLink = 287,
+    ArgBuilderSetCopy = 288,
+    ArgBuilderSetProvided = 289,
+    ArgBuilderSetMemoryColor = 290,
+    ArgBuilderAddMark = 291,
+    ArgBuilderBuild = 292,
+    ArgGetName = 293,
+    ArgGetType = 294,
+    ArgIsLock = 295,
+    ArgIsLink = 296,
+    ArgIsProvided = 297,
+    ArgHasDefault = 298,
+    ArgMemoryColor = 299,
+    ArgSelect = 300,
+    ArgSelectZero = 301,
+
+    // CompileMethodBuilder
+    MethodBuilderSetName = 310,
+    MethodBuilderSetAccess = 311,
+    MethodBuilderSetReturnType = 312,
+    MethodBuilderSetUnifier = 313,
+    MethodBuilderSetNoGc = 314,
+    MethodBuilderSetLock = 315,
+    MethodBuilderSetClassManage = 316,
+    MethodBuilderSetLazy = 317,
+    MethodBuilderSetAsync = 318,
+    MethodBuilderSetEmbody = 319,
+    MethodBuilderSetAutoProviding = 320,
+    MethodBuilderSetOverrideFor = 321,
+    MethodBuilderRequirePhases = 322,
+    MethodBuilderAppendArgs = 323,
+    MethodBuilderAddArg = 324,
+    MethodBuilderAddRequire = 325,
+    MethodBuilderAddEnsure = 326,
+    MethodBuilderAddDefer = 327,
+    MethodBuilderAddMark = 328,
+    MethodBuilderBody = 329,
+    MethodBuilderBuild = 330,
+
+    // CompileFieldBuilder
+    FieldBuilderSetName = 340,
+    FieldBuilderSetType = 341,
+    FieldBuilderSetAccess = 342,
+    FieldBuilderSetMemoryColor = 343,
+    FieldBuilderSetLock = 344,
+    FieldBuilderSetEmbody = 345,
+    FieldBuilderSetClassManage = 346,
+    FieldBuilderSetInitializer = 347,
+    FieldBuilderAliasTo = 348,
+    FieldBuilderAddMark = 349,
+    FieldBuilderBuild = 350,
+
+    // CompileConstructorBuilder & CompileDestructorBuilder
+    CtorBuilderSetAccess = 360,
+    CtorBuilderSetUnifier = 361,
+    CtorBuilderSetNoGc = 362,
+    CtorBuilderSetClassManage = 363,
+    CtorBuilderAppendArgs = 364,
+    CtorBuilderAddArg = 365,
+    CtorBuilderAddRequire = 366,
+    CtorBuilderConstructBase = 367,
+    CtorBuilderConstructBaseArgs = 368,
+    CtorBuilderBody = 369,
+    CtorBuilderBuild = 370,
+    DtorBuilderSetNoGc = 371,
+    DtorBuilderBody = 372,
+    DtorBuilderBuild = 373,
+
+    // CompileClassBuilder
+    ClassBuilderSetName = 380,
+    ClassBuilderSetNamespace = 381,
+    ClassBuilderSetAccess = 382,
+    ClassBuilderSetMemoryColor = 383,
+    ClassBuilderSetSealed = 384,
+    ClassBuilderSetLock = 385,
+    ClassBuilderSetNoGc = 386,
+    ClassBuilderSetPacked = 387,
+    ClassBuilderAddParent = 388,
+    ClassBuilderAddContract = 389,
+    ClassBuilderAddMark = 390,
+    ClassBuilderAddEnumEntry = 391,
+    ClassBuilderAddField = 392,
+    ClassBuilderAddMethod = 393,
+    ClassBuilderBuild = 394,
+
+    // Template lambda capture
+    CreateCodeTemplate = 400
+};
+
+constexpr uint32_t encodeABC(OpCode op, uint8_t a, uint8_t b = 0, uint8_t c = 0) noexcept {
+    return static_cast<uint32_t>(op) |
+           (static_cast<uint32_t>(a) << 8) |
+           (static_cast<uint32_t>(b) << 16) |
+           (static_cast<uint32_t>(c) << 24);
+}
+
+constexpr uint32_t encodeABx(OpCode op, uint8_t a, uint16_t bx) noexcept {
+    return static_cast<uint32_t>(op) |
+           (static_cast<uint32_t>(a) << 8) |
+           (static_cast<uint32_t>(bx) << 16);
+}
+
+constexpr uint32_t encodeAsBx(OpCode op, uint8_t a, int16_t sbx) noexcept {
+    return encodeABx(op, a, static_cast<uint16_t>(sbx));
+}
+
+constexpr OpCode decodeOp(uint32_t inst) noexcept { return static_cast<OpCode>(inst & 0xFFu); }
+constexpr uint8_t decodeA(uint32_t inst) noexcept { return static_cast<uint8_t>((inst >> 8) & 0xFFu); }
+constexpr uint8_t decodeB(uint32_t inst) noexcept { return static_cast<uint8_t>((inst >> 16) & 0xFFu); }
+constexpr uint8_t decodeC(uint32_t inst) noexcept { return static_cast<uint8_t>((inst >> 24) & 0xFFu); }
+constexpr uint16_t decodeBx(uint32_t inst) noexcept { return static_cast<uint16_t>(inst >> 16); }
+constexpr int16_t decodeSBx(uint32_t inst) noexcept { return static_cast<int16_t>(static_cast<uint16_t>(inst >> 16)); }
+
+struct ConstantPool {
+    std::vector<int64_t> ints{};
+    std::vector<double> floats{};
+    std::vector<std::string> strings{};
+    std::unordered_map<int64_t, uint16_t> intDedup{};
+    std::unordered_map<uint64_t, uint16_t> floatDedup{};
+    std::unordered_map<std::string, uint16_t> stringDedup{};
+
+    uint16_t addInt(int64_t value) {
+        if (auto it = intDedup.find(value); it != intDedup.end()) {
+            return it->second;
+        }
+        const auto idx = static_cast<uint16_t>(ints.size());
+        intDedup.emplace(value, idx);
+        ints.push_back(value);
+        return idx;
+    }
+
+    uint16_t addFloat(double value) {
+        const uint64_t bits = std::bit_cast<uint64_t>(value);
+        if (auto it = floatDedup.find(bits); it != floatDedup.end()) {
+            return it->second;
+        }
+        const auto idx = static_cast<uint16_t>(floats.size());
+        floatDedup.emplace(bits, idx);
+        floats.push_back(value);
+        return idx;
+    }
+
+    uint16_t addString(std::string value) {
+        if (auto it = stringDedup.find(value); it != stringDedup.end()) {
+            return it->second;
+        }
+        const auto idx = static_cast<uint16_t>(strings.size());
+        stringDedup.emplace(value, idx);
+        strings.push_back(std::move(value));
+        return idx;
+    }
+};
+
+struct BitFieldDesc {
+    uint16_t bitOffset = 0;
+    uint8_t bitWidth = 0;
+    bool isSigned = false;
+};
+
+struct UnionFieldSlot {
+    uint16_t tagOffset = 0;
+    std::vector<uint32_t> refTags{};
+    bool hasString = false;
+};
+
+struct ClassMetadata {
+    std::string name{};
+    uint32_t typeId = 0;
+    uint16_t totalSlots = 0;
+    bool isPacked = false;
+    uint32_t packedByteSize = 0;
+    uint64_t refFieldMask = 0;
+    std::vector<BitFieldDesc> bitFields{};
+    std::vector<UnionFieldSlot> unionFieldSlots{};
+    std::vector<uint16_t> stringFieldOffsets{};
+    std::vector<uint16_t> refFieldOffsets{};
+    std::vector<uint16_t> baseClassIndices{}; // Runtime `as` / IsInstance hierarchy
+    std::vector<uint16_t> vtable{};           // vtableSlot -> funcIdx (0xFFFF = unimplemented)
+};
+
+struct ExceptionHandler {
+    uint32_t tryStart = 0;
+    uint32_t tryEnd = 0;
+    uint32_t handlerIp = 0;
+    uint8_t errReg = 0;
+    bool isUnwind = false;
+    uint16_t arenaDepth = 0;
+};
+
+struct UnionRefSlot {
+    uint8_t tagReg = 0;
+    std::vector<uint32_t> refTags{};
+};
+
+struct FunctionChunk {
+    std::string name{};
+    uint8_t paramSlots = 0;
+    uint8_t returnSlots = 0;
+    uint8_t maxRegs = 0;
+    std::vector<uint32_t> code{};
+    std::vector<uint32_t> lines{};
+    std::vector<uint8_t> refRegSlots{};
+    std::vector<UnionRefSlot> unionRegSlots{};
+    std::vector<ExceptionHandler> exceptionHandlers{};
+};
+
+struct PhaseCasSpec {
+    uint32_t expectedMask = 0;
+    uint16_t targetPhase = 0;
+};
+
+struct IrTransparentHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view sv) const noexcept { return std::hash<std::string_view>{}(sv); }
+    size_t operator()(const std::string& s) const noexcept { return std::hash<std::string_view>{}(s); }
+    size_t operator()(const char* s) const noexcept { return std::hash<std::string_view>{}(s); }
+};
+
+struct CodeTemplateCapture {
+    std::string name{};
+    uint32_t typeId = 0;
+    bool isString = false;
+    bool isFloat = false;
+    bool isHandle = false;
+};
+
+struct CodeTemplateDesc {
+    const frontend::LambdaExpr* lambda = nullptr;
+    std::vector<CodeTemplateCapture> captures{};
+};
+
+struct ReflectMarkFieldVal {
+    uint16_t slotOffset = 0;
+    uint8_t kind = 0; // 0=int/bool, 1=float, 2=string
+    uint64_t rawVal = 0;
+    std::string strVal{};
+};
+
+struct ReflectMarkEntry {
+    std::string kebabName{};
+    uint16_t markClassIdx = 0xFFFFu;
+    uint32_t markTypeIdx = 0;
+    std::vector<ReflectMarkFieldVal> fields{};
+};
+
+struct ReflectParamEntry {
+    std::string name{};
+    uint32_t typeIdx = 0;
+    std::string typeName{};
+    uint8_t memoryColor = 1;
+    bool isLock = false;
+    bool isLink = false;
+    bool isProvided = false;
+    bool hasDefault = false;
+    std::vector<ReflectMarkEntry> marks{};
+};
+
+struct ReflectFieldEntry {
+    std::string name{};
+    uint32_t ownerTypeIdx = 0;
+    uint32_t typeIdx = 0;
+    std::string typeName{};
+    uint8_t access = 0;
+    uint8_t memoryColor = 1;
+    bool isLock = false;
+    bool isEmbody = false;
+    bool isClassManage = false;
+    bool isChain = false;
+    bool hasInitializer = false;
+    std::vector<ReflectMarkEntry> marks{};
+};
+
+struct ReflectMethodEntry {
+    std::string name{};
+    uint32_t ownerTypeIdx = 0;
+    uint32_t returnTypeIdx = 0;
+    std::string returnTypeName{};
+    uint8_t access = 0;
+    std::string unifier = "0";
+    std::vector<uint32_t> paramIndices{};
+    bool isLock = false;
+    bool isEmbody = false;
+    bool isClassManage = false;
+    bool isNoGc = false;
+    bool isAsync = false;
+    bool isLazy = false;
+    bool isConstructor = false;
+    bool isDestructor = false;
+    std::vector<ReflectMarkEntry> marks{};
+};
+
+struct ReflectTypeEntry {
+    std::string name{};
+    std::string fqn{};
+    std::string namespaceName{};
+    uint8_t access = 0;
+    uint8_t kind = 0; // 0=Named, 1=Nullable, 2=Array, 3=Exceptional, 4=Exact, 5=Union, 6=Tuple, 7=BitInt, 8=Phased
+    uint32_t innerTypeIdx = 0;
+    std::vector<uint32_t> elementTypeIndices{};
+    uint8_t bitWidth = 0;
+    bool isSigned = false;
+    std::vector<std::string> phaseNames{};
+    uint16_t classIdx = 0xFFFFu;
+    bool isFrame = false;
+    bool isContract = false;
+    bool isEnum = false;
+    bool isSealed = false;
+    bool isAbstract = false;
+    bool isPacked = false;
+    bool isLock = false;
+    bool isNoGc = false;
+    bool isPrimitive = false;
+    int32_t sizeOfBytes = 0;
+    std::vector<uint32_t> fieldIndices{};
+    std::vector<uint32_t> methodIndices{};
+    std::vector<uint32_t> constructorIndices{};
+    std::vector<uint32_t> parentTypeIndices{};
+    std::vector<uint32_t> contractTypeIndices{};
+    std::vector<ReflectMarkEntry> marks{};
+};
+
+struct BytecodeModule {
+    ConstantPool constants{};
+    std::vector<ClassMetadata> classes{};
+    std::vector<FunctionChunk> functions{};
+    std::vector<PhaseCasSpec> phaseSpecs{};
+    std::vector<CodeTemplateDesc> codeTemplates{}; // Compile-time AST quote templates
+    std::vector<ReflectTypeEntry> reflectTypes{};
+    std::vector<ReflectFieldEntry> reflectFields{};
+    std::vector<ReflectMethodEntry> reflectMethods{};
+    std::vector<ReflectParamEntry> reflectParams{};
+    std::unordered_map<std::string, uint16_t, IrTransparentHash, std::equal_to<>> funcIndex{};
+    std::unordered_map<std::string, uint16_t, IrTransparentHash, std::equal_to<>> vtableKeyToSlot{};
+    uint16_t nextVtableSlot = 0;
+    uint16_t phaseConflictClassIdx = 0xFFFFu;
+
+    uint16_t getOrCreateVtableSlot(const std::string& key) {
+        if (auto it = vtableKeyToSlot.find(key); it != vtableKeyToSlot.end()) return it->second;
+        const uint16_t slot = nextVtableSlot++;
+        vtableKeyToSlot.emplace(key, slot);
+        return slot;
+    }
+    uint16_t globalSlots = 0;
+    std::vector<uint16_t> globalRefSlots{};
+    std::optional<uint16_t> initFuncIdx{};
+    uint16_t accessEnumGlobalBase = 0xFFFFu;
+    uint16_t memoryColorEnumGlobalBase = 0xFFFFu;
+    uint16_t deferKindEnumGlobalBase = 0xFFFFu;
+
+    const FunctionChunk* findFunction(std::string_view name) const noexcept {
+        if (auto it = funcIndex.find(name); it != funcIndex.end()) {
+            return &functions[it->second];
+        }
+        return nullptr;
+    }
+};
+
+inline std::string_view opName(OpCode op) noexcept {
+    switch (op) {
+        case OpCode::Nop:          return "NOP";
+        case OpCode::LoadI16:      return "LOAD_I16";
+        case OpCode::LoadKI64:     return "LOAD_K_I64";
+        case OpCode::LoadKF64:     return "LOAD_K_F64";
+        case OpCode::LoadKStr:     return "LOAD_K_STR";
+        case OpCode::LoadBool:     return "LOAD_BOOL";
+        case OpCode::LoadNull:     return "LOAD_NULL";
+        case OpCode::Mov:          return "MOV";
+        case OpCode::MovN:         return "MOV_N";
+        case OpCode::StrClone:     return "STR_CLONE";
+        case OpCode::StrFree:      return "STR_FREE";
+        case OpCode::StrConcat:    return "STR_CONCAT";
+        case OpCode::StrLen:       return "STR_LEN";
+        case OpCode::StrEq:        return "STR_EQ";
+        case OpCode::ToStrI64:     return "TO_STR_I64";
+        case OpCode::ToStrF64:     return "TO_STR_F64";
+        case OpCode::ToStrBool:    return "TO_STR_BOOL";
+        case OpCode::NewObjSafe:   return "NEW_OBJ_SAFE";
+        case OpCode::NewObjOwned:  return "NEW_OBJ_OWNED";
+        case OpCode::FreeObj:      return "FREE_OBJ";
+        case OpCode::GetField:     return "GET_FIELD";
+        case OpCode::SetField:     return "SET_FIELD";
+        case OpCode::GetFieldStr:  return "GET_FIELD_STR";
+        case OpCode::SetFieldStr:  return "SET_FIELD_STR";
+        case OpCode::NewArr:       return "NEW_ARR";
+        case OpCode::ArrLen:       return "ARR_LEN";
+        case OpCode::ArrGet:       return "ARR_GET";
+        case OpCode::ArrSet:       return "ARR_SET";
+        case OpCode::AddI64:       return "ADD_I64";
+        case OpCode::SubI64:       return "SUB_I64";
+        case OpCode::MulI64:       return "MUL_I64";
+        case OpCode::DivI64:       return "DIV_I64";
+        case OpCode::ModI64:       return "MOD_I64";
+        case OpCode::PowI64:       return "POW_I64";
+        case OpCode::NegI64:       return "NEG_I64";
+        case OpCode::AddF64:       return "ADD_F64";
+        case OpCode::SubF64:       return "SUB_F64";
+        case OpCode::MulF64:       return "MUL_F64";
+        case OpCode::DivF64:       return "DIV_F64";
+        case OpCode::ModF64:       return "MOD_F64";
+        case OpCode::PowF64:       return "POW_F64";
+        case OpCode::NegF64:       return "NEG_F64";
+        case OpCode::BandI64:      return "BAND_I64";
+        case OpCode::BorI64:       return "BOR_I64";
+        case OpCode::ShlI64:       return "SHL_I64";
+        case OpCode::ShrI64:       return "SHR_I64";
+        case OpCode::I64ToF64:     return "I64_TO_F64";
+        case OpCode::F64ToI64:     return "F64_TO_I64";
+        case OpCode::CmpEqI64:     return "CMP_EQ_I64";
+        case OpCode::CmpNeI64:     return "CMP_NE_I64";
+        case OpCode::CmpLtI64:     return "CMP_LT_I64";
+        case OpCode::CmpLeI64:     return "CMP_LE_I64";
+        case OpCode::CmpGtI64:     return "CMP_GT_I64";
+        case OpCode::CmpGeI64:     return "CMP_GE_I64";
+        case OpCode::CmpEqF64:     return "CMP_EQ_F64";
+        case OpCode::CmpNeF64:     return "CMP_NE_F64";
+        case OpCode::CmpLtF64:     return "CMP_LT_F64";
+        case OpCode::CmpLeF64:     return "CMP_LE_F64";
+        case OpCode::CmpGtF64:     return "CMP_GT_F64";
+        case OpCode::CmpGeF64:     return "CMP_GE_F64";
+        case OpCode::NotBool:      return "NOT_BOOL";
+        case OpCode::Jmp:          return "JMP";
+        case OpCode::JmpIfFalse:   return "JMP_IF_FALSE";
+        case OpCode::JmpIfTrue:    return "JMP_IF_TRUE";
+        case OpCode::Call:         return "CALL";
+        case OpCode::Ret:          return "RET";
+        case OpCode::PrintI64:     return "PRINT_I64";
+        case OpCode::PrintF64:     return "PRINT_F64";
+        case OpCode::PrintBool:    return "PRINT_BOOL";
+        case OpCode::PrintStr:     return "PRINT_STR";
+        case OpCode::TrapRequire:  return "TRAP_REQUIRE";
+        case OpCode::TrapEnsure:   return "TRAP_ENSURE";
+        case OpCode::LoadGlobal:   return "LOAD_GLOBAL";
+        case OpCode::SetGlobal:    return "SET_GLOBAL";
+        case OpCode::HostCall:     return "HOST_CALL";
+        case OpCode::IsInstance:   return "IS_INSTANCE";
+        case OpCode::CallVirtual:  return "CALL_VIRTUAL";
+        case OpCode::CloneObj:        return "CLONE_OBJ";
+        case OpCode::ArenaEnter:      return "ARENA_ENTER";
+        case OpCode::ArenaExit:       return "ARENA_EXIT";
+        case OpCode::NewObjArena:     return "NEW_OBJ_ARENA";
+        case OpCode::PromoteArenaObj: return "PROMOTE_ARENA";
+        case OpCode::GcCollect:       return "GC_COLLECT";
+        case OpCode::Throw:           return "THROW";
+        case OpCode::Rethrow:         return "RETHROW";
+        case OpCode::TrapExceptional: return "TRAP_EX";
+        case OpCode::GetBits:         return "GET_BITS";
+        case OpCode::SetBits:         return "SET_BITS";
+        case OpCode::PhaseGet:        return "PHASE_GET";
+        case OpCode::PhaseSet:        return "PHASE_SET";
+        case OpCode::PhaseCas:        return "PHASE_CAS";
+        default:                      return "UNKNOWN";
+    }
+}
+
+inline std::string disassemble(const BytecodeModule& mod) {
+    std::ostringstream out;
+    for (size_t f = 0; f < mod.functions.size(); ++f) {
+        const auto& fn = mod.functions[f];
+        out << "func [" << f << "] " << fn.name
+            << " (params=" << static_cast<int>(fn.paramSlots)
+            << ", ret=" << static_cast<int>(fn.returnSlots)
+            << ", regs=" << static_cast<int>(fn.maxRegs) << "):\n";
+        for (size_t ip = 0; ip < fn.code.size(); ++ip) {
+            const uint32_t inst = fn.code[ip];
+            const OpCode op = decodeOp(inst);
+            out << "  " << std::setw(4) << std::setfill('0') << ip << ": "
+                << std::left << std::setw(14) << std::setfill(' ') << opName(op) << std::right;
+            switch (op) {
+                case OpCode::LoadI16:
+                    out << "r" << static_cast<int>(decodeA(inst)) << ", " << decodeSBx(inst);
+                    break;
+                case OpCode::LoadKI64:
+                    out << "r" << static_cast<int>(decodeA(inst)) << ", kI64[" << decodeBx(inst) << "]";
+                    break;
+                case OpCode::LoadKF64:
+                    out << "r" << static_cast<int>(decodeA(inst)) << ", kF64[" << decodeBx(inst) << "]";
+                    break;
+                case OpCode::LoadKStr:
+                    out << "r" << static_cast<int>(decodeA(inst)) << ", kStr[" << decodeBx(inst) << "]";
+                    break;
+                case OpCode::LoadGlobal:
+                case OpCode::SetGlobal:
+                    out << "r" << static_cast<int>(decodeA(inst)) << ", g[" << decodeBx(inst) << "]";
+                    break;
+                case OpCode::NewObjSafe:
+                case OpCode::NewObjOwned:
+                    out << "r" << static_cast<int>(decodeA(inst)) << ", cls[" << decodeBx(inst) << "]";
+                    break;
+                case OpCode::Jmp:
+                    out << (static_cast<int>(ip) + 1 + decodeSBx(inst));
+                    break;
+                case OpCode::JmpIfFalse:
+                case OpCode::JmpIfTrue:
+                    out << "r" << static_cast<int>(decodeA(inst)) << ", -> "
+                        << (static_cast<int>(ip) + 1 + decodeSBx(inst));
+                    break;
+                case OpCode::Call:
+                    out << "r" << static_cast<int>(decodeA(inst)) << ", fn[" << decodeBx(inst) << "]";
+                    break;
+                case OpCode::HostCall:
+                    out << "r" << static_cast<int>(decodeA(inst)) << ", host[" << decodeBx(inst) << "]";
+                    break;
+                case OpCode::CallVirtual:
+                    out << "r" << static_cast<int>(decodeA(inst)) << ", vslot[" << decodeBx(inst) << "]";
+                    break;
+                default:
+                    out << "r" << static_cast<int>(decodeA(inst))
+                        << ", " << static_cast<int>(decodeB(inst))
+                        << ", " << static_cast<int>(decodeC(inst));
+                    break;
+            }
+            out << '\n';
+        }
+    }
+    return out.str();
+}
+
+} // namespace kinet::ir
