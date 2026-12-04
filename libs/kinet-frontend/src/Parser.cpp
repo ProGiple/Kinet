@@ -1023,7 +1023,13 @@ TypeRef Parser::parseSingleTypeRef() {
             do {
                 type.typeArgs.push_back(parseTypeRef(true));
             } while (match(TokenKind::Comma));
-            expect(TokenKind::Greater, "Expected '>' after generic type arguments");
+            if (pendingGreater_) {
+                pendingGreater_ = false;
+            } else if (match(TokenKind::Shr)) {
+                pendingGreater_ = true;
+            } else {
+                expect(TokenKind::Greater, "Expected '>' after generic type arguments");
+            }
         }
     } else {
         reportError("Expected type name", peek().span);

@@ -1,5 +1,6 @@
 #include "kinet/sema/TypeChecker.hpp"
 #include "kinet/core/Diagnostics.hpp"
+#include "kinet/frontend/AstCloner.hpp"
 #include "kinet/frontend/CHeaderParser.hpp"
 
 #include <algorithm>
@@ -458,7 +459,9 @@ SemaContext TypeChecker::analyze(const std::vector<const frontend::Program*>& pr
         currentClass_ = nullptr;
     };
     for (auto& [fqn, sym] : ctx_.classes) {
-        if (!sym.isMark && !sym.isMarkProcessor) inferClassMethods(sym);
+        if (!sym.isMark && !sym.isMarkProcessor && !(sym.decl && !sym.decl->genericParams.empty())) {
+            inferClassMethods(sym);
+        }
     }
 
     for (const frontend::Program* program : programs) {
@@ -466,7 +469,7 @@ SemaContext TypeChecker::analyze(const std::vector<const frontend::Program*>& pr
         currentProgram_ = program;
         for (const auto& decl : program->declarations) {
             const auto* cls = std::get_if<frontend::ClassDecl>(&decl->node);
-            if (!cls || cls->isMark || cls->isMarkProcessor || cls->isProps) continue;
+            if (!cls || cls->isMark || cls->isMarkProcessor || cls->isProps || !cls->genericParams.empty()) continue;
             if (ClassSymbol* sym = ctx_.findClassByDecl(cls)) {
                 checkClass(*sym);
             }
@@ -490,9 +493,14 @@ SemaContext TypeChecker::analyze(const std::vector<const frontend::Program*>& pr
     }
     currentClass_ = nullptr;
     currentProgram_ = nullptr;
-    for (ClassSymbol* genCls : ctx_.generatedClasses) {
-        if (genCls) checkClass(*genCls);
+    for (size_t gi = 0; gi < ctx_.generatedClasses.size(); ++gi) {
+        ClassSymbol* genCls = ctx_.generatedClasses[gi];
+        if (!genCls) continue;
+        currentProgram_ = genCls->program;
+        inferClassMethods(*genCls);
+        checkClass(*genCls);
     }
+    currentProgram_ = nullptr;
     return std::move(ctx_);
 }
 
@@ -1775,47 +1783,52 @@ TypeID TypeChecker::resolveTypeRef(const frontend::TypeRef& ref) {
                     if (auto existing = ctx_.types.lookupByFqn(specFqn)) {
                         base = *existing;
                     } else {
-                        const TypeKind kind = ctx_.types.get(base).kind;
-                        const TypeID specTid = ctx_.types.registerNominal(specName, kind, baseSym->decl, specFqn);
-                        ClassSymbol specSym = *baseSym;
-                        specSym.typeId = specTid;
-                        specSym.fqn = specFqn;
+                        frontend::AstCloner::TypeSubstMap subst;
+                        for (size_t i = 0; i < ref.typeArgs.size(); ++i) {
+                            subst.emplace(baseSym->decl->genericParams[i].name, ref.typeArgs[i]);
+                        }
+                        const std::string_view specNameView = ctx_.internString(specName);
+                        auto clonedDecl = frontend::AstCloner::cloneClassDecl(*baseSym->decl, specNameView, subst);
+                        frontend::ClassDecl* clonedPtr = clonedDecl.get();
+                        ctx_.ownedClassDecls.push_back(std::move(clonedDecl));
 
-                        std::unordered_map<std::string_view, TypeID> gpSubst;
-                        for (size_t i = 0; i < argTids.size(); ++i) {
-                            gpSubst.emplace(baseSym->decl->genericParams[i].name, argTids[i]);
-                        }
-                        auto substRef = [&](const frontend::TypeRef& tr) -> TypeID {
-                            TypeID t = kErrorType;
-                            if (auto gi = gpSubst.find(tr.name); gi != gpSubst.end()) {
-                                t = gi->second;
-                                if (tr.isArray)       t = ctx_.types.getOrCreateArray(t);
-                                if (tr.isNullable)    t = ctx_.types.getOrCreateNullable(t);
-                                if (tr.isNonNull)     t = ctx_.types.getOrCreateNonNull(t);
-                                if (tr.isExceptional) t = ctx_.types.getOrCreateExceptional(t);
-                            } else {
-                                t = resolveTypeRef(tr);
-                            }
-                            return t;
+                        const TypeKind kind = ctx_.types.get(base).kind;
+                        const TypeID specTid = ctx_.types.registerNominal(specNameView, kind, clonedPtr, specFqn);
+                        ClassSymbol specSym{
+                            .typeId = specTid,
+                            .decl = clonedPtr,
+                            .program = baseSym->program,
+                            .namespaceName = baseSym->namespaceName,
+                            .fqn = specFqn,
+                            .accessModifier = baseSym->accessModifier,
+                            .classMemoryColor = baseSym->classMemoryColor,
+                            .isFrame = baseSym->isFrame,
+                            .isContract = baseSym->isContract,
+                            .isLambdaContract = baseSym->isLambdaContract,
+                            .isTemplate = baseSym->isTemplate,
+                            .isEnum = baseSym->isEnum,
+                            .isMark = baseSym->isMark,
+                            .isRuntimeMark = baseSym->isRuntimeMark,
+                            .isMarkProcessor = baseSym->isMarkProcessor,
+                            .isSealed = baseSym->isSealed,
+                            .isLock = baseSym->isLock,
+                            .isAbstract = baseSym->isAbstract,
+                            .isNoGc = baseSym->isNoGc,
+                            .isCheckRequired = baseSym->isCheckRequired,
+                            .isSharedPhase = baseSym->isSharedPhase,
+                            .phases = baseSym->phases
                         };
-                        const std::string_view internedOwner = ctx_.internString(specName);
-                        for (auto& m : specSym.methods) {
-                            m.ownerClass = internedOwner;
-                            if (!m.decl) continue;
-                            if (m.decl->returnTypes.size() == 1) {
-                                m.returnType = substRef(m.decl->returnTypes[0]);
-                            } else if (m.decl->returnTypes.size() > 1) {
-                                std::vector<TypeID> elems;
-                                elems.reserve(m.decl->returnTypes.size());
-                                for (const auto& rt : m.decl->returnTypes) elems.push_back(substRef(rt));
-                                m.returnType = ctx_.types.getOrCreateTuple(std::move(elems));
-                            }
-                            for (size_t pi = 0; pi < m.params.size() && pi < m.decl->params.size(); ++pi) {
-                                m.params[pi].type = substRef(m.decl->params[pi].type);
-                            }
-                        }
                         ctx_.typeIdToFqn[specTid] = specFqn;
-                        ctx_.classes.emplace(specFqn, std::move(specSym));
+                        ctx_.declToFqn[clonedPtr] = specFqn;
+                        auto [it, inserted] = ctx_.classes.emplace(specFqn, std::move(specSym));
+                        (void)inserted;
+
+                        const frontend::Program* savedProg = currentProgram_;
+                        currentProgram_ = baseSym->program;
+                        collectClassMembers(*clonedPtr, it->second, ref.span, true);
+                        currentProgram_ = savedProg;
+
+                        ctx_.generatedClasses.push_back(&it->second);
                         base = specTid;
                     }
                 }

@@ -4717,6 +4717,71 @@ class IoErrApp {
 }
 )kn", "IoErrApp::main", {"false", "true", "true"});
 
+    t.expectVmOutput("174. Generics 6.4a: Full monomorphization of generic classes (Box<int>, Box<string>, Pair<K,V>, nested Box<Pair<...>>, T[], T?)", R"kn(
+*no-gc
+class Box<T> {
+    field val: T;
+
+    constructor {
+        -arg initial: T;
+        val = initial;
+    }
+
+    get (T) { return val; }
+    set { -arg v: T; val = v; }
+}
+
+*no-gc
+class Pair<K, V> {
+    field first: K;
+    field second: V;
+
+    constructor {
+        -arg k: K;
+        -arg v: V;
+        first = k;
+        second = v;
+    }
+}
+
+class Holder<T> {
+    field items: T[] = [];
+    field last: T? = null;
+
+    setAll {
+        -arg arr: T[];
+        items = arr;
+        if arr.len > 0 {
+            last = arr[arr.len - 1];
+        }
+    }
+
+    count (int) { return items.len; }
+}
+
+class GenericMonoApp {
+    main {
+        scoped bi: Box<int> = new Box<int> <- 10;
+        bi.set <- 42;
+        Console.log <- bi.get;
+
+        scoped bs: Box<string> = new Box<string> <- "monomorphized-cow-string-over-23-bytes";
+        Console.log <- bs.get;
+
+        p: Pair<string, int> = new Pair<string, int> <- "score", 99;
+        bp: Box<Pair<string, int>> = new Box<Pair<string, int>> <- p;
+        Console.log <- bp.get.first + ":" + bp.get.second;
+
+        h: Holder<int> = new Holder<int>;
+        h.setAll <- [7, 13];
+        Console.log <- h.count;
+        if h.last != null {
+            Console.log <- h.last;
+        }
+    }
+}
+)kn", "GenericMonoApp::main", {"42", "monomorphized-cow-string-over-23-bytes", "score:99", "2", "13"});
+
     return t.summary();
 }
 

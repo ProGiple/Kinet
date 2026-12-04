@@ -322,7 +322,7 @@ void Compiler::buildClassLayouts(const std::vector<const frontend::Program*>& pr
     };
 
     auto addClassLayoutFor = [&](const sema::ClassSymbol* sym) {
-        if (!sym || !sym->decl || sym->isMark || sym->isMarkProcessor || sym->decl->isProps || isHandleClass(sym->decl->name)) return;
+        if (!sym || !sym->decl || !sym->decl->genericParams.empty() || sym->isMark || sym->isMarkProcessor || sym->decl->isProps || isHandleClass(sym->decl->name)) return;
         if (sym->isEnum && sym->namespaceName == "kinet.core" && !includeCoreEnums_) return;
         if (layouts_.contains(sym->typeId)) return;
         const frontend::ClassDecl* clsDecl = sym->decl;
@@ -483,7 +483,7 @@ CompileResult Compiler::compile(const std::vector<const frontend::Program*>& pro
         if (!program) continue;
         for (const auto& decl : program->declarations) {
             const auto* clsDecl = std::get_if<frontend::ClassDecl>(&decl->node);
-            if (!clsDecl || clsDecl->isMark || clsDecl->isMarkProcessor || clsDecl->isProps || isHandleClass(clsDecl->name)) continue;
+            if (!clsDecl || !clsDecl->genericParams.empty() || clsDecl->isMark || clsDecl->isMarkProcessor || clsDecl->isProps || isHandleClass(clsDecl->name)) continue;
             if (const sema::ClassSymbol* cls = sema_->findClassByDecl(clsDecl)) {
                 if (cls->isEnum && cls->namespaceName == "kinet.core" && !includeCoreEnums_) continue;
                 if (seenTargetClasses.insert(cls).second) targetClasses.push_back(cls);
@@ -964,7 +964,7 @@ void Compiler::populateRuntimeReflection(const std::vector<const frontend::Progr
         if (!prog) continue;
         for (const auto& decl : prog->declarations) {
             const auto* clsDecl = std::get_if<frontend::ClassDecl>(&decl->node);
-            if (!clsDecl || clsDecl->isMarkProcessor || clsDecl->isProps) continue;
+            if (!clsDecl || !clsDecl->genericParams.empty() || clsDecl->isMarkProcessor || clsDecl->isProps) continue;
             if (const sema::ClassSymbol* sym = sema_->findClassByDecl(clsDecl)) {
                 if (seen.insert(sym).second) allSyms.push_back(sym);
             }

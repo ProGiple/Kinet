@@ -12,7 +12,7 @@
     libs/kinet-sema/src/TypeChecker.cpp libs/kinet-ir/src/Compiler.cpp \
     libs/kinet-vm/src/Vm.cpp apps/kinet-cli/src/main.cpp -o build/kn
   ```
-- Compile & run full test suite (`tests/main.cpp` -> `build/kn_tests`, currently 177/177 passing):
+- Compile & run full test suite (`tests/main.cpp` -> `build/kn_tests`, currently 178/178 passing):
   ```bash
   g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic \
     -Ilibs/kinet-core/include -Ilibs/kinet-frontend/include \

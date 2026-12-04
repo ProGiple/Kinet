@@ -22,6 +22,7 @@ add_library(kinet-frontend STATIC
         libs/kinet-frontend/include/kinet/frontend/Token.hpp
         libs/kinet-frontend/include/kinet/frontend/Lexer.hpp
         libs/kinet-frontend/include/kinet/frontend/Ast.hpp
+        libs/kinet-frontend/include/kinet/frontend/AstCloner.hpp
         libs/kinet-frontend/include/kinet/frontend/Parser.hpp
         libs/kinet-frontend/include/kinet/frontend/CHeaderParser.hpp
         libs/kinet-frontend/include/kinet/frontend/CppBridgeGen.hpp

@@ -1,6 +1,6 @@
 # Kinet Development Roadmap
 
-## Completed (Stages 1 – 6.3, 177/177 tests passing)
+## Completed (Stages 1 – 6.4a, 178/178 tests passing)
 - **Frontend & Core:** Lexer, Pratt Parser, `props.kn` loader (`maxStructuresPerFile`, `disableGC`, `manageAccess`), `import` (`*`, `#`), strict numeric typing, `as` smart-casting, prohibition of variable shadowing.
 - **OOP & Type System:** Family Tree extending (no class diamonds + secondary base vtable specialization), `chain field`, `contract`, `embody`, `sealed`, `lambda-contract`, `template` (duck typing), `enum`, `frame` algebra (`+`/`-`), `*packed` frames (`bit[N]`/`sbit[N]` + `sizeOf`), zero-alloc union types (`||`), `when`/`that` exhaustiveness, `provide`/`provided`/`*auto-providing`, compile-time `phase` & atomic `shared phase` (`PhaseCas`).
 - **Memory & Exceptions:** Tri-color incremental Mark-and-Sweep GC + `SlabAllocator`, chunked `arena` + escape analysis, stack-unwinding `throw`/`try` + LIFO `defer` (`always`/`return`/`exception`) + zero-alloc `Exceptional<T>` (`T~`), 24B SSO/Static/Heap `StringFrame` + `$[expr]` interpolation.
@@ -48,10 +48,18 @@
 - [x] `kinet.io`: `scoped class File`, `FileReader`, `FileWriter` (`read`, `readAll`, `write`, `append`) with zero-alloc `Exceptional<T>` (`T~`) and `IOException`.
 - [x] Generic `lambda-contract` specialization (`Predicate<T>`, `Consumer<T>`, `Supplier<T>`, `UnaryOp<T>`, `BinaryOp<T>`, `Function<T, R>` in `Functional.kn`).
 
-### Stage 6.4 — `kinet.net.http` & Release v1.0
+### Stage 6.4a — Full Generic Monomorphization
+- [x] Deep AST cloner & type-parameter substitution (`AstCloner.hpp`) for generic `class`, `frame`, `contract`, and `lambda-contract` declarations.
+- [x] Monomorphize fields, constructors, methods, layouts, and vtables for concrete instantiations (`Box<int>`, `Box<string>`, `Pair<K, V>`, nested `Box<Pair<int, string>>`, `T[]`, `T?`) with zero collisions and zero leaks.
+
+### Stage 6.4b — `kinet.net.http`
 - [ ] Non-blocking TCP/HTTP engine (`epoll`/`poll` + zero-copy parser over 24B `StringFrame`).
 - [ ] `scoped class HttpClient` (keep-alive pool) & `scoped class HttpServer` with reusable per-request `arena`.
 - [ ] Both routing styles: minimalist (`server.get <- "/ping", ([ctx] => { ... });`) and declarative controllers via `mark-processor` (`*controller`, `*get`, `*post`, `*path`, `*body`).
+
+### Stage 6.5 — Core Standard Library & Release v1.0
+- [ ] `Console.readLine`, `Console.readInt`, `Console.readDouble`, `Console.readBool`.
+- [ ] Java-style standard library (`kinet.util`): `List<T>`, `HashMap<K, V>`, `Set<T>`, `Math`, `Time`, `Json`.
 
 ### Stage 7 (Post-v1.0) — Dual JIT + AOT Backend
 - [ ] Extract `libkinet-rt` C-ABI runtime + LLVM/Cranelift backend selectable via `props.kn` (`targetMode = VM | JIT | AOT`) and `kn build --aot`.

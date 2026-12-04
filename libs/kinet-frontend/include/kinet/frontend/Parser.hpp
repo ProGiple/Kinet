@@ -150,6 +150,7 @@ private:
     const std::vector<Token>& tokens_;
     std::string_view source_;
     uint32_t current_ = 0;
+    bool pendingGreater_ = false;
     uint32_t recursionDepth_ = 0;
     static constexpr uint32_t kMaxRecursionDepth = 256;
     bool inMarkArg_ = false; // Не даёт `*next-mark` на новой строке слиться как умножение
