@@ -9,6 +9,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
+#include <dlfcn.h>
 #include <deque>
 #include <iomanip>
 #include <limits>
@@ -172,6 +173,12 @@ bool validateBytecodeModule(const ir::BytecodeModule& mod, std::string& outErr) 
                 case OpCode::Call:
                     if (decodeBx(inst) >= mod.functions.size()) {
                         outErr = "Call function index out of bounds in '" + fn.name + "'";
+                        return false;
+                    }
+                    break;
+                case OpCode::CallExtern:
+                    if (decodeBx(inst) >= mod.externFuncs.size()) {
+                        outErr = "CallExtern index out of bounds in '" + fn.name + "'";
                         return false;
                     }
                     break;
@@ -363,7 +370,11 @@ VirtualMachine::VirtualMachine()
     mainCtx_.stack.assign(kStackSlots, 0u);
 }
 
-VirtualMachine::~VirtualMachine() = default;
+VirtualMachine::~VirtualMachine() {
+    for (auto& [path, handle] : dlHandles_) {
+        if (handle) dlclose(handle);
+    }
+}
 
 bool VirtualMachine::validateModule(const ir::BytecodeModule& module, std::string& outError) {
     return validateBytecodeModule(module, outError);
@@ -614,7 +625,7 @@ bool VirtualMachine::runLoop(const ir::BytecodeModule& module,
         &&OP_THROW, &&OP_RETHROW, &&OP_TRAP_EXCEPTIONAL,
         &&OP_GET_BITS, &&OP_SET_BITS,
         &&OP_PHASE_GET, &&OP_PHASE_SET, &&OP_PHASE_CAS,
-        &&OP_CALL_DYN
+        &&OP_CALL_DYN, &&OP_CALL_EXTERN
     };
 
 #define DISPATCH() do { \
@@ -1496,6 +1507,112 @@ bool VirtualMachine::runLoop(const ir::BytecodeModule& module,
         DISPATCH();
     }
 
+    CASE_OP(CALL_EXTERN) {
+        const uint16_t extIdx = decodeBx(inst);
+        if (extIdx >= module.externFuncs.size()) {
+            return fail("Invalid extern function index");
+        }
+        const auto& ef = module.externFuncs[extIdx];
+        void* dlh = RTLD_DEFAULT;
+        if (!ef.libPath.empty()) {
+            if (auto it = dlHandles_.find(ef.libPath); it != dlHandles_.end()) {
+                dlh = it->second;
+            } else {
+                dlh = dlopen(ef.libPath.c_str(), RTLD_LAZY);
+                if (!dlh) {
+                    return fail("dlopen failed for '" + ef.libPath + "'");
+                }
+                dlHandles_.emplace(ef.libPath, dlh);
+            }
+        }
+        void* sym = dlsym(dlh, ef.symbolName.c_str());
+        if (!sym) {
+            return fail("Unresolved extern symbol '" + ef.symbolName + "'");
+        }
+
+        uint64_t* base = regs + decodeA(inst);
+        uint64_t iArgs[6]{};
+        double fArgs[4]{};
+        size_t nInt = 0;
+        size_t nFp = 0;
+        std::vector<std::string> tempStrs;
+        tempStrs.reserve(ef.paramTypes.size());
+        size_t slot = 0;
+        for (const uint8_t ptRaw : ef.paramTypes) {
+            const auto pt = static_cast<ir::FfiType>(ptRaw);
+            if (pt == ir::FfiType::F32 || pt == ir::FfiType::F64) {
+                if (nFp < 4) fArgs[nFp++] = asF64(base[slot]);
+                ++slot;
+            } else if (pt == ir::FfiType::CStr) {
+                StringFrame sf = StringFrame::loadFromSlots(base + slot);
+                tempStrs.emplace_back(sf.view());
+                sf.destroy();
+                if (nInt < 6) iArgs[nInt++] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(tempStrs.back().c_str()));
+                slot += ir::kStringSlots;
+            } else {
+                if (nInt < 6) iArgs[nInt++] = base[slot];
+                ++slot;
+            }
+        }
+
+        auto callIntRet = [&]() -> uint64_t {
+            if (nFp == 0) {
+                switch (nInt) {
+                    case 0: return reinterpret_cast<uint64_t(*)()>(sym)();
+                    case 1: return reinterpret_cast<uint64_t(*)(uint64_t)>(sym)(iArgs[0]);
+                    case 2: return reinterpret_cast<uint64_t(*)(uint64_t, uint64_t)>(sym)(iArgs[0], iArgs[1]);
+                    case 3: return reinterpret_cast<uint64_t(*)(uint64_t, uint64_t, uint64_t)>(sym)(iArgs[0], iArgs[1], iArgs[2]);
+                    case 4: return reinterpret_cast<uint64_t(*)(uint64_t, uint64_t, uint64_t, uint64_t)>(sym)(iArgs[0], iArgs[1], iArgs[2], iArgs[3]);
+                    case 5: return reinterpret_cast<uint64_t(*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)>(sym)(iArgs[0], iArgs[1], iArgs[2], iArgs[3], iArgs[4]);
+                    default: return reinterpret_cast<uint64_t(*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)>(sym)(iArgs[0], iArgs[1], iArgs[2], iArgs[3], iArgs[4], iArgs[5]);
+                }
+            }
+            if (nInt == 1 && nFp == 1) {
+                return reinterpret_cast<uint64_t(*)(uint64_t, double)>(sym)(iArgs[0], fArgs[0]);
+            }
+            return reinterpret_cast<uint64_t(*)(double, double, double, double)>(sym)(fArgs[0], fArgs[1], fArgs[2], fArgs[3]);
+        };
+
+        auto callDoubleRet = [&]() -> double {
+            if (nInt == 0) {
+                switch (nFp) {
+                    case 0: return reinterpret_cast<double(*)()>(sym)();
+                    case 1: return reinterpret_cast<double(*)(double)>(sym)(fArgs[0]);
+                    case 2: return reinterpret_cast<double(*)(double, double)>(sym)(fArgs[0], fArgs[1]);
+                    case 3: return reinterpret_cast<double(*)(double, double, double)>(sym)(fArgs[0], fArgs[1], fArgs[2]);
+                    default: return reinterpret_cast<double(*)(double, double, double, double)>(sym)(fArgs[0], fArgs[1], fArgs[2], fArgs[3]);
+                }
+            }
+            return reinterpret_cast<double(*)(uint64_t, double)>(sym)(iArgs[0], fArgs[0]);
+        };
+
+        const auto rt = static_cast<ir::FfiType>(ef.retType);
+        switch (rt) {
+            case ir::FfiType::Void:
+                (void)callIntRet();
+                break;
+            case ir::FfiType::I32: {
+                const int32_t v = static_cast<int32_t>(static_cast<uint32_t>(callIntRet()));
+                base[0] = fromI64(static_cast<int64_t>(v));
+                break;
+            }
+            case ir::FfiType::I64:
+            case ir::FfiType::Ptr:
+                base[0] = callIntRet();
+                break;
+            case ir::FfiType::F32:
+            case ir::FfiType::F64:
+                base[0] = fromF64(callDoubleRet());
+                break;
+            case ir::FfiType::CStr: {
+                const char* cstr = reinterpret_cast<const char*>(static_cast<uintptr_t>(callIntRet()));
+                StringFrame::storeToSlots(base, StringFrame::makeFromView(cstr ? std::string_view(cstr) : std::string_view{}));
+                break;
+            }
+        }
+    }
+    DISPATCH();
+
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic pop
 #else
@@ -2089,6 +2206,76 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
             }
             baseRegs[0] = fromObjPtr(obj);
             baseRegs[1] = static_cast<uint64_t>(meta.zeroArgCtorFuncIdx);
+            return true;
+        }
+        case HostFuncId::RawPtrAlloc: {
+            const size_t elemBytes = static_cast<size_t>(std::max<int64_t>(1, asI64(baseRegs[0])));
+            const size_t count = static_cast<size_t>(std::max<int64_t>(0, asI64(baseRegs[1])));
+            void* p = std::calloc(count == 0 ? 1 : count, elemBytes);
+            baseRegs[0] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p));
+            return true;
+        }
+        case HostFuncId::RawPtrFree: {
+            void* p = reinterpret_cast<void*>(static_cast<uintptr_t>(selfH));
+            std::free(p);
+            return true;
+        }
+        case HostFuncId::RawPtrIsNull:
+            storeBool(selfH == 0u);
+            return true;
+        case HostFuncId::RawPtrAddress:
+            baseRegs[0] = selfH;
+            return true;
+        case HostFuncId::RawPtrOffset: {
+            const intptr_t elemBytes = static_cast<intptr_t>(asI64(argRegs[0]));
+            const intptr_t count = static_cast<intptr_t>(asI64(argRegs[1]));
+            const uintptr_t addr = static_cast<uintptr_t>(selfH) + static_cast<uintptr_t>(count * elemBytes);
+            baseRegs[0] = static_cast<uint64_t>(addr);
+            return true;
+        }
+        case HostFuncId::RawPtrRead: {
+            if (selfH == 0u) {
+                outError = "NullPointerException on RawPointer.read";
+                return false;
+            }
+            const uint8_t* p = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(selfH));
+            switch (argRegs[0]) {
+                case 0: { int8_t v = 0; std::memcpy(&v, p, 1); baseRegs[0] = fromI64(v); break; }
+                case 1: { uint8_t v = 0; std::memcpy(&v, p, 1); baseRegs[0] = v; break; }
+                case 2: { int16_t v = 0; std::memcpy(&v, p, 2); baseRegs[0] = fromI64(v); break; }
+                case 3: { uint16_t v = 0; std::memcpy(&v, p, 2); baseRegs[0] = v; break; }
+                case 4: { int32_t v = 0; std::memcpy(&v, p, 4); baseRegs[0] = fromI64(v); break; }
+                case 5: { uint32_t v = 0; std::memcpy(&v, p, 4); baseRegs[0] = v; break; }
+                case 6: { int64_t v = 0; std::memcpy(&v, p, 8); baseRegs[0] = fromI64(v); break; }
+                case 7: { uint64_t v = 0; std::memcpy(&v, p, 8); baseRegs[0] = v; break; }
+                case 8: { float f = 0.0f; std::memcpy(&f, p, 4); baseRegs[0] = fromF64(static_cast<double>(f)); break; }
+                case 9: { double d = 0.0; std::memcpy(&d, p, 8); baseRegs[0] = fromF64(d); break; }
+                case 10: { uint8_t v = 0; std::memcpy(&v, p, 1); baseRegs[0] = (v != 0) ? 1u : 0u; break; }
+                default: baseRegs[0] = 0u; break;
+            }
+            return true;
+        }
+        case HostFuncId::RawPtrWrite: {
+            if (selfH == 0u) {
+                outError = "NullPointerException on RawPointer.write";
+                return false;
+            }
+            uint8_t* p = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(selfH));
+            const uint64_t val = argRegs[1];
+            switch (argRegs[0]) {
+                case 0: { const auto v = static_cast<int8_t>(asI64(val)); std::memcpy(p, &v, 1); break; }
+                case 1: { const auto v = static_cast<uint8_t>(val); std::memcpy(p, &v, 1); break; }
+                case 2: { const auto v = static_cast<int16_t>(asI64(val)); std::memcpy(p, &v, 2); break; }
+                case 3: { const auto v = static_cast<uint16_t>(val); std::memcpy(p, &v, 2); break; }
+                case 4: { const auto v = static_cast<int32_t>(asI64(val)); std::memcpy(p, &v, 4); break; }
+                case 5: { const auto v = static_cast<uint32_t>(val); std::memcpy(p, &v, 4); break; }
+                case 6: { const auto v = asI64(val); std::memcpy(p, &v, 8); break; }
+                case 7: { std::memcpy(p, &val, 8); break; }
+                case 8: { const auto f = static_cast<float>(asF64(val)); std::memcpy(p, &f, 4); break; }
+                case 9: { const auto d = asF64(val); std::memcpy(p, &d, 8); break; }
+                case 10: { const uint8_t b = (val != 0) ? 1u : 0u; std::memcpy(p, &b, 1); break; }
+                default: break;
+            }
             return true;
         }
         case HostFuncId::TypesTuple: {

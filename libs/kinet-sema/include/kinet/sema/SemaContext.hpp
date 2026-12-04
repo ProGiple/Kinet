@@ -62,6 +62,8 @@ struct MethodSig {
     bool isClassManage = false;
     bool isLazy = false;
     bool isAsync = false;
+    bool isExtern = false;
+    std::string externLib{};
     bool isAsyncThreadApplicate = false;
     bool isAutoProviding = false;
     bool inferReturnType = false;
@@ -183,6 +185,13 @@ struct ProvidedBinding {
     std::string_view localName{};
 };
 
+struct ExternFuncSig {
+    std::string name{};
+    std::string libPath{};
+    TypeID returnType = kNoneType;
+    std::vector<TypeID> paramTypes{};
+};
+
 struct SemaContext {
     core::ProjectProps props{};
     TypeRegistry types;
@@ -205,6 +214,8 @@ struct SemaContext {
     std::unordered_set<const frontend::Stmt*> fullSplitStmts;
     std::unordered_map<const frontend::Expr*, TypeID> builtinTypeTargets;
     std::unordered_map<const frontend::Expr*, bool> varargCallSites;
+    std::unordered_map<std::string, ExternFuncSig> externFuncs;
+    std::unordered_map<const frontend::Expr*, const ExternFuncSig*> resolvedExternCalls;
     bool userUsesReflection = false;
     std::deque<std::string> ownedStrings;
     std::vector<std::unique_ptr<frontend::ClassDecl>> ownedClassDecls;

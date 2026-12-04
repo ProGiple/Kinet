@@ -451,8 +451,10 @@ struct MethodDecl {
     bool isAsync = false;
     bool isLazy = false;
     bool isProp = false;
+    bool isExtern = false;
     bool isConstructor = false;
     bool isDestructor = false;
+    std::string externLib{};
 
     std::vector<std::string_view> requiredPhases{}; // phase Opened || Active method
     std::optional<std::string_view> overrideQualifier{};
@@ -512,6 +514,9 @@ struct ImportDecl {
     std::vector<std::string_view> path{};
     std::optional<std::string_view> symbol{};
     bool isWildcard = false;
+    bool isForeign = false;
+    std::string foreignHeader{};
+    std::string foreignLib{};
 };
 
 using DeclNode = std::variant<

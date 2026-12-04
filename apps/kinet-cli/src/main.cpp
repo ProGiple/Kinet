@@ -1,6 +1,7 @@
 #include "kinet/core/Diagnostics.hpp"
 #include "kinet/frontend/Lexer.hpp"
 #include "kinet/frontend/Parser.hpp"
+#include "kinet/frontend/CppBridgeGen.hpp"
 #include "kinet/ir/Compiler.hpp"
 #include "kinet/ir/Optimizer.hpp"
 #include "kinet/ir/Serializer.hpp"
@@ -4894,6 +4895,105 @@ class App {
 }
 )kn", true);
 
+    t.expectVmOutput("167. FFI 6.3b: RawPointer<T> (*no-gc alloc, read, write, offset, isNull, free)", R"kn(
+*no-gc
+class PtrApp {
+    main {
+        empty: RawPointer<ubyte> = null;
+        Console.log <- empty.isNull;
+
+        buf: RawPointer<int> = new RawPointer<int> <- 4;
+        Console.log <- buf.isNull;
+        buf.write <- 10;
+        p1: RawPointer<int> = buf.offset <- 1;
+        p1.write <- 25;
+        p2: RawPointer<int> = buf.offset <- 2;
+        p2.write <- 99;
+        Console.log <- buf.read + (buf.offset <- 1).read + (buf.offset <- 2).read + (buf.offset <- 3).read;
+        Console.log <- buf.address != (0 as ulong);
+        buf.free;
+    }
+}
+)kn", "PtrApp::main", {"true", "false", "134", "true"});
+
+    t.expectKbcRoundTrip("168. FFI 6.3b: extern \"C\" calling libc (abs, strlen) and libm (sqrt, pow) + .kbc round-trip", R"kn(
+*no-gc
+class NativeStd {
+    class-manage extern "C" abs (int) { -arg x: int; }
+    class-manage extern "C" atoi (int) { -arg s: string; }
+    class-manage extern "C" "libm.so.6" sqrt (double) { -arg x: double; }
+    class-manage extern "C" "libm.so.6" pow (double) { -arg x: double; -arg y: double; }
+
+    main {
+        Console.log <- (abs <- -42);
+        Console.log <- (atoi <- "12345");
+        Console.log <- (sqrt <- 25.0);
+        Console.log <- (pow <- 2.0, 5.0);
+    }
+}
+)kn", "NativeStd::main", {"42", "12345", "5", "32"});
+
+    {
+        const std::string hdrPath = "/tmp/kinet_ffi_test.h";
+        const std::string srcPath = "/tmp/kinet_ffi_test.c";
+        const std::string soPath  = "/tmp/libkinet_ffi_test.so";
+        {
+            std::ofstream hf(hdrPath);
+            hf << "#pragma once\n"
+               << "int fastAdd(int a, int b);\n"
+               << "int sumArray(const int* arr, int len);\n";
+            std::ofstream cf(srcPath);
+            cf << "int fastAdd(int a, int b) { return a + b; }\n"
+               << "int sumArray(const int* arr, int len) { int s = 0; for (int i = 0; i < len; ++i) s += arr[i]; return s; }\n";
+        }
+        const int rc = std::system(("gcc -shared -fPIC " + srcPath + " -o " + soPath).c_str());
+        t.expectBool("169a. FFI 6.3b: compile test C shared library", rc == 0);
+        if (rc == 0) {
+            t.expectVmOutput("169b. FFI 6.3b: import \"header.h\" from cpp \"lib.so\" direct C calls + RawPointer<int>", R"kn(
+import "/tmp/kinet_ffi_test.h" from cpp "/tmp/libkinet_ffi_test.so";
+
+*no-gc
+class NativeMath {
+    main {
+        Console.log <- (fastAdd <- 10, 20);
+        buf: RawPointer<int> = new RawPointer<int> <- 3;
+        buf.write <- 4;
+        (buf.offset <- 1).write <- 5;
+        (buf.offset <- 2).write <- 6;
+        Console.log <- (sumArray <- buf, 3);
+        buf.free;
+    }
+}
+)kn", "NativeMath::main", {"30", "15"});
+        }
+        std::remove(hdrPath.c_str());
+        std::remove(srcPath.c_str());
+        std::remove(soPath.c_str());
+    }
+
+    {
+        const std::string sampleHpp = R"cpp(
+class Counter {
+public:
+    Counter(int initial);
+    ~Counter();
+    void add(int delta);
+    int value() const;
+};
+)cpp";
+        const auto gen = kinet::frontend::CppBridgeGen::generateFromSource(sampleHpp, "counter.hpp", "libcounter.so");
+        t.expectBool("170a. FFI 6.3b: kn bind generates C++ extern \"C\" bridge",
+                     gen.cppSource.find("extern \"C\"") != std::string::npos &&
+                     gen.cppSource.find("Counter_new(int initial)") != std::string::npos &&
+                     gen.cppSource.find("Counter_delete(void* self)") != std::string::npos &&
+                     gen.cppSource.find("Counter_add(void* self, int delta)") != std::string::npos);
+        t.expectBool("170b. FFI 6.3b: kn bind generates scoped Kinet wrapper class",
+                     gen.kinetSource.find("public scoped class Counter") != std::string::npos &&
+                     gen.kinetSource.find("RawPointer<ubyte>") != std::string::npos &&
+                     gen.kinetSource.find("destructor") != std::string::npos);
+        t.expectSema("170c. FFI 6.3b: generated Kinet bridge wrapper passes type-checking", gen.kinetSource, false);
+    }
+
     return t.summary();
 }
 
@@ -4940,11 +5040,29 @@ int main(int argc, char** argv) {
     if (cmd == "run" || cmd == "check" || cmd == "build") {
         return runCliCommand(coreProgs, cmd, rest);
     }
+    if (argc >= 3 && std::string_view(argv[1]) == "bind") {
+        std::filesystem::path hppPath = argv[2];
+        std::filesystem::path outDir = hppPath.has_parent_path() ? hppPath.parent_path() : std::filesystem::current_path();
+        std::string libName;
+        for (int i = 3; i < argc; ++i) {
+            if (std::string_view(argv[i]) == "--lib" && i + 1 < argc) libName = argv[++i];
+            else if (std::string_view(argv[i]) == "--out-dir" && i + 1 < argc) outDir = argv[++i];
+        }
+        std::string err;
+        if (!kinet::frontend::CppBridgeGen::writeBridgeFiles(hppPath, outDir, libName, err)) {
+            std::cerr << "kn bind error: " << err << '\n';
+            return EXIT_FAILURE;
+        }
+        std::cout << "Generated " << (outDir / (hppPath.stem().string() + "_bridge.cpp")).string()
+                  << " and " << (outDir / (hppPath.stem().string() + "_bridge.kn")).string() << '\n';
+        return EXIT_SUCCESS;
+    }
 
     std::cerr << "Kinet CLI v0.4d\n"
               << "Commands:\n"
               << "  kn test                                                Run built-in test suite\n"
               << "  kn run   <files...> [--entry C::m] [--debug] [--disasm] Compile and execute\n"
-              << "  kn check <files...> [--no-color]                        Type-check only\n";
+              << "  kn check <files...> [--no-color]                        Type-check only\n"
+              << "  kn bind  <header.hpp> [--lib lib.so] [--out-dir dir]   Generate C++ FFI bridge\n";
     return EXIT_FAILURE;
 }

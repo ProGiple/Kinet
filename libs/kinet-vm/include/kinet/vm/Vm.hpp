@@ -134,6 +134,7 @@ private:
     HostCallHandler hostHandler_{};
     std::vector<ir::ReflectTypeEntry> dynReflectTypes_{};
     std::unique_ptr<ConcurrencyRuntime> rt_{};
+    std::unordered_map<std::string, void*> dlHandles_{};
     std::vector<std::string>* activeOutput_ = nullptr;
     std::mutex outputMutex_{};
 };

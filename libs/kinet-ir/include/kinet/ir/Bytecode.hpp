@@ -145,6 +145,9 @@ enum class OpCode : uint8_t {
     // Stage 6.3a opcodes
     CallDyn,
 
+    // Stage 6.3b opcodes
+    CallExtern,
+
     Count
 };
 
@@ -529,7 +532,16 @@ enum class HostFuncId : uint16_t {
     TypesClassesWithMark = 500,
     ClassFieldsWithMark = 501,
     ClassMethodsWithMark = 502,
-    ClassNewInstance = 503
+    ClassNewInstance = 503,
+
+    // Stage 6.3b RawPointer<T>
+    RawPtrAlloc = 510,
+    RawPtrFree = 511,
+    RawPtrRead = 512,
+    RawPtrWrite = 513,
+    RawPtrOffset = 514,
+    RawPtrIsNull = 515,
+    RawPtrAddress = 516
 };
 
 constexpr uint32_t encodeABC(OpCode op, uint8_t a, uint8_t b = 0, uint8_t c = 0) noexcept {
@@ -772,6 +784,23 @@ struct RuntimeBootstrapEntry {
     uint32_t markIndex = 0;
 };
 
+enum class FfiType : uint8_t {
+    Void = 0,
+    I32 = 1,
+    I64 = 2,
+    F32 = 3,
+    F64 = 4,
+    Ptr = 5,
+    CStr = 6
+};
+
+struct ExternFuncEntry {
+    std::string symbolName{};
+    std::string libPath{};
+    uint8_t retType = 0;
+    std::vector<uint8_t> paramTypes{};
+};
+
 struct BytecodeModule {
     ConstantPool constants{};
     std::vector<ClassMetadata> classes{};
@@ -800,6 +829,7 @@ struct BytecodeModule {
     uint16_t memoryColorEnumGlobalBase = 0xFFFFu;
     uint16_t deferKindEnumGlobalBase = 0xFFFFu;
     std::vector<RuntimeBootstrapEntry> runtimeBootstrap{};
+    std::vector<ExternFuncEntry> externFuncs{};
 
     const FunctionChunk* findFunction(std::string_view name) const noexcept {
         if (auto it = funcIndex.find(name); it != funcIndex.end()) {
@@ -903,6 +933,7 @@ inline std::string_view opName(OpCode op) noexcept {
         case OpCode::PhaseSet:        return "PHASE_SET";
         case OpCode::PhaseCas:        return "PHASE_CAS";
         case OpCode::CallDyn:         return "CALL_DYN";
+        case OpCode::CallExtern:      return "CALL_EXTERN";
         default:                      return "UNKNOWN";
     }
 }
@@ -960,6 +991,9 @@ inline std::string disassemble(const BytecodeModule& mod) {
                     break;
                 case OpCode::CallDyn:
                     out << "r" << static_cast<int>(decodeA(inst)) << ", r" << static_cast<int>(decodeB(inst));
+                    break;
+                case OpCode::CallExtern:
+                    out << "r" << static_cast<int>(decodeA(inst)) << ", ext[" << decodeBx(inst) << "]";
                     break;
                 default:
                     out << "r" << static_cast<int>(decodeA(inst))

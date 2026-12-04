@@ -216,6 +216,15 @@ public:
             writeU32(out, rb.markIndex);
         }
 
+        writeU32(out, static_cast<uint32_t>(mod.externFuncs.size()));
+        for (const auto& ef : mod.externFuncs) {
+            writeStr(out, ef.symbolName);
+            writeStr(out, ef.libPath);
+            writeU8(out, ef.retType);
+            writeU32(out, static_cast<uint32_t>(ef.paramTypes.size()));
+            for (const uint8_t pt : ef.paramTypes) writeU8(out, pt);
+        }
+
         return out;
     }
 
@@ -575,6 +584,28 @@ public:
                 }
                 if (mod.runtimeBootstrap[i].funcIdx >= mod.functions.size()) {
                     return fail("Invalid runtimeBootstrap funcIdx in .kbc");
+                }
+            }
+
+            uint32_t nExt = 0;
+            if (!readU32(data, pos, nExt) || !checkCount(nExt, 13)) {
+                return fail("Truncated externFuncs count");
+            }
+            mod.externFuncs.resize(nExt);
+            for (uint32_t i = 0; i < nExt; ++i) {
+                auto& ef = mod.externFuncs[i];
+                uint32_t np = 0;
+                if (!readStr(data, pos, ef.symbolName) ||
+                    !readStr(data, pos, ef.libPath) ||
+                    !readU8(data, pos, ef.retType) ||
+                    !readU32(data, pos, np) || !checkCount(np, 1)) {
+                    return fail("Truncated externFunc entry");
+                }
+                ef.paramTypes.resize(np);
+                for (uint32_t p = 0; p < np; ++p) {
+                    if (!readU8(data, pos, ef.paramTypes[p])) {
+                        return fail("Truncated externFunc param");
+                    }
                 }
             }
         }

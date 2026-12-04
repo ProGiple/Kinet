@@ -104,7 +104,9 @@ private:
                                bool isEmbody,
                                bool isAsync,
                                bool isLazy,
-                               std::vector<std::string_view> requiredPhases = {});
+                               std::vector<std::string_view> requiredPhases = {},
+                               bool isExtern = false,
+                               std::string externLib = {});
     ParamDecl parseParamDecl(std::vector<Mark> marks = {});
     TypeRef parseTypeRef(bool allowUnion = true);
     TypeRef parseSingleTypeRef();

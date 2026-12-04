@@ -382,6 +382,30 @@ ImportDecl Parser::parseImport() {
     advance();
     ImportDecl decl;
 
+    if (check(TokenKind::StringLiteral)) {
+        std::string_view hdr = advance().lexeme;
+        if (hdr.size() >= 2 && hdr.front() == '"' && hdr.back() == '"') hdr = hdr.substr(1, hdr.size() - 2);
+        decl.isForeign = true;
+        decl.foreignHeader = std::string(hdr);
+        if (check(TokenKind::Identifier) && peek().lexeme == "from") {
+            advance();
+        } else {
+            reportError("Expected 'from' after foreign header path", peek().span);
+        }
+        if (check(TokenKind::Identifier) && (peek().lexeme == "cpp" || peek().lexeme == "c")) {
+            advance();
+        } else {
+            reportError("Expected 'cpp' or 'c' after 'from'", peek().span);
+        }
+        if (check(TokenKind::StringLiteral)) {
+            std::string_view lib = advance().lexeme;
+            if (lib.size() >= 2 && lib.front() == '"' && lib.back() == '"') lib = lib.substr(1, lib.size() - 2);
+            decl.foreignLib = std::string(lib);
+        }
+        expect(TokenKind::Semicolon, "Expected ';' after import declaration");
+        return decl;
+    }
+
     if (match(TokenKind::Star)) {
         decl.isWildcard = true;
     } else {
@@ -620,6 +644,8 @@ DeclPtr Parser::parseClassDecl(std::vector<Mark> marks,
         bool isAsync = false;
         bool isLazy = false;
         bool isChain = false;
+        bool isExtern = false;
+        std::string externLib;
         std::vector<std::string_view> requiredPhases;
 
         while (!isAtEnd()) {
@@ -631,6 +657,19 @@ DeclPtr Parser::parseClassDecl(std::vector<Mark> marks,
             if (match(TokenKind::KwLazy))        { isLazy = true; continue; }
             if (match(TokenKind::KwChain))       { isChain = true; continue; }
             if (isMemoryColorToken(peek().kind)) { memberColor = advance().kind; continue; }
+
+            if (check(TokenKind::Identifier) && peek().lexeme == "extern" &&
+                peekNext().kind == TokenKind::StringLiteral) {
+                advance(); // 'extern'
+                advance(); // ABI e.g. "C"
+                isExtern = true;
+                if (check(TokenKind::StringLiteral)) {
+                    std::string_view raw = advance().lexeme;
+                    if (raw.size() >= 2 && raw.front() == '"' && raw.back() == '"') raw = raw.substr(1, raw.size() - 2);
+                    externLib = std::string(raw);
+                }
+                continue;
+            }
 
             if (check(TokenKind::Identifier) && peek().lexeme == "phase" &&
                 peekNext().kind == TokenKind::Identifier &&
@@ -662,10 +701,11 @@ DeclPtr Parser::parseClassDecl(std::vector<Mark> marks,
                 std::move(memberMarks), memberAccess, memberColor, isClassManage, isMemberLock, isEmbody, isChain));
         } else if (check(TokenKind::Identifier) || check(TokenKind::KwConstructor) ||
                    check(TokenKind::KwDestructor) || check(TokenKind::KwBit) || check(TokenKind::KwSbit)) {
-            cls.methods.push_back(parseMethodDecl(
+            MethodDecl md = parseMethodDecl(
                 std::move(memberMarks), memberAccess,
                 isClassManage, isMemberLock, isOverride, isEmbody,
-                isAsync, isLazy, std::move(requiredPhases)));
+                isAsync, isLazy, std::move(requiredPhases), isExtern, std::move(externLib));
+            cls.methods.push_back(std::move(md));
         } else {
             reportError("Unexpected token in class body", peek().span);
             synchronize();
@@ -743,7 +783,9 @@ MethodDecl Parser::parseMethodDecl(std::vector<Mark> marks,
                                    bool isEmbody,
                                    bool isAsync,
                                    bool isLazy,
-                                   std::vector<std::string_view> requiredPhases) {
+                                   std::vector<std::string_view> requiredPhases,
+                                   bool isExtern,
+                                   std::string externLib) {
     MethodDecl method;
     method.marks = std::move(marks);
     method.accessModifier = access;
@@ -753,6 +795,8 @@ MethodDecl Parser::parseMethodDecl(std::vector<Mark> marks,
     method.isEmbody = isEmbody;
     method.isAsync = isAsync;
     method.isLazy = isLazy;
+    method.isExtern = isExtern;
+    method.externLib = std::move(externLib);
     method.requiredPhases = std::move(requiredPhases);
 
     if (match(TokenKind::KwConstructor)) {
@@ -790,7 +834,7 @@ MethodDecl Parser::parseMethodDecl(std::vector<Mark> marks,
         expect(TokenKind::RParen, "Expected ')' after method return types");
     }
 
-    if (isEmbody && match(TokenKind::Semicolon)) {
+    if ((isEmbody || isExtern) && match(TokenKind::Semicolon)) {
         return method;
     }
 

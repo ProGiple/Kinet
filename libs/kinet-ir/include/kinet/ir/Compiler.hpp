@@ -152,6 +152,16 @@ private:
                                 core::Span span);
     static bool isHandleClass(std::string_view clsName) noexcept;
     uint8_t compileCast(const frontend::CastExpr& expr, uint8_t dst, sema::TypeID expectedType, core::Span span);
+    uint16_t registerExternFunc(std::string_view symbolName,
+                                std::string_view libPath,
+                                sema::TypeID retType,
+                                const std::vector<sema::TypeID>& paramTypes);
+    uint8_t compileExternCall(uint16_t extIdx,
+                              sema::TypeID retType,
+                              const std::vector<sema::TypeID>& paramTypes,
+                              const std::vector<frontend::CallArg>* args,
+                              uint8_t dst,
+                              core::Span span);
     uint8_t compileHostCall(const sema::MethodSig& sig,
                             std::optional<uint8_t> receiverReg,
                             const std::vector<frontend::CallArg>* args,

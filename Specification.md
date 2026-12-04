@@ -657,10 +657,14 @@ class ErrDemo {
 
 ### Пример кода
 ```kinet
+*no-gc
 class FfiBuffer {
-    writeByte {
-        -arg ptr: RawPointer<ubyte>;
-        -arg value: ubyte;
+    writeBytes {
+        buf: RawPointer<int> = new RawPointer<int> <- 4;
+        buf.write <- 42;
+        (buf.offset <- 1).write <- 99;
+        Console.log <- buf.read + (buf.offset <- 1).read;
+        buf.free;
     }
 }
 ```
@@ -1044,7 +1048,7 @@ class WhenDemo {
 ## Глава 24. C/C++ FFI
 
 ### Описание
-Прямой импорт C/C++-заголовков (`import "test.h" from cpp;`) с автоматической привязкой простых типов и поддержкой `bridge`-классов для сложных C++-фреймворков.
+Прямой импорт C-заголовков (`import "math_ext.h" from cpp "libmath_ext.so";`), явные `extern "C"` объявления методов (`class-manage extern "C" ["lib.so"] name (Ret) { -arg ...; }`) через `dlopen`/`dlsym`, а также автоматическая генерация C++-мостов командой `kn bind <header.hpp> [--lib lib.so] [--out-dir dir]` (создаёт `<name>_bridge.cpp` с `extern "C"` обёртками и `<name>_bridge.kn` со `scoped class` и `RawPointer<ubyte>`).
 
 ### Пример кода
 ```kinet

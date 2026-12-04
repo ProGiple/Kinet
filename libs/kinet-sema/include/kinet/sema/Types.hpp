@@ -76,7 +76,8 @@ enum class TypeKind : uint8_t {
     Lazy,
     Channel,
     Shared,
-    Incoming
+    Incoming,
+    RawPointer
 };
 
 enum class MemoryColor : uint8_t {
@@ -252,6 +253,10 @@ public:
         return internGeneric1(TypeKind::Incoming, inner, "Incoming", incomingCache_);
     }
 
+    TypeID getOrCreateRawPointer(TypeID inner) {
+        return internGeneric1(TypeKind::RawPointer, inner, "RawPointer", rawPointerCache_);
+    }
+
     TypeID getOrCreateExceptional(TypeID inner) {
         if (inner == kErrorType || get(inner).kind == TypeKind::Exceptional) {
             return inner;
@@ -333,7 +338,8 @@ public:
         return k == TypeKind::Primitive || k == TypeKind::BitInt ||
                k == TypeKind::Frame || k == TypeKind::Tuple ||
                k == TypeKind::Enum || k == TypeKind::Exceptional ||
-               k == TypeKind::Union || k == TypeKind::Lazy;
+               k == TypeKind::Union || k == TypeKind::Lazy ||
+               k == TypeKind::RawPointer;
     }
 
     TypeID unwrapExact(TypeID id) const noexcept {
@@ -446,6 +452,14 @@ public:
                 }
             }
             return true;
+        }
+
+        if (t.kind == TypeKind::RawPointer) {
+            if (source == kNullType) return true;
+            if (s.kind == TypeKind::RawPointer) {
+                return t.inner == s.inner || t.inner == kUbyteType || s.inner == kUbyteType;
+            }
+            return false;
         }
 
         if (t.kind == TypeKind::Nullable) {
@@ -609,6 +623,7 @@ private:
     std::unordered_map<TypeID, TypeID> channelCache_;
     std::unordered_map<TypeID, TypeID> sharedCache_;
     std::unordered_map<TypeID, TypeID> incomingCache_;
+    std::unordered_map<TypeID, TypeID> rawPointerCache_;
     std::unordered_map<TypeID, TypeID> exactCache_;
     std::unordered_map<uint16_t, TypeID> bitIntCache_;
     std::unordered_map<uint64_t, TypeID> phasedCache_;

@@ -1,8 +1,11 @@
 #include "kinet/sema/TypeChecker.hpp"
 #include "kinet/core/Diagnostics.hpp"
+#include "kinet/frontend/CHeaderParser.hpp"
 
 #include <algorithm>
 #include <charconv>
+#include <fstream>
+#include <sstream>
 #include <system_error>
 #include <utility>
 #include <variant>
@@ -167,6 +170,43 @@ void TypeChecker::buildImportScopes(const std::vector<const frontend::Program*>&
         scope.namespaceName = joinPath(prog->namespacePath);
 
         for (const auto& imp : prog->imports) {
+            if (imp.isForeign) {
+                std::string hdrSrc;
+                std::ifstream ifs(imp.foreignHeader);
+                if (ifs) {
+                    std::ostringstream ss;
+                    ss << ifs.rdbuf();
+                    hdrSrc = ss.str();
+                } else {
+                    reportError("Cannot open foreign header '" + imp.foreignHeader + "'", core::Span{});
+                    continue;
+                }
+                auto resolveCMapType = [&](const std::string& tn) -> TypeID {
+                    if (tn.rfind("RawPointer<", 0) == 0 && tn.back() == '>') {
+                        std::string innerStr = tn.substr(11, tn.size() - 12);
+                        TypeID inner = kUbyteType;
+                        if (innerStr.rfind("RawPointer<", 0) == 0) {
+                            inner = ctx_.types.getOrCreateRawPointer(kUbyteType);
+                        } else if (auto it = ctx_.types.lookupByName(innerStr)) {
+                            inner = *it;
+                        }
+                        return ctx_.types.getOrCreateRawPointer(inner);
+                    }
+                    if (auto it = ctx_.types.lookupByName(tn)) return *it;
+                    return kErrorType;
+                };
+                for (const auto& proto : frontend::CHeaderParser::parse(hdrSrc)) {
+                    ExternFuncSig ext;
+                    ext.name = proto.name;
+                    ext.libPath = imp.foreignLib;
+                    ext.returnType = resolveCMapType(proto.retType);
+                    for (const auto& pt : proto.paramTypes) {
+                        ext.paramTypes.push_back(resolveCMapType(pt));
+                    }
+                    ctx_.externFuncs[proto.name] = std::move(ext);
+                }
+                continue;
+            }
             if (imp.isWildcard) {
                 if (imp.path.empty()) {
                     scope.globalWildcard = true;
@@ -603,6 +643,8 @@ void TypeChecker::collectClassMembers(const frontend::ClassDecl& cls,
         sig.isClassManage = m.isClassManage;
         sig.isLazy = m.isLazy;
         sig.isAsync = m.isAsync;
+        sig.isExtern = m.isExtern;
+        sig.externLib = m.externLib;
         sig.overrideQualifier = m.overrideQualifier;
         if (!m.requiredPhases.empty()) {
             uint32_t mask = 0;
@@ -1672,16 +1714,17 @@ TypeID TypeChecker::resolveTypeRef(const frontend::TypeRef& ref) {
         base = ctx_.types.getOrCreateTuple(std::move(elems));
     } else if (ref.bitWidth > 0 && (ref.name == "bit" || ref.name == "sbit")) {
         base = ctx_.types.getOrCreateBitInt(ref.bitWidth, ref.name == "sbit");
-    } else if (ref.name == "Channel" || ref.name == "Shared" || ref.name == "Incoming") {
+    } else if (ref.name == "Channel" || ref.name == "Shared" || ref.name == "Incoming" || ref.name == "RawPointer") {
         if (ref.typeArgs.size() != 1) {
             reportError("'" + std::string(ref.name) + "<T>' requires exactly 1 type argument", ref.span);
             return kErrorType;
         }
         const TypeID inner = resolveTypeRef(ref.typeArgs[0]);
         if (inner == kErrorType) return kErrorType;
-        if (ref.name == "Channel")       base = ctx_.types.getOrCreateChannel(inner);
-        else if (ref.name == "Shared")   base = ctx_.types.getOrCreateShared(inner);
-        else                             base = ctx_.types.getOrCreateIncoming(inner);
+        if (ref.name == "Channel")         base = ctx_.types.getOrCreateChannel(inner);
+        else if (ref.name == "Shared")     base = ctx_.types.getOrCreateShared(inner);
+        else if (ref.name == "Incoming")   base = ctx_.types.getOrCreateIncoming(inner);
+        else                               base = ctx_.types.getOrCreateRawPointer(inner);
     } else {
         base = resolveNamedType(ref.name, ref.span);
         if (base == kErrorType) {
@@ -1838,6 +1881,7 @@ void TypeChecker::validateRuntimeExecute(const ClassSymbol& proc, const MethodSi
 }
 
 void TypeChecker::checkMethod(ClassSymbol& /*cls*/, MethodSig& sig) {
+    if (sig.isExtern) return;
     currentMethod_ = &sig;
     loopDepth_ = 0;
     tryDepth_ = 0;
@@ -2877,6 +2921,16 @@ TypeID TypeChecker::checkIdentExpr(const frontend::Expr& exprNode,
         return tid;
     }
 
+    if (auto eit = ctx_.externFuncs.find(std::string(expr.name)); eit != ctx_.externFuncs.end()) {
+        if (!eit->second.paramTypes.empty()) {
+            reportError("Extern function '" + std::string(expr.name) + "' requires " +
+                        std::to_string(eit->second.paramTypes.size()) + " argument(s)", exprNode.span);
+            return kErrorType;
+        }
+        ctx_.resolvedExternCalls[&exprNode] = &eit->second;
+        return eit->second.returnType;
+    }
+
     {
         const std::string sug = suggestClosestIdent(expr.name);
         reportError("Undefined identifier '" + std::string(expr.name) + "'" +
@@ -3258,7 +3312,8 @@ TypeID TypeChecker::checkMemberExpr(const frontend::Expr& exprNode,
         return expr.isNullSafe ? ctx_.types.getOrCreateNullable(kStringType) : kStringType;
     }
     if (const auto& lkInfo = ctx_.types.get(lookupType);
-        lkInfo.kind == TypeKind::Channel || lkInfo.kind == TypeKind::Shared || lkInfo.kind == TypeKind::Incoming) {
+        lkInfo.kind == TypeKind::Channel || lkInfo.kind == TypeKind::Shared ||
+        lkInfo.kind == TypeKind::Incoming || lkInfo.kind == TypeKind::RawPointer) {
         static const std::vector<frontend::CallArg> kNoArgs;
         static const std::vector<TypeID> kNoArgTypes;
         if (auto ret = checkConcurrencyMethod(lookupType, expr.member, kNoArgs, kNoArgTypes, exprNode.span)) {
@@ -3430,7 +3485,8 @@ TypeID TypeChecker::checkCallExpr(const frontend::CallExpr& expr, core::Span spa
         const TypeInfo& info = ctx_.types.get(objType);
         const TypeID actualObj = (info.kind == TypeKind::Nullable && mem->isNullSafe) ? info.inner : objType;
         const TypeInfo& actInfo = ctx_.types.get(actualObj);
-        if (actInfo.kind == TypeKind::Channel || actInfo.kind == TypeKind::Shared || actInfo.kind == TypeKind::Incoming) {
+        if (actInfo.kind == TypeKind::Channel || actInfo.kind == TypeKind::Shared ||
+            actInfo.kind == TypeKind::Incoming || actInfo.kind == TypeKind::RawPointer) {
             if (auto ret = checkConcurrencyMethod(actualObj, mem->member, expr.args, argTypes, span)) {
                 return *ret;
             }
@@ -3459,6 +3515,26 @@ TypeID TypeChecker::checkCallExpr(const frontend::CallExpr& expr, core::Span spa
     }
 
     if (const auto* ident = std::get_if<frontend::IdentExpr>(&target->node)) {
+        if (!currentClass_ || collectMethodCandidates(currentClass_->typeId, ident->name, unifier).empty()) {
+            if (auto eit = ctx_.externFuncs.find(std::string(ident->name)); eit != ctx_.externFuncs.end()) {
+                const auto& ext = eit->second;
+                if (expr.args.size() != ext.paramTypes.size()) {
+                    reportError("Extern function '" + ext.name + "' expects " +
+                                std::to_string(ext.paramTypes.size()) + " argument(s), got " +
+                                std::to_string(expr.args.size()), span);
+                    return kErrorType;
+                }
+                for (size_t i = 0; i < expr.args.size(); ++i) {
+                    if (!isAssignableWithHierarchy(ext.paramTypes[i], argTypes[i])) {
+                        reportError("Argument " + std::to_string(i + 1) + " of extern function '" + ext.name +
+                                    "' expects '" + ctx_.types.get(ext.paramTypes[i]).name + "', got '" +
+                                    ctx_.types.get(argTypes[i]).name + "'", expr.args[i].span);
+                    }
+                }
+                ctx_.resolvedExternCalls[expr.callee.get()] = &ext;
+                return ext.returnType;
+            }
+        }
         if (!currentClass_) {
             reportError("Unknown method '" + std::string(ident->name) + "'", span);
             return kErrorType;
@@ -3491,6 +3567,15 @@ TypeID TypeChecker::checkCallExpr(const frontend::CallExpr& expr, core::Span spa
         if (cInfo.kind == TypeKind::Incoming) {
             reportError("Cannot instantiate 'Incoming<T>' directly with 'new'", span);
             return kErrorType;
+        }
+        if (cInfo.kind == TypeKind::RawPointer) {
+            if (expr.args.size() != 1) {
+                reportError("'RawPointer<T>' constructor requires 1 element count argument", span);
+            } else if (!ctx_.types.isInteger(argTypes[0])) {
+                reportError("'RawPointer<T>' element count must be an integer, got '" +
+                            ctx_.types.get(argTypes[0]).name + "'", expr.args[0].span);
+            }
+            return clsType;
         }
         if (const ClassSymbol* cls = findClassByType(clsType)) {
             if (cls->isEnum) {
@@ -3952,6 +4037,44 @@ std::optional<TypeID> TypeChecker::checkConcurrencyMethod(TypeID objType,
         if (methodName == "size") {
             if (!args.empty()) reportError("'Channel.size' takes no arguments", span);
             return kIntType;
+        }
+        return std::nullopt;
+    }
+    if (info.kind == TypeKind::RawPointer) {
+        if (methodName == "isNull") {
+            if (!args.empty()) reportError("'RawPointer.isNull' takes no arguments", span);
+            return kBoolType;
+        }
+        if (methodName == "address") {
+            if (!args.empty()) reportError("'RawPointer.address' takes no arguments", span);
+            return kUlongType;
+        }
+        if (methodName == "read") {
+            if (!args.empty()) reportError("'RawPointer.read' takes no arguments", span);
+            return info.inner;
+        }
+        if (methodName == "write") {
+            if (args.size() != 1) {
+                reportError("'RawPointer.write' expects 1 argument", span);
+            } else if (!isAssignableWithHierarchy(info.inner, argTypes[0])) {
+                reportError("'RawPointer<" + ctx_.types.get(info.inner).name + ">.write' expects '" +
+                            ctx_.types.get(info.inner).name + "', got '" +
+                            ctx_.types.get(argTypes[0]).name + "'", args[0].span);
+            }
+            return kNoneType;
+        }
+        if (methodName == "offset") {
+            if (args.size() != 1) {
+                reportError("'RawPointer.offset' expects 1 integer argument", span);
+            } else if (!ctx_.types.isInteger(argTypes[0])) {
+                reportError("'RawPointer.offset' expects an integer, got '" +
+                            ctx_.types.get(argTypes[0]).name + "'", args[0].span);
+            }
+            return objType;
+        }
+        if (methodName == "free") {
+            if (!args.empty()) reportError("'RawPointer.free' takes no arguments", span);
+            return kNoneType;
         }
         return std::nullopt;
     }

@@ -1,6 +1,6 @@
 # Kinet Development Roadmap
 
-## Completed (Stages 1 – 6.3a, 167/167 tests passing)
+## Completed (Stages 1 – 6.3b, 174/174 tests passing)
 - **Frontend & Core:** Lexer, Pratt Parser, `props.kn` loader (`maxStructuresPerFile`, `disableGC`, `manageAccess`), `import` (`*`, `#`), strict numeric typing, `as` smart-casting, prohibition of variable shadowing.
 - **OOP & Type System:** Family Tree extending (no class diamonds + secondary base vtable specialization), `chain field`, `contract`, `embody`, `sealed`, `lambda-contract`, `template` (duck typing), `enum`, `frame` algebra (`+`/`-`), `*packed` frames (`bit[N]`/`sbit[N]` + `sizeOf`), zero-alloc union types (`||`), `when`/`that` exhaustiveness, `provide`/`provided`/`*auto-providing`, compile-time `phase` & atomic `shared phase` (`PhaseCas`).
 - **Memory & Exceptions:** Tri-color incremental Mark-and-Sweep GC + `SlabAllocator`, chunked `arena` + escape analysis, stack-unwinding `throw`/`try` + LIFO `defer` (`always`/`return`/`exception`) + zero-alloc `Exceptional<T>` (`T~`), 24B SSO/Static/Heap `StringFrame` + `$[expr]` interpolation.
@@ -41,8 +41,8 @@
 - [x] Runtime mark queries & instantiation: `Types.classesWithMark`, `Class.fieldsWithMark`, `Class.methodsWithMark`, and target-typed `Class.newInstance` (`T?`) for registry/singleton patterns.
 
 ### Stage 6.3b — C/C++ FFI & `kn bind`
-- [ ] Direct plain C `.h`/`.c` parsing into Kinet without bridges (`import "header.h" from cpp;` / `extern "C"` + `RawPointer<T>` + `dlopen`/`dlsym` trampolines).
-- [ ] Automatic C++ (`.cpp`/`.hpp`) bridge generation via `kn bind` CLI command.
+- [x] Direct plain C `.h`/`.c` parsing into Kinet without bridges (`import "header.h" from cpp;` / `extern "C"` + `RawPointer<T>` + `dlopen`/`dlsym` trampolines).
+- [x] Automatic C++ (`.cpp`/`.hpp`) bridge generation via `kn bind` CLI command.
 
 ### Stage 6.3c — `kinet.io`
 - [ ] `kinet.io`: `scoped class File`, `FileReader`, `FileWriter` (`read`, `readAll`, `write`, `append`) with zero-alloc `Exceptional<T>` (`T~`) and `IOException`.

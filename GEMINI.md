@@ -2,7 +2,7 @@
 
 ## Build & Test
 - Standard: C++20 (`-std=c++20 -O2 -Wall -Wextra -Wpedantic`, 0 warnings allowed).
-- Compile & run full test suite (currently 167/167 passing):
+- Compile & run full test suite (currently 174/174 passing):
   ```bash
   g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic \
     -Ilibs/kinet-core/include -Ilibs/kinet-frontend/include \

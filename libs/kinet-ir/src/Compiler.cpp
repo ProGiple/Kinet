@@ -142,7 +142,7 @@ bool Compiler::isHeapRefType(sema::TypeID type) const noexcept {
     if (type == sema::kErrorType || type == sema::kStringType) return false;
     const sema::TypeInfo& info = sema_->types.get(sema_->types.unwrapExact(type));
     if (info.kind == sema::TypeKind::Channel || info.kind == sema::TypeKind::Shared ||
-        info.kind == sema::TypeKind::Incoming) {
+        info.kind == sema::TypeKind::Incoming || info.kind == sema::TypeKind::RawPointer) {
         return false;
     }
     if (isHandleClass(info.name)) return false;
@@ -508,7 +508,7 @@ CompileResult Compiler::compile(const std::vector<const frontend::Program*>& pro
 
         bool hasExplicitCtor = false;
         for (const auto& sig : cls->methods) {
-            if (!sig.decl || sig.isEmbody) continue;
+            if (!sig.decl || sig.isEmbody || sig.isExtern) continue;
             if (sig.decl->isConstructor && !sig.isClassManage) hasExplicitCtor = true;
             if (sig.decl->isConstructor && sig.isClassManage) hasEnumEntries = true;
 
@@ -3919,7 +3919,13 @@ uint8_t Compiler::compileExpr(const frontend::Expr& expr,
                     return dst;
                 }
             }
-            const sema::MethodSig* sig = nullptr;
+            if (auto eit = sema_->resolvedExternCalls.find(&expr); eit != sema_->resolvedExternCalls.end() && eit->second) {
+            const auto& ext = *eit->second;
+            const uint16_t extIdx = registerExternFunc(ext.name, ext.libPath, ext.returnType, ext.paramTypes);
+            const uint8_t dst = targetReg.value_or(allocRegs(std::max<uint8_t>(1, slotWidth(t))));
+            return compileExternCall(extIdx, ext.returnType, ext.paramTypes, nullptr, dst, expr.span);
+        }
+        const sema::MethodSig* sig = nullptr;
             if (auto it = sema_->resolvedCalls.find(&expr); it != sema_->resolvedCalls.end()) {
                 sig = it->second;
             } else {
@@ -3960,6 +3966,12 @@ uint8_t Compiler::compileExpr(const frontend::Expr& expr,
                 }
                 return dst;
             }
+        }
+        if (auto eit = sema_->resolvedExternCalls.find(&expr); eit != sema_->resolvedExternCalls.end() && eit->second) {
+            const auto& ext = *eit->second;
+            const uint16_t extIdx = registerExternFunc(ext.name, ext.libPath, ext.returnType, ext.paramTypes);
+            const uint8_t dst = targetReg.value_or(allocRegs(std::max<uint8_t>(1, slotWidth(t))));
+            return compileExternCall(extIdx, ext.returnType, ext.paramTypes, nullptr, dst, expr.span);
         }
         const sema::MethodSig* sig = nullptr;
         if (auto it = sema_->resolvedCalls.find(&expr); it != sema_->resolvedCalls.end()) {
@@ -4173,7 +4185,7 @@ uint8_t Compiler::compileExpr(const frontend::Expr& expr,
                 const sema::TypeID actObjType = (oInfo.kind == sema::TypeKind::Nullable && e.isNullSafe) ? oInfo.inner : objType;
                 const sema::TypeInfo& aInfo = sema_->types.get(actObjType);
                 if (aInfo.kind == sema::TypeKind::Channel || aInfo.kind == sema::TypeKind::Shared ||
-                    aInfo.kind == sema::TypeKind::Incoming) {
+                    aInfo.kind == sema::TypeKind::Incoming || aInfo.kind == sema::TypeKind::RawPointer) {
                     return compileConcurrencyCall(actObjType, e.member, e.object.get(), nullptr, dst, expr.span);
                 }
             }
@@ -4858,6 +4870,30 @@ uint8_t Compiler::compileNew(sema::TypeID clsType,
         return dst;
     }
 
+    if (clsInfo.kind == sema::TypeKind::RawPointer) {
+        auto rawElemBytes = [](sema::TypeID tid) noexcept -> int64_t {
+            if (tid == sema::kByteType || tid == sema::kUbyteType || tid == sema::kBoolType) return 1;
+            if (tid == sema::kShortType || tid == sema::kUshortType) return 2;
+            if (tid == sema::kIntType || tid == sema::kUintType || tid == sema::kFloatType) return 4;
+            return 8;
+        };
+        const uint8_t savedTop = regTop_;
+        const uint8_t callBase = allocRegs(2);
+        emitIntConst(callBase, rawElemBytes(clsInfo.inner), span.line);
+        if (args && !args->empty()) {
+            const uint8_t cntReg = compileExpr(*(*args)[0].value, static_cast<uint8_t>(callBase + 1), sema::kLongType, false);
+            if (cntReg != static_cast<uint8_t>(callBase + 1)) {
+                emit(encodeABC(OpCode::Mov, static_cast<uint8_t>(callBase + 1), cntReg), span.line);
+            }
+        } else {
+            emitIntConst(static_cast<uint8_t>(callBase + 1), 1, span.line);
+        }
+        emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::RawPtrAlloc)), span.line);
+        if (dst != callBase) emit(encodeABC(OpCode::Mov, dst, callBase), span.line);
+        regTop_ = savedTop;
+        return dst;
+    }
+
     const ClassLayout* layout = findLayout(clsType);
     if (!layout) {
         reportError("Unknown class layout for 'new " + std::string(typeName) + "'", span);
@@ -4990,6 +5026,12 @@ uint8_t Compiler::compileCall(const frontend::CallExpr& expr,
                               sema::TypeID callResultType,
                               bool allocOwned,
                               core::Span span) {
+    if (auto eit = sema_->resolvedExternCalls.find(expr.callee.get()); eit != sema_->resolvedExternCalls.end() && eit->second) {
+        const auto& ext = *eit->second;
+        const uint16_t extIdx = registerExternFunc(ext.name, ext.libPath, ext.returnType, ext.paramTypes);
+        return compileExternCall(extIdx, ext.returnType, ext.paramTypes, &expr.args, dst, span);
+    }
+
     const sema::MethodSig* sig = nullptr;
     if (auto it = sema_->resolvedCalls.find(expr.callee.get()); it != sema_->resolvedCalls.end()) {
         sig = it->second;
@@ -5009,7 +5051,7 @@ uint8_t Compiler::compileCall(const frontend::CallExpr& expr,
             const sema::TypeID actOt = (oInfo.kind == sema::TypeKind::Nullable && mem->isNullSafe) ? oInfo.inner : ot;
             const sema::TypeInfo& aInfo = sema_->types.get(actOt);
             if (aInfo.kind == sema::TypeKind::Channel || aInfo.kind == sema::TypeKind::Shared ||
-                aInfo.kind == sema::TypeKind::Incoming) {
+                aInfo.kind == sema::TypeKind::Incoming || aInfo.kind == sema::TypeKind::RawPointer) {
                 return compileConcurrencyCall(actOt, mem->member, mem->object.get(), &expr.args, dst, span);
             }
         }
@@ -5060,6 +5102,14 @@ uint8_t Compiler::compileCall(const frontend::CallExpr& expr,
         const uint8_t res = compileHostCall(*sig, recvReg, &expr.args, dst, span, packVararg, callResultType);
         regTop_ = savedRecv;
         return res;
+    }
+
+    if (sig->isExtern) {
+        std::vector<sema::TypeID> pTypes;
+        pTypes.reserve(sig->params.size());
+        for (const auto& p : sig->params) pTypes.push_back(p.type);
+        const uint16_t extIdx = registerExternFunc(sig->name, sig->externLib, sig->returnType, pTypes);
+        return compileExternCall(extIdx, sig->returnType, pTypes, &expr.args, dst, span);
     }
 
     if (sig->ownerClass == "Console" && sig->name == "log" && !expr.args.empty()) {
@@ -5554,6 +5604,79 @@ uint8_t Compiler::compileCast(const frontend::CastExpr& expr,
         emit(encodeABC(OpCode::MovN, dst, srcReg, w), span.line);
     }
 
+    regTop_ = savedTop;
+    return dst;
+}
+
+uint16_t Compiler::registerExternFunc(std::string_view symbolName,
+                                      std::string_view libPath,
+                                      sema::TypeID retType,
+                                      const std::vector<sema::TypeID>& paramTypes) {
+    auto toFfi = [&](sema::TypeID tid) noexcept -> uint8_t {
+        if (tid == sema::kNoneType) return static_cast<uint8_t>(FfiType::Void);
+        if (tid == sema::kIntType || tid == sema::kUintType || tid == sema::kShortType ||
+            tid == sema::kUshortType || tid == sema::kByteType || tid == sema::kUbyteType ||
+            tid == sema::kBoolType) {
+            return static_cast<uint8_t>(FfiType::I32);
+        }
+        if (tid == sema::kLongType || tid == sema::kUlongType) return static_cast<uint8_t>(FfiType::I64);
+        if (tid == sema::kFloatType) return static_cast<uint8_t>(FfiType::F32);
+        if (tid == sema::kDoubleType) return static_cast<uint8_t>(FfiType::F64);
+        if (tid == sema::kStringType) return static_cast<uint8_t>(FfiType::CStr);
+        if (sema_->types.get(tid).kind == sema::TypeKind::RawPointer) return static_cast<uint8_t>(FfiType::Ptr);
+        return static_cast<uint8_t>(FfiType::I64);
+    };
+    const uint8_t rt = toFfi(retType);
+    std::vector<uint8_t> pts;
+    pts.reserve(paramTypes.size());
+    for (const sema::TypeID pt : paramTypes) pts.push_back(toFfi(pt));
+
+    for (size_t i = 0; i < module_.externFuncs.size(); ++i) {
+        const auto& e = module_.externFuncs[i];
+        if (e.symbolName == symbolName && e.libPath == libPath && e.retType == rt && e.paramTypes == pts) {
+            return static_cast<uint16_t>(i);
+        }
+    }
+    const uint16_t idx = static_cast<uint16_t>(module_.externFuncs.size());
+    module_.externFuncs.push_back(ExternFuncEntry{
+        .symbolName = std::string(symbolName),
+        .libPath = std::string(libPath),
+        .retType = rt,
+        .paramTypes = std::move(pts)
+    });
+    return idx;
+}
+
+uint8_t Compiler::compileExternCall(uint16_t extIdx,
+                                    sema::TypeID retType,
+                                    const std::vector<sema::TypeID>& paramTypes,
+                                    const std::vector<frontend::CallArg>* args,
+                                    uint8_t dst,
+                                    core::Span span) {
+    const uint8_t savedTop = regTop_;
+    const uint8_t retSlots = slotWidth(retType);
+    uint8_t argSlots = 0;
+    for (const sema::TypeID pt : paramTypes) {
+        argSlots = static_cast<uint8_t>(argSlots + std::max<uint8_t>(1, slotWidth(pt)));
+    }
+    const uint8_t callBase = allocRegs(std::max<uint8_t>(1, std::max(argSlots, retSlots)));
+    uint8_t cursor = callBase;
+    if (args) {
+        for (size_t i = 0; i < paramTypes.size() && i < args->size(); ++i) {
+            const sema::TypeID pt = paramTypes[i];
+            const uint8_t w = std::max<uint8_t>(1, slotWidth(pt));
+            const uint8_t r = compileExpr(*(*args)[i].value, cursor, pt, false);
+            if (r != cursor) {
+                if (pt == sema::kStringType) emit(encodeABC(OpCode::StrClone, cursor, r), span.line);
+                else emit(encodeABC(OpCode::MovN, cursor, r, w), span.line);
+            }
+            cursor = static_cast<uint8_t>(cursor + w);
+        }
+    }
+    emit(encodeABx(OpCode::CallExtern, callBase, extIdx), span.line);
+    if (retSlots > 0 && dst != callBase) {
+        emit(encodeABC(OpCode::MovN, dst, callBase, retSlots), span.line);
+    }
     regTop_ = savedTop;
     return dst;
 }
@@ -6104,6 +6227,77 @@ uint8_t Compiler::compileConcurrencyCall(sema::TypeID objType,
         return dst;
     }
 
+    if (info.kind == sema::TypeKind::RawPointer) {
+        auto rawElemKind = [](sema::TypeID tid) noexcept -> int64_t {
+            if (tid == sema::kByteType) return 0;
+            if (tid == sema::kUbyteType) return 1;
+            if (tid == sema::kShortType) return 2;
+            if (tid == sema::kUshortType) return 3;
+            if (tid == sema::kIntType) return 4;
+            if (tid == sema::kUintType) return 5;
+            if (tid == sema::kLongType) return 6;
+            if (tid == sema::kUlongType) return 7;
+            if (tid == sema::kFloatType) return 8;
+            if (tid == sema::kDoubleType) return 9;
+            if (tid == sema::kBoolType) return 10;
+            return 7;
+        };
+        auto rawElemBytes = [](sema::TypeID tid) noexcept -> int64_t {
+            if (tid == sema::kByteType || tid == sema::kUbyteType || tid == sema::kBoolType) return 1;
+            if (tid == sema::kShortType || tid == sema::kUshortType) return 2;
+            if (tid == sema::kIntType || tid == sema::kUintType || tid == sema::kFloatType) return 4;
+            return 8;
+        };
+        if (methodName == "isNull" || methodName == "address" || methodName == "free") {
+            const HostFuncId hid = (methodName == "isNull") ? HostFuncId::RawPtrIsNull
+                : (methodName == "address" ? HostFuncId::RawPtrAddress : HostFuncId::RawPtrFree);
+            const uint8_t callBase = allocRegs(1);
+            emit(encodeABC(OpCode::Mov, callBase, objReg), span.line);
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(hid)), span.line);
+            if (methodName != "free" && dst != callBase) emit(encodeABC(OpCode::Mov, dst, callBase), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (methodName == "read") {
+            const uint8_t callBase = allocRegs(2);
+            emit(encodeABC(OpCode::Mov, callBase, objReg), span.line);
+            emitIntConst(static_cast<uint8_t>(callBase + 1), rawElemKind(info.inner), span.line);
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::RawPtrRead)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::Mov, dst, callBase), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (methodName == "write") {
+            const uint8_t callBase = allocRegs(3);
+            emit(encodeABC(OpCode::Mov, callBase, objReg), span.line);
+            emitIntConst(static_cast<uint8_t>(callBase + 1), rawElemKind(info.inner), span.line);
+            if (args && !args->empty()) {
+                const uint8_t vr = compileExpr(*(*args)[0].value, static_cast<uint8_t>(callBase + 2), info.inner, false);
+                if (vr != static_cast<uint8_t>(callBase + 2)) {
+                    emit(encodeABC(OpCode::Mov, static_cast<uint8_t>(callBase + 2), vr), span.line);
+                }
+            }
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::RawPtrWrite)), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (methodName == "offset") {
+            const uint8_t callBase = allocRegs(3);
+            emit(encodeABC(OpCode::Mov, callBase, objReg), span.line);
+            emitIntConst(static_cast<uint8_t>(callBase + 1), rawElemBytes(info.inner), span.line);
+            if (args && !args->empty()) {
+                const uint8_t cr = compileExpr(*(*args)[0].value, static_cast<uint8_t>(callBase + 2), sema::kLongType, false);
+                if (cr != static_cast<uint8_t>(callBase + 2)) {
+                    emit(encodeABC(OpCode::Mov, static_cast<uint8_t>(callBase + 2), cr), span.line);
+                }
+            }
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::RawPtrOffset)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::Mov, dst, callBase), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+    }
+
     if (info.kind == sema::TypeKind::Shared) {
         const uint8_t elemW = std::max<uint8_t>(1, slotWidth(info.inner));
         if (methodName == "get") {
@@ -6360,6 +6554,13 @@ uint8_t Compiler::compileZeroArgCall(const sema::MethodSig& sig,
                                      const frontend::Expr* callSite) {
     if (auto intr = tryCompileConcurrencyIntrinsic(sig, receiverReg, nullptr, dst, span)) {
         return *intr;
+    }
+    if (sig.isExtern) {
+        std::vector<sema::TypeID> pTypes;
+        pTypes.reserve(sig.params.size());
+        for (const auto& p : sig.params) pTypes.push_back(p.type);
+        const uint16_t extIdx = registerExternFunc(sig.name, sig.externLib, sig.returnType, pTypes);
+        return compileExternCall(extIdx, sig.returnType, pTypes, nullptr, dst, span);
     }
     if (isHandleClass(sig.ownerClass)) {
         return compileHostCall(sig, receiverReg, nullptr, dst, span, false,
