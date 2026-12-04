@@ -4394,6 +4394,318 @@ class CowStringDemo {
                         : (vErr.empty() ? res.error : vErr));
     }
 
+    t.expectVmOutput("152. Concurrency 6.2: AtomicInt & AtomicBool across threads (Thread.spawnNoGc)", R"kn(
+*no-gc
+class AtomicDemo {
+    main {
+        scoped counter: AtomicInt = new AtomicInt <- 10;
+        scoped flag: AtomicBool = new AtomicBool <- false;
+        Console.log <- counter.get;
+        Console.log <- counter.add <- 5;
+        Console.log <- counter.sub <- 3;
+        Console.log <- counter.compareAndSet <- 12, 20;
+        Console.log <- counter.get;
+        Console.log <- flag.compareAndSet <- false, true;
+        Console.log <- flag.get;
+
+        scoped sum: AtomicInt = new AtomicInt <- 0;
+        {
+            t1: Thread = Thread.spawnNoGc <- ([] => {
+                for i in 1..100 {
+                    sum.add <- 1;
+                }
+            });
+            t2: Thread = Thread.spawnNoGc <- ([] => {
+                for i in 1..100 {
+                    sum.add <- 1;
+                }
+            });
+            t1.join;
+            t2.join;
+        }
+        Console.log <- sum.get;
+    }
+}
+)kn", "AtomicDemo::main", {"10", "15", "12", "true", "20", "true", "true", "200"});
+
+    t.expectVmOutput("153. Concurrency 6.2: scoped class Thread subclass (.start + RAII join in destructor)", R"kn(
+*no-gc
+class Payload {
+    public field tag: string = "worker-payload-exceeding-23-bytes";
+}
+
+*no-gc
+scoped class WorkerThread {
+    parent this public Thread;
+    scoped field payload: Payload = new Payload;
+    field outRef: AtomicInt;
+    field mult: int = 1;
+
+    constructor {
+        -arg out: AtomicInt;
+        -arg m: int;
+        this.outRef = out;
+        this.mult = m;
+    }
+
+    override run {
+        Thread.yield;
+        Thread.sleep <- 1;
+        this.outRef.add <- 7 * this.mult;
+        Console.log <- this.payload.tag;
+    }
+}
+
+*no-gc
+class ThreadSubclassDemo {
+    main {
+        scoped acc: AtomicInt = new AtomicInt <- 0;
+        {
+            scoped w: WorkerThread = new WorkerThread <- acc, 6;
+            w.start;
+            // deterministic join happens in WorkerThread destructor before payload is freed!
+        }
+        Console.log <- acc.get;
+    }
+}
+)kn", "ThreadSubclassDemo::main", {"worker-payload-exceeding-23-bytes", "42"});
+
+    t.expectSema("154. Sema 6.2: safe GC allocation inside Thread.run rejected (*no-gc)", R"kn(
+class Box {
+    public field v: int = 1;
+}
+
+scoped class BadThread {
+    parent this public Thread;
+
+    override run {
+        safe b: Box = new Box;
+        Console.log <- b.v;
+    }
+}
+)kn", true);
+
+    t.expectVmOutput("155. Concurrency 6.2: Channel<int> & Channel<string> (CoW >23B) + tryReceive + close/catch", R"kn(
+*no-gc
+class ChannelDemo {
+    main {
+        ch: Channel<int> = new Channel<int>;
+        emptyVal: int? = ch.tryReceive;
+        Console.log <- emptyVal == null;
+
+        t: Thread = Thread.spawnNoGc <- ([] => {
+            ch.send <- 11;
+            ch.send <- 22;
+            ch.close;
+        });
+
+        Console.log <- ch.receive;
+        Console.log <- ch.receive;
+        t.join;
+        Console.log <- ch.isClosed;
+
+        err: Exception? = null;
+        try err {
+            x: int = ch.receive;
+            Console.log <- x;
+        }
+        else-if err as ChannelClosedException {
+            Console.log <- "caught-closed";
+        }
+
+        sch: Channel<string> = new Channel<string>;
+        t2: Thread = Thread.spawnNoGc <- ([] => {
+            longStr: string = "channel-heap-string-prefix-" + "payload-over-23-bytes";
+            sch.send <- longStr;
+        });
+        got: string = sch.receive;
+        t2.join;
+        Console.log <- got;
+    }
+}
+)kn", "ChannelDemo::main", {
+        "true", "11", "22", "true", "caught-closed",
+        "channel-heap-string-prefix-payload-over-23-bytes"
+    });
+
+    t.expectVmOutput("156. Concurrency 6.2: Channel<T> move semantics for scoped objects (0 leaks)", R"kn(
+*no-gc
+scoped class MsgBox {
+    public field code: int = 0;
+    public field label: string = "";
+
+    constructor {
+        -arg c: int;
+        -arg l: string;
+        this.code = c;
+        this.label = l;
+    }
+}
+
+*no-gc
+class MoveChannelDemo {
+    main {
+        ch: Channel<MsgBox> = new Channel<MsgBox>;
+        {
+            scoped item: MsgBox = new MsgBox <- 99, "moved-scoped-payload-over-23-bytes";
+            ch.send <- item;
+        }
+        recv: MsgBox = ch.receive;
+        Console.log <- recv.code;
+        Console.log <- recv.label;
+    }
+}
+)kn", "MoveChannelDemo::main", {"99", "moved-scoped-payload-over-23-bytes"});
+
+    t.expectSema("157. Sema 6.2: Channel<T>.send use-after-move rejected", R"kn(
+*no-gc
+scoped class Token {
+    public field id: int = 1;
+}
+
+*no-gc
+class BadMove {
+    main {
+        ch: Channel<Token> = new Channel<Token>;
+        scoped tok: Token = new Token;
+        ch.send <- tok;
+        Console.log <- tok.id;
+    }
+}
+)kn", true);
+
+    t.expectVmOutput("158. Concurrency 6.2: Shared<T> atomic refcounting across threads (0 leaks)", R"kn(
+*no-gc
+class SharedDemo {
+    main {
+        s1: Shared<string> = new Shared<string> <- ("shared-cow-string-" + "longer-than-23-bytes");
+        Console.log <- s1.refCount;
+        {
+            s2: Shared<string> = s1.clone;
+            Console.log <- s1.refCount;
+            t: Thread = Thread.spawnNoGc <- ([] => {
+                Console.log <- s2.get;
+            });
+            t.join;
+        }
+        Console.log <- s1.refCount;
+        Console.log <- s1.get;
+    }
+}
+)kn", "SharedDemo::main", {
+        "1", "2",
+        "shared-cow-string-longer-than-23-bytes",
+        "1",
+        "shared-cow-string-longer-than-23-bytes"
+    });
+
+    t.expectVmOutput("159. Concurrency 6.2: Thread-safe lazy class-manage initialized once across concurrent threads", R"kn(
+*no-gc
+class ConfigOnce {
+    class-manage field initCount: int = 0;
+
+    class-manage computeOnce (int) {
+        initCount = initCount + 1;
+        Thread.sleep <- 2;
+        return 777;
+    }
+
+    class-manage getCached (int) {
+        lazy class-manage cached: int = computeOnce;
+        return cached;
+    }
+
+    main {
+        scoped sum: AtomicInt = new AtomicInt <- 0;
+        Tasks.scope <- ([scope] => {
+            for i in 1..4 {
+                scope.spawn <- ([] => {
+                    sum.add <- getCached;
+                });
+            }
+        });
+        Console.log <- initCount;
+        Console.log <- sum.get;
+    }
+}
+)kn", "ConfigOnce::main", {"1", "3108"});
+
+    t.expectVmOutput("160. Concurrency 6.2: Tasks.scope structured concurrency with zero-copy link borrow", R"kn(
+*no-gc
+class SharedAcc {
+    scoped field total: AtomicInt = new AtomicInt <- 0;
+    public field factor: int = 10;
+
+    addScaled {
+        -arg n: int;
+        this.total.add <- n * this.factor;
+    }
+
+    value (int) {
+        return this.total.get;
+    }
+}
+
+*no-gc
+class TaskScopeDemo {
+    runWithBorrow {
+        link -arg acc: SharedAcc;
+        Tasks.scope <- ([scope] => {
+            scope.spawn <- ([] => { acc.addScaled <- 2; });
+            scope.spawn <- ([] => { acc.addScaled <- 3; });
+            scope.spawn <- ([] => { acc.addScaled <- 5; });
+        });
+    }
+
+    main {
+        scoped acc: SharedAcc = new SharedAcc;
+        runWithBorrow <- acc;
+        Console.log <- acc.value;
+    }
+}
+)kn", "TaskScopeDemo::main", {"100"});
+
+    t.expectVmOutput("161. Concurrency 6.2: async method (Incoming<T>) + wait + .wait + exception propagation", R"kn(
+*no-gc
+class AsyncDemo {
+    async calc (int) {
+        -arg a: int;
+        -arg b: int;
+        Thread.sleep <- 1;
+        return a * b;
+    }
+
+    async greet (string) {
+        -arg who: string;
+        return "async-hello-exceeding-23-bytes-" + who;
+    }
+
+    async boom (int) {
+        ex: RuntimeException = new RuntimeException <- "async-boom";
+        ex.throw;
+        return 0;
+    }
+
+    main {
+        t1: Incoming<int> = calc <- 6, 7;
+        t2: Incoming<string> = greet <- "kinet";
+        Console.log <- wait t1;
+        Console.log <- t2.wait;
+        Console.log <- t1.isReady;
+
+        err: Exception? = null;
+        try err {
+            bad: Incoming<int> = boom;
+            v: int = wait bad;
+            Console.log <- v;
+        }
+        else-if err as RuntimeException re {
+            Console.log <- re.message;
+        }
+    }
+}
+)kn", "AsyncDemo::main", {"42", "async-hello-exceeding-23-bytes-kinet", "true", "async-boom"});
+
     return t.summary();
 }
 

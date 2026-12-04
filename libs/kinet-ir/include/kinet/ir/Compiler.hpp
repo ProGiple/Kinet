@@ -62,6 +62,7 @@ private:
         uint8_t slots = 1;
         bool isOwnedHeap = false;
         bool isManualHeap = false;
+        bool isOwnedConcurrency = false;
         bool isGlobalStatic = false;
         uint16_t globalSlot = 0;
         const sema::MethodSig* lazyMethodSig = nullptr;
@@ -179,6 +180,19 @@ private:
                            core::Span span);
     uint8_t compileLambdaExpr(const frontend::LambdaExpr& expr, uint8_t dst, bool allocOwned, core::Span span);
     uint8_t compileCopyExpr(const frontend::CopyExpr& expr, uint8_t dst, bool allocOwned, core::Span span);
+    uint8_t compileConcurrencyCall(sema::TypeID objType,
+                                   std::string_view methodName,
+                                   const frontend::Expr* objExpr,
+                                   const std::vector<frontend::CallArg>* args,
+                                   uint8_t dst,
+                                   core::Span span);
+    std::optional<uint8_t> tryCompileConcurrencyIntrinsic(const sema::MethodSig& sig,
+                                                          std::optional<uint8_t> receiverReg,
+                                                          const std::vector<frontend::CallArg>* args,
+                                                          uint8_t dst,
+                                                          core::Span span);
+    uint8_t concurrencyElemKind(sema::TypeID elemType) const noexcept;
+    bool isThreadClassOrSubclass(const sema::ClassSymbol& cls) const noexcept;
     std::optional<int64_t> tryEvalConstInt(const frontend::Expr& expr) const noexcept;
     std::optional<double> tryEvalConstDouble(const frontend::Expr& expr) const noexcept;
     std::optional<bool> tryEvalConstBool(const frontend::Expr& expr) const noexcept;
@@ -247,6 +261,14 @@ private:
     std::vector<const frontend::Stmt*> activeAfters_{};
     std::vector<std::vector<const frontend::DeferStmt*>> deferScopes_{};
     std::vector<WhenCompileCtx> whenStack_{};
+    struct LambdaCaptureSlot {
+        uint8_t slotOffset = 0;
+        uint8_t slots = 1;
+        sema::TypeID type = sema::kErrorType;
+    };
+    std::unordered_map<std::string_view, LambdaCaptureSlot> activeLambdaCaptures_{};
+    std::optional<uint8_t> outerThisCaptureSlot_{};
+    const sema::ClassSymbol* outerThisCaptureClass_ = nullptr;
 };
 
 } // namespace kinet::ir

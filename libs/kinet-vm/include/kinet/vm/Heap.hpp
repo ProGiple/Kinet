@@ -5,12 +5,14 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -169,19 +171,152 @@ public:
 
     using RootScanFn = std::function<void(const std::function<void(ObjectHeader*)>&)>;
 
+    struct ArenaChunk {
+        uint8_t* memory = nullptr;
+        size_t capacity = 0;
+        size_t offset = 0;
+        ArenaChunk* next = nullptr;
+    };
+
+    struct ArenaScope {
+        size_t defaultChunkSize = 0;
+        ArenaChunk* head = nullptr;
+        std::vector<ObjectHeader*> stringTracked{};
+    };
+
+    struct ArenaState {
+        std::vector<ArenaScope> arenas{};
+        std::vector<ArenaChunk*> chunkPool{};
+        size_t totalArenaAllocs = 0;
+        size_t arenaChunksAllocated = 0;
+        size_t arenaChunkReuses = 0;
+
+        ~ArenaState() { releaseAll(nullptr); }
+
+        void releaseAll(const ir::BytecodeModule* mod) {
+            while (!arenas.empty()) {
+                if (mod) {
+                    exitArena(*mod);
+                } else {
+                    ArenaScope scope = std::move(arenas.back());
+                    arenas.pop_back();
+                    ArenaChunk* cur = scope.head;
+                    while (cur) {
+                        ArenaChunk* next = cur->next;
+                        std::free(cur->memory);
+                        delete cur;
+                        cur = next;
+                    }
+                }
+            }
+            for (ArenaChunk* c : chunkPool) {
+                std::free(c->memory);
+                delete c;
+            }
+            chunkPool.clear();
+        }
+
+        ArenaChunk* acquireChunk(size_t minCapacity) {
+            for (size_t i = 0; i < chunkPool.size(); ++i) {
+                if (chunkPool[i]->capacity >= minCapacity) {
+                    ArenaChunk* c = chunkPool[i];
+                    chunkPool[i] = chunkPool.back();
+                    chunkPool.pop_back();
+                    c->offset = 0;
+                    c->next = nullptr;
+                    ++arenaChunkReuses;
+                    return c;
+                }
+            }
+            auto* mem = static_cast<uint8_t*>(std::malloc(minCapacity));
+            if (!mem) return nullptr;
+            ++arenaChunksAllocated;
+            return new ArenaChunk{.memory = mem, .capacity = minCapacity, .offset = 0, .next = nullptr};
+        }
+
+        void recycleChunk(ArenaChunk* chunk) noexcept {
+            if (!chunk) return;
+            if (chunkPool.size() < kMaxPooledChunks) {
+                chunk->offset = 0;
+                chunk->next = nullptr;
+                chunkPool.push_back(chunk);
+            } else {
+                std::free(chunk->memory);
+                delete chunk;
+            }
+        }
+
+        void* alloc(size_t bytes) {
+            if (bytes > std::numeric_limits<size_t>::max() - 7u) return nullptr;
+            const size_t aligned = (bytes + 7u) & ~size_t(7u);
+            ArenaScope& scope = arenas.back();
+            if (scope.head && scope.head->offset <= scope.head->capacity &&
+                aligned <= scope.head->capacity - scope.head->offset) {
+                void* ptr = scope.head->memory + scope.head->offset;
+                scope.head->offset += aligned;
+                return ptr;
+            }
+            const size_t doubled = (aligned <= std::numeric_limits<size_t>::max() / 2) ? (aligned * 2) : aligned;
+            const size_t newCap = std::max(scope.defaultChunkSize, doubled);
+            ArenaChunk* chunk = acquireChunk(newCap);
+            if (!chunk) return nullptr;
+            chunk->next = scope.head;
+            scope.head = chunk;
+            chunk->offset = aligned;
+            return chunk->memory;
+        }
+
+        void enterArena(size_t initialBytes) {
+            const size_t cap = std::max<size_t>(64, (initialBytes + 7u) & ~size_t(7u));
+            ArenaChunk* chunk = acquireChunk(cap);
+            ArenaScope scope;
+            scope.defaultChunkSize = cap;
+            scope.head = chunk;
+            arenas.push_back(std::move(scope));
+        }
+
+        void exitArena(const ir::BytecodeModule& mod) {
+            if (arenas.empty()) return;
+            ArenaScope scope = std::move(arenas.back());
+            arenas.pop_back();
+            for (ObjectHeader* hdr : scope.stringTracked) {
+                destroyPayloadStatic(hdr, mod);
+            }
+            ArenaChunk* cur = scope.head;
+            while (cur) {
+                ArenaChunk* next = cur->next;
+                recycleChunk(cur);
+                cur = next;
+            }
+        }
+
+        void exitArenasDownTo(size_t targetDepth, const ir::BytecodeModule& mod) {
+            while (arenas.size() > targetDepth) exitArena(mod);
+        }
+    };
+
     VmHeap() = default;
     ~VmHeap() { releaseAll(); }
 
     VmHeap(const VmHeap&) = delete;
     VmHeap& operator=(const VmHeap&) = delete;
 
+    void setMultithreaded(bool enabled) noexcept {
+        multithreaded_.store(enabled, std::memory_order_release);
+    }
+
+    bool isMultithreaded() const noexcept {
+        return multithreaded_.load(std::memory_order_relaxed);
+    }
+
     void reset() {
         releaseAll();
+        multithreaded_.store(false, std::memory_order_relaxed);
         totalGcAllocs_ = 0;
         totalOwnedAllocs_ = 0;
-        totalArenaAllocs_ = 0;
-        arenaChunksAllocated_ = 0;
-        arenaChunkReuses_ = 0;
+        mainArena_.totalArenaAllocs = 0;
+        mainArena_.arenaChunksAllocated = 0;
+        mainArena_.arenaChunkReuses = 0;
         gcCycles_ = 0;
         gcObjectsCollected_ = 0;
         gcPhase_ = GcPhase::Idle;
@@ -190,52 +325,39 @@ public:
         sweepCursor_ = nullptr;
     }
 
-    uint64_t* objectSlots(ObjectHeader* hdr) noexcept {
+    static uint64_t* objectSlots(ObjectHeader* hdr) noexcept {
         return reinterpret_cast<uint64_t*>(hdr + 1);
     }
 
-    uint64_t* arrayData(ArrayHeader* arr) noexcept {
+    static uint64_t* arrayData(ArrayHeader* arr) noexcept {
         return reinterpret_cast<uint64_t*>(arr + 1);
     }
 
-    void enterArena(size_t initialBytes) {
-        const size_t cap = std::max<size_t>(64, (initialBytes + 7u) & ~size_t(7u));
-        ArenaChunk* chunk = acquireArenaChunk(cap);
-        ArenaScope scope;
-        scope.defaultChunkSize = cap;
-        scope.head = chunk;
-        arenas_.push_back(std::move(scope));
+    void enterArena(size_t initialBytes, ArenaState* arena = nullptr) {
+        (arena ? *arena : mainArena_).enterArena(initialBytes);
     }
 
-    size_t arenaDepth() const noexcept { return arenas_.size(); }
-
-    void exitArenasDownTo(size_t targetDepth, const ir::BytecodeModule& mod) {
-        while (arenas_.size() > targetDepth) exitArena(mod);
+    size_t arenaDepth(const ArenaState* arena = nullptr) const noexcept {
+        return (arena ? *arena : mainArena_).arenas.size();
     }
 
-    void exitArena(const ir::BytecodeModule& mod) {
-        if (arenas_.empty()) return;
-        ArenaScope scope = std::move(arenas_.back());
-        arenas_.pop_back();
-        for (ObjectHeader* hdr : scope.stringTracked) {
-            destroyPayload(hdr, mod);
-        }
-        ArenaChunk* cur = scope.head;
-        while (cur) {
-            ArenaChunk* next = cur->next;
-            recycleArenaChunk(cur);
-            cur = next;
-        }
+    void exitArenasDownTo(size_t targetDepth, const ir::BytecodeModule& mod, ArenaState* arena = nullptr) {
+        (arena ? *arena : mainArena_).exitArenasDownTo(targetDepth, mod);
+    }
+
+    void exitArena(const ir::BytecodeModule& mod, ArenaState* arena = nullptr) {
+        (arena ? *arena : mainArena_).exitArena(mod);
     }
 
     ObjectHeader* allocObject(uint16_t classIdx,
                               uint16_t totalSlots,
                               HeapColor color,
-                              const ir::BytecodeModule* mod = nullptr) {
-        const size_t bytes = sizeof(ObjectHeader) + static_cast<size_t>(totalSlots) * sizeof(uint64_t);
-
-        if (color == HeapColor::Arena && !arenas_.empty()) {
-            auto* raw = static_cast<ObjectHeader*>(allocFromCurrentArena(bytes));
+                              const ir::BytecodeModule* mod = nullptr,
+                              ArenaState* arena = nullptr) {
+        ArenaState& aState = arena ? *arena : mainArena_;
+        if (color == HeapColor::Arena && !aState.arenas.empty()) {
+            const size_t bytes = sizeof(ObjectHeader) + static_cast<size_t>(totalSlots) * sizeof(uint64_t);
+            auto* raw = static_cast<ObjectHeader*>(aState.alloc(bytes));
             if (!raw) return nullptr;
             std::memset(static_cast<void*>(raw), 0, bytes);
             raw->classIdx  = classIdx;
@@ -243,42 +365,26 @@ public:
             raw->color     = static_cast<uint8_t>(HeapColor::Arena);
             raw->slabClass = kSlabClassNone;
             if (mod && classIdx < mod->classes.size() && !mod->classes[classIdx].stringFieldOffsets.empty()) {
-                arenas_.back().stringTracked.push_back(raw);
+                aState.arenas.back().stringTracked.push_back(raw);
             }
-            ++totalArenaAllocs_;
+            ++aState.totalArenaAllocs;
             return raw;
         }
-
         if (color == HeapColor::Arena) color = HeapColor::Owned;
 
-        uint8_t slabCls = kSlabClassNone;
-        auto* raw = static_cast<ObjectHeader*>(slab_.alloc(bytes, slabCls));
-        if (!raw) return nullptr;
-
-        raw->classIdx  = classIdx;
-        raw->kind      = static_cast<uint8_t>(HeapKind::Object);
-        raw->color     = static_cast<uint8_t>(color);
-        raw->flags     = 0;
-        raw->slabClass = slabCls;
-
-        if (color == HeapColor::Safe) {
-            if (gcPhase_ == GcPhase::Mark) raw->setGcColor(GcMarkColor::Black);
-            linkNode(gcHead_, raw);
-            ++liveGcCount_;
-            ++totalGcAllocs_;
-        } else {
-            linkNode(ownedHead_, raw);
-            ++liveOwnedCount_;
-            ++totalOwnedAllocs_;
+        if (isMultithreaded()) {
+            std::lock_guard<std::mutex> lk(heapMutex_);
+            return allocObjectSlabUnlocked(classIdx, totalSlots, color);
         }
-        return raw;
+        return allocObjectSlabUnlocked(classIdx, totalSlots, color);
     }
 
     ArrayHeader* allocArray(uint64_t length,
                             uint64_t elemSlots,
                             bool isStringElem,
                             HeapColor color,
-                            bool isRefElem = false) {
+                            bool isRefElem = false,
+                            ArenaState* arena = nullptr) {
         if (elemSlots == 0) return nullptr;
         const size_t maxSlots = (std::numeric_limits<size_t>::max() - sizeof(ArrayHeader)) / sizeof(uint64_t);
         if (length > maxSlots / elemSlots) return nullptr;
@@ -288,8 +394,9 @@ public:
             (isStringElem ? kHdrFlagStringElem : 0u) |
             (isRefElem ? kHdrFlagRefElem : 0u));
 
-        if (color == HeapColor::Arena && !arenas_.empty()) {
-            auto* raw = static_cast<ArrayHeader*>(allocFromCurrentArena(bytes));
+        ArenaState& aState = arena ? *arena : mainArena_;
+        if (color == HeapColor::Arena && !aState.arenas.empty()) {
+            auto* raw = static_cast<ArrayHeader*>(aState.alloc(bytes));
             if (!raw) return nullptr;
             std::memset(static_cast<void*>(raw), 0, bytes);
             raw->header.kind      = static_cast<uint8_t>(HeapKind::Array);
@@ -298,35 +405,17 @@ public:
             raw->header.slabClass = kSlabClassNone;
             raw->length           = length;
             raw->elemSlots        = elemSlots;
-            if (isStringElem) arenas_.back().stringTracked.push_back(&raw->header);
-            ++totalArenaAllocs_;
+            if (isStringElem) aState.arenas.back().stringTracked.push_back(&raw->header);
+            ++aState.totalArenaAllocs;
             return raw;
         }
-
         if (color == HeapColor::Arena) color = HeapColor::Owned;
 
-        uint8_t slabCls = kSlabClassNone;
-        auto* raw = static_cast<ArrayHeader*>(slab_.alloc(bytes, slabCls));
-        if (!raw) return nullptr;
-
-        raw->header.kind      = static_cast<uint8_t>(HeapKind::Array);
-        raw->header.color     = static_cast<uint8_t>(color);
-        raw->header.flags     = elemFlags;
-        raw->header.slabClass = slabCls;
-        raw->length           = length;
-        raw->elemSlots        = elemSlots;
-
-        if (color == HeapColor::Safe) {
-            if (gcPhase_ == GcPhase::Mark) raw->header.setGcColor(GcMarkColor::Black);
-            linkNode(gcHead_, &raw->header);
-            ++liveGcCount_;
-            ++totalGcAllocs_;
-        } else {
-            linkNode(ownedHead_, &raw->header);
-            ++liveOwnedCount_;
-            ++totalOwnedAllocs_;
+        if (isMultithreaded()) {
+            std::lock_guard<std::mutex> lk(heapMutex_);
+            return allocArraySlabUnlocked(length, elemSlots, bytes, elemFlags, color);
         }
-        return raw;
+        return allocArraySlabUnlocked(length, elemSlots, bytes, elemFlags, color);
     }
 
     inline bool isMarking() const noexcept { return gcPhase_ == GcPhase::Mark; }
@@ -345,40 +434,30 @@ public:
     }
 
     void gcStep(const ir::BytecodeModule& mod, const RootScanFn& scanRoots) {
-        if (gcPhase_ == GcPhase::Idle) {
-            if (liveGcCount_ < gcThreshold_) return;
-            beginMark(scanRoots);
+        if (isMultithreaded()) {
+            std::lock_guard<std::mutex> lk(heapMutex_);
+            gcStepUnlocked(mod, scanRoots);
+            return;
         }
-        if (gcPhase_ == GcPhase::Mark) {
-            markStep(mod, kMarkBudget);
-        } else if (gcPhase_ == GcPhase::Sweep) {
-            sweepStep(mod, kSweepBudget);
-        }
+        gcStepUnlocked(mod, scanRoots);
     }
 
     void collectFull(const ir::BytecodeModule& mod, const RootScanFn& scanRoots) {
-        if (gcHead_ == nullptr && gcPhase_ == GcPhase::Idle) return;
-        if (gcPhase_ == GcPhase::Sweep) {
-            while (gcPhase_ == GcPhase::Sweep) sweepStep(mod, std::numeric_limits<size_t>::max());
-            if (gcHead_ == nullptr) return;
+        if (isMultithreaded()) {
+            std::lock_guard<std::mutex> lk(heapMutex_);
+            collectFullUnlocked(mod, scanRoots);
+            return;
         }
-        if (gcPhase_ == GcPhase::Idle) beginMark(scanRoots);
-        while (gcPhase_ == GcPhase::Mark) markStep(mod, std::numeric_limits<size_t>::max());
-        while (gcPhase_ == GcPhase::Sweep) sweepStep(mod, std::numeric_limits<size_t>::max());
+        collectFullUnlocked(mod, scanRoots);
     }
 
     bool freeOwned(ObjectHeader* hdr, const ir::BytecodeModule& mod) {
         if (!hdr) return true;
-        if ((hdr->flags & kHdrFlagFreed) != 0) return false;
-        if (hdr->color == static_cast<uint8_t>(HeapColor::Safe)) return false;
-        if (hdr->color == static_cast<uint8_t>(HeapColor::Arena)) return true;
-        hdr->flags |= kHdrFlagFreed;
-        unlinkNode(ownedHead_, hdr);
-        --liveOwnedCount_;
-        const uint8_t sCls = hdr->slabClass;
-        destroyPayload(hdr, mod);
-        slab_.dealloc(hdr, sCls);
-        return true;
+        if (isMultithreaded()) {
+            std::lock_guard<std::mutex> lk(heapMutex_);
+            return freeOwnedUnlocked(hdr, mod);
+        }
+        return freeOwnedUnlocked(hdr, mod);
     }
 
     void shadeChildrenOnCopy(ObjectHeader* dst, const ir::BytecodeModule& mod) noexcept {
@@ -413,7 +492,147 @@ public:
     ObjectHeader* promoteArenaObject(ObjectHeader* src, HeapColor targetCol, const ir::BytecodeModule& mod) {
         if (!src) return nullptr;
         if (src->color != static_cast<uint8_t>(HeapColor::Arena)) return src;
+        if (isMultithreaded()) {
+            std::lock_guard<std::mutex> lk(heapMutex_);
+            return promoteArenaObjectUnlocked(src, targetCol, mod);
+        }
+        return promoteArenaObjectUnlocked(src, targetCol, mod);
+    }
 
+    void releaseAll(const ir::BytecodeModule* mod = nullptr) {
+        std::lock_guard<std::mutex> lk(heapMutex_);
+        mainArena_.releaseAll(mod);
+
+        ObjectHeader* cur = gcHead_;
+        while (cur) {
+            ObjectHeader* next = cur->next;
+            const uint8_t sCls = cur->slabClass;
+            if (mod) destroyPayloadStatic(cur, *mod);
+            if (sCls == kSlabClassNone) std::free(cur);
+            cur = next;
+        }
+        gcHead_ = nullptr;
+        liveGcCount_ = 0;
+
+        cur = ownedHead_;
+        while (cur) {
+            ObjectHeader* next = cur->next;
+            const uint8_t sCls = cur->slabClass;
+            if (mod) destroyPayloadStatic(cur, *mod);
+            if (sCls == kSlabClassNone) std::free(cur);
+            cur = next;
+        }
+        ownedHead_ = nullptr;
+        liveOwnedCount_ = 0;
+        slab_.releaseAllPages();
+        grayStack_.clear();
+        sweepCursor_ = nullptr;
+        gcPhase_ = GcPhase::Idle;
+    }
+
+    size_t liveOwnedCount() const noexcept {
+        if (isMultithreaded()) {
+            std::lock_guard<std::mutex> lk(heapMutex_);
+            return liveOwnedCount_;
+        }
+        return liveOwnedCount_;
+    }
+    size_t liveGcCount() const noexcept { return liveGcCount_; }
+    size_t totalGcAllocs() const noexcept { return totalGcAllocs_; }
+    size_t totalOwnedAllocs() const noexcept { return totalOwnedAllocs_; }
+    size_t totalArenaAllocs() const noexcept { return mainArena_.totalArenaAllocs; }
+    size_t arenaChunksAllocated() const noexcept { return mainArena_.arenaChunksAllocated; }
+    size_t arenaChunkReuses() const noexcept { return mainArena_.arenaChunkReuses; }
+    size_t slabAllocs() const noexcept { return slab_.slabAllocs(); }
+    size_t slabPages() const noexcept { return slab_.pageCount(); }
+    size_t gcCycles() const noexcept { return gcCycles_; }
+    size_t gcObjectsCollected() const noexcept { return gcObjectsCollected_; }
+
+private:
+    ObjectHeader* allocObjectSlabUnlocked(uint16_t classIdx, uint16_t totalSlots, HeapColor color) {
+        const size_t bytes = sizeof(ObjectHeader) + static_cast<size_t>(totalSlots) * sizeof(uint64_t);
+        uint8_t slabCls = kSlabClassNone;
+        auto* raw = static_cast<ObjectHeader*>(slab_.alloc(bytes, slabCls));
+        if (!raw) return nullptr;
+        raw->classIdx  = classIdx;
+        raw->kind      = static_cast<uint8_t>(HeapKind::Object);
+        raw->color     = static_cast<uint8_t>(color);
+        raw->flags     = 0;
+        raw->slabClass = slabCls;
+        if (color == HeapColor::Safe) {
+            if (gcPhase_ == GcPhase::Mark) raw->setGcColor(GcMarkColor::Black);
+            linkNode(gcHead_, raw);
+            ++liveGcCount_;
+            ++totalGcAllocs_;
+        } else {
+            linkNode(ownedHead_, raw);
+            ++liveOwnedCount_;
+            ++totalOwnedAllocs_;
+        }
+        return raw;
+    }
+
+    ArrayHeader* allocArraySlabUnlocked(uint64_t length, uint64_t elemSlots, size_t bytes, uint8_t elemFlags, HeapColor color) {
+        uint8_t slabCls = kSlabClassNone;
+        auto* raw = static_cast<ArrayHeader*>(slab_.alloc(bytes, slabCls));
+        if (!raw) return nullptr;
+        raw->header.kind      = static_cast<uint8_t>(HeapKind::Array);
+        raw->header.color     = static_cast<uint8_t>(color);
+        raw->header.flags     = elemFlags;
+        raw->header.slabClass = slabCls;
+        raw->length           = length;
+        raw->elemSlots        = elemSlots;
+        if (color == HeapColor::Safe) {
+            if (gcPhase_ == GcPhase::Mark) raw->header.setGcColor(GcMarkColor::Black);
+            linkNode(gcHead_, &raw->header);
+            ++liveGcCount_;
+            ++totalGcAllocs_;
+        } else {
+            linkNode(ownedHead_, &raw->header);
+            ++liveOwnedCount_;
+            ++totalOwnedAllocs_;
+        }
+        return raw;
+    }
+
+    bool freeOwnedUnlocked(ObjectHeader* hdr, const ir::BytecodeModule& mod) {
+        if (!hdr) return true;
+        if ((hdr->flags & kHdrFlagFreed) != 0) return false;
+        if (hdr->color == static_cast<uint8_t>(HeapColor::Safe)) return false;
+        if (hdr->color == static_cast<uint8_t>(HeapColor::Arena)) return true;
+        hdr->flags |= kHdrFlagFreed;
+        unlinkNode(ownedHead_, hdr);
+        --liveOwnedCount_;
+        const uint8_t sCls = hdr->slabClass;
+        destroyPayloadStatic(hdr, mod);
+        slab_.dealloc(hdr, sCls);
+        return true;
+    }
+
+    void gcStepUnlocked(const ir::BytecodeModule& mod, const RootScanFn& scanRoots) {
+        if (gcPhase_ == GcPhase::Idle) {
+            if (liveGcCount_ < gcThreshold_) return;
+            beginMark(scanRoots);
+        }
+        if (gcPhase_ == GcPhase::Mark) {
+            markStep(mod, kMarkBudget);
+        } else if (gcPhase_ == GcPhase::Sweep) {
+            sweepStep(mod, kSweepBudget);
+        }
+    }
+
+    void collectFullUnlocked(const ir::BytecodeModule& mod, const RootScanFn& scanRoots) {
+        if (gcHead_ == nullptr && gcPhase_ == GcPhase::Idle) return;
+        if (gcPhase_ == GcPhase::Sweep) {
+            while (gcPhase_ == GcPhase::Sweep) sweepStep(mod, std::numeric_limits<size_t>::max());
+            if (gcHead_ == nullptr) return;
+        }
+        if (gcPhase_ == GcPhase::Idle) beginMark(scanRoots);
+        while (gcPhase_ == GcPhase::Mark) markStep(mod, std::numeric_limits<size_t>::max());
+        while (gcPhase_ == GcPhase::Sweep) sweepStep(mod, std::numeric_limits<size_t>::max());
+    }
+
+    ObjectHeader* promoteArenaObjectUnlocked(ObjectHeader* src, HeapColor targetCol, const ir::BytecodeModule& mod) {
         std::unordered_map<ObjectHeader*, ObjectHeader*> visited;
         auto promoteRec = [&](auto&& self, ObjectHeader* cur) -> ObjectHeader* {
             if (!cur || cur->color != static_cast<uint8_t>(HeapColor::Arena)) return cur;
@@ -422,7 +641,7 @@ public:
             if (cur->kind == static_cast<uint8_t>(HeapKind::Object)) {
                 if (cur->classIdx >= mod.classes.size()) return cur;
                 const auto& meta = mod.classes[cur->classIdx];
-                ObjectHeader* dstObj = allocObject(static_cast<uint16_t>(cur->classIdx), meta.totalSlots, targetCol, &mod);
+                ObjectHeader* dstObj = allocObjectSlabUnlocked(static_cast<uint16_t>(cur->classIdx), meta.totalSlots, targetCol);
                 if (!dstObj) return nullptr;
                 visited.emplace(cur, dstObj);
                 dstObj->phaseState = cur->phaseState;
@@ -461,7 +680,10 @@ public:
                 auto* srcArr = reinterpret_cast<ArrayHeader*>(cur);
                 const bool isStr = (cur->flags & kHdrFlagStringElem) != 0;
                 const bool isRef = (cur->flags & kHdrFlagRefElem) != 0;
-                ArrayHeader* dstArr = allocArray(srcArr->length, srcArr->elemSlots, isStr, targetCol, isRef);
+                const size_t bytes = sizeof(ArrayHeader) + static_cast<size_t>(srcArr->length * srcArr->elemSlots) * sizeof(uint64_t);
+                const uint8_t elemFlags = static_cast<uint8_t>(
+                    (isStr ? kHdrFlagStringElem : 0u) | (isRef ? kHdrFlagRefElem : 0u));
+                ArrayHeader* dstArr = allocArraySlabUnlocked(srcArr->length, srcArr->elemSlots, bytes, elemFlags, targetCol);
                 if (!dstArr) return nullptr;
                 visited.emplace(cur, &dstArr->header);
                 uint64_t* srcData = arrayData(srcArr);
@@ -486,131 +708,6 @@ public:
             return cur;
         };
         return promoteRec(promoteRec, src);
-    }
-
-    void releaseAll(const ir::BytecodeModule* mod = nullptr) {
-        while (!arenas_.empty()) {
-            if (mod) {
-                exitArena(*mod);
-            } else {
-                ArenaScope scope = std::move(arenas_.back());
-                arenas_.pop_back();
-                ArenaChunk* cur = scope.head;
-                while (cur) {
-                    ArenaChunk* next = cur->next;
-                    std::free(cur->memory);
-                    delete cur;
-                    cur = next;
-                }
-            }
-        }
-        for (ArenaChunk* c : chunkPool_) {
-            std::free(c->memory);
-            delete c;
-        }
-        chunkPool_.clear();
-
-        ObjectHeader* cur = gcHead_;
-        while (cur) {
-            ObjectHeader* next = cur->next;
-            const uint8_t sCls = cur->slabClass;
-            if (mod) destroyPayload(cur, *mod);
-            if (sCls == kSlabClassNone) std::free(cur);
-            cur = next;
-        }
-        gcHead_ = nullptr;
-        liveGcCount_ = 0;
-
-        cur = ownedHead_;
-        while (cur) {
-            ObjectHeader* next = cur->next;
-            const uint8_t sCls = cur->slabClass;
-            if (mod) destroyPayload(cur, *mod);
-            if (sCls == kSlabClassNone) std::free(cur);
-            cur = next;
-        }
-        ownedHead_ = nullptr;
-        liveOwnedCount_ = 0;
-        slab_.releaseAllPages();
-        grayStack_.clear();
-        sweepCursor_ = nullptr;
-        gcPhase_ = GcPhase::Idle;
-    }
-
-    size_t liveOwnedCount() const noexcept { return liveOwnedCount_; }
-    size_t liveGcCount() const noexcept { return liveGcCount_; }
-    size_t totalGcAllocs() const noexcept { return totalGcAllocs_; }
-    size_t totalOwnedAllocs() const noexcept { return totalOwnedAllocs_; }
-    size_t totalArenaAllocs() const noexcept { return totalArenaAllocs_; }
-    size_t arenaChunksAllocated() const noexcept { return arenaChunksAllocated_; }
-    size_t arenaChunkReuses() const noexcept { return arenaChunkReuses_; }
-    size_t slabAllocs() const noexcept { return slab_.slabAllocs(); }
-    size_t slabPages() const noexcept { return slab_.pageCount(); }
-    size_t gcCycles() const noexcept { return gcCycles_; }
-    size_t gcObjectsCollected() const noexcept { return gcObjectsCollected_; }
-
-private:
-    struct ArenaChunk {
-        uint8_t* memory = nullptr;
-        size_t capacity = 0;
-        size_t offset = 0;
-        ArenaChunk* next = nullptr;
-    };
-
-    struct ArenaScope {
-        size_t defaultChunkSize = 0;
-        ArenaChunk* head = nullptr;
-        std::vector<ObjectHeader*> stringTracked{};
-    };
-
-    ArenaChunk* acquireArenaChunk(size_t minCapacity) {
-        for (size_t i = 0; i < chunkPool_.size(); ++i) {
-            if (chunkPool_[i]->capacity >= minCapacity) {
-                ArenaChunk* c = chunkPool_[i];
-                chunkPool_[i] = chunkPool_.back();
-                chunkPool_.pop_back();
-                c->offset = 0;
-                c->next = nullptr;
-                ++arenaChunkReuses_;
-                return c;
-            }
-        }
-        auto* mem = static_cast<uint8_t*>(std::malloc(minCapacity));
-        if (!mem) return nullptr;
-        ++arenaChunksAllocated_;
-        return new ArenaChunk{.memory = mem, .capacity = minCapacity, .offset = 0, .next = nullptr};
-    }
-
-    void recycleArenaChunk(ArenaChunk* chunk) noexcept {
-        if (!chunk) return;
-        if (chunkPool_.size() < kMaxPooledChunks) {
-            chunk->offset = 0;
-            chunk->next = nullptr;
-            chunkPool_.push_back(chunk);
-        } else {
-            std::free(chunk->memory);
-            delete chunk;
-        }
-    }
-
-    void* allocFromCurrentArena(size_t bytes) {
-        if (bytes > std::numeric_limits<size_t>::max() - 7u) return nullptr;
-        const size_t aligned = (bytes + 7u) & ~size_t(7u);
-        ArenaScope& scope = arenas_.back();
-        if (scope.head && scope.head->offset <= scope.head->capacity &&
-            aligned <= scope.head->capacity - scope.head->offset) {
-            void* ptr = scope.head->memory + scope.head->offset;
-            scope.head->offset += aligned;
-            return ptr;
-        }
-        const size_t doubled = (aligned <= std::numeric_limits<size_t>::max() / 2) ? (aligned * 2) : aligned;
-        const size_t newCap = std::max(scope.defaultChunkSize, doubled);
-        ArenaChunk* chunk = acquireArenaChunk(newCap);
-        if (!chunk) return nullptr;
-        chunk->next = scope.head;
-        scope.head = chunk;
-        chunk->offset = aligned;
-        return chunk->memory;
     }
 
     static void linkNode(ObjectHeader*& head, ObjectHeader* node) noexcept {
@@ -692,7 +789,7 @@ private:
                 --liveGcCount_;
                 ++gcObjectsCollected_;
                 const uint8_t sCls = obj->slabClass;
-                destroyPayload(obj, mod);
+                destroyPayloadStatic(obj, mod);
                 slab_.dealloc(obj, sCls);
             } else {
                 obj->setGcColor(GcMarkColor::White);
@@ -705,7 +802,7 @@ private:
         }
     }
 
-    void destroyPayload(ObjectHeader* hdr, const ir::BytecodeModule& mod) {
+    static void destroyPayloadStatic(ObjectHeader* hdr, const ir::BytecodeModule& mod) {
         if (hdr->kind == static_cast<uint8_t>(HeapKind::Object)) {
             if (hdr->classIdx < mod.classes.size()) {
                 uint64_t* slots = objectSlots(hdr);
@@ -731,6 +828,9 @@ private:
         }
     }
 
+    std::atomic<bool> multithreaded_{false};
+    mutable std::mutex heapMutex_{};
+
     SlabAllocator slab_{};
     ObjectHeader* gcHead_ = nullptr;
     ObjectHeader* ownedHead_ = nullptr;
@@ -738,9 +838,6 @@ private:
     size_t liveOwnedCount_ = 0;
     size_t totalGcAllocs_ = 0;
     size_t totalOwnedAllocs_ = 0;
-    size_t totalArenaAllocs_ = 0;
-    size_t arenaChunksAllocated_ = 0;
-    size_t arenaChunkReuses_ = 0;
 
     GcPhase gcPhase_ = GcPhase::Idle;
     size_t gcThreshold_ = kMinGcThreshold;
@@ -749,8 +846,7 @@ private:
     size_t gcCycles_ = 0;
     size_t gcObjectsCollected_ = 0;
 
-    std::vector<ArenaScope> arenas_{};
-    std::vector<ArenaChunk*> chunkPool_{};
+    ArenaState mainArena_{};
 };
 
 } // namespace kinet::vm

@@ -1,5 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
-project(kinet VERSION 0.6.1 LANGUAGES CXX)
+project(kinet VERSION 0.6.3 LANGUAGES CXX)
+
+find_package(Threads REQUIRED)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -62,7 +64,7 @@ add_library(kinet-vm STATIC
 target_include_directories(kinet-vm PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/libs/kinet-vm/include
 )
-target_link_libraries(kinet-vm PUBLIC kinet-ir)
+target_link_libraries(kinet-vm PUBLIC kinet-ir Threads::Threads)
 
 add_executable(kn apps/kinet-cli/src/main.cpp)
 target_link_libraries(kn PRIVATE kinet-vm)

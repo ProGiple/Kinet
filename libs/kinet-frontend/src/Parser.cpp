@@ -2044,6 +2044,13 @@ ExprPtr Parser::parsePrefix() {
             return makeExpr(span, CopyExpr{.operand = std::move(operand)});
         }
 
+        case TokenKind::KwWait: {
+            ExprPtr operand = parseExpression(Precedence::Unary);
+            if (!operand) return nullptr;
+            const core::Span span = mergeSpan(tok.span, operand->span);
+            return makeExpr(span, WaitExpr{.operand = std::move(operand)});
+        }
+
         case TokenKind::KwFun: {
             ExprPtr target = parseExpression(Precedence::Unary);
             if (!target) return nullptr;
@@ -2325,7 +2332,7 @@ ExprPtr Parser::parseIndex(ExprPtr object) {
 }
 
 ExprPtr Parser::parseMember(ExprPtr object, bool isNullSafe) {
-    if (!match(TokenKind::KwBit) && !match(TokenKind::KwSbit) &&
+    if (!match(TokenKind::KwBit) && !match(TokenKind::KwSbit) && !match(TokenKind::KwWait) &&
         !expect(TokenKind::Identifier, "Expected member name")) return nullptr;
     const Token& memberTok = previous();
     const core::Span span = mergeSpan(object->span, memberTok.span);

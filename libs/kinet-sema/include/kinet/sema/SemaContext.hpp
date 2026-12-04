@@ -61,6 +61,7 @@ struct MethodSig {
     bool isNoGc = false;
     bool isClassManage = false;
     bool isLazy = false;
+    bool isAsync = false;
     bool isAsyncThreadApplicate = false;
     bool isAutoProviding = false;
     bool inferReturnType = false;

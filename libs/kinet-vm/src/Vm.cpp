@@ -5,10 +5,17 @@
 #include <bit>
 #include <cctype>
 #include <charconv>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <iomanip>
 #include <limits>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
 
 namespace kinet::vm {
 
@@ -185,25 +192,180 @@ bool validateBytecodeModule(const ir::BytecodeModule& mod, std::string& outErr) 
 
 } // namespace
 
-VirtualMachine::VirtualMachine() : stack_(kStackSlots, 0) {}
+struct VirtualMachine::ConcurrencyRuntime {
+    struct OnceLockEntry {
+        bool locked = false;
+        std::condition_variable cv{};
+    };
+
+    struct ChannelBox {
+        uint8_t elemKind = 0; // 0=plain, 1=string, 2=ownedObj
+        uint8_t elemSlots = 1;
+        std::mutex mtx{};
+        std::condition_variable cv{};
+        std::deque<std::vector<uint64_t>> queue{};
+        bool closed = false;
+        std::atomic<uint32_t> refCount{1};
+    };
+
+    struct SharedBox {
+        uint8_t elemKind = 0;
+        uint8_t elemSlots = 1;
+        std::vector<uint64_t> data{};
+        std::atomic<uint32_t> refCount{1};
+    };
+
+    struct ThreadBox {
+        std::thread worker{};
+        std::atomic<bool> started{false};
+        std::atomic<bool> running{false};
+        ObjectHeader* actionObj = nullptr;
+        bool ownsAction = false;
+        std::mutex joinMtx{};
+        bool joined = false;
+        std::string workerError{};
+        ObjectHeader* workerEx = nullptr;
+    };
+
+    struct TaskScopeBox {
+        std::mutex mtx{};
+        std::vector<std::thread> workers{};
+        std::vector<std::pair<ObjectHeader*, bool>> ownedActions{};
+        std::string firstError{};
+        ObjectHeader* firstEx = nullptr;
+    };
+
+    struct IncomingBox {
+        uint8_t elemKind = 0;
+        uint8_t elemSlots = 1;
+        std::thread worker{};
+        std::atomic<bool> ready{false};
+        std::vector<uint64_t> resultSlots{};
+        ObjectHeader* thrownEx = nullptr;
+        std::string error{};
+        std::atomic<uint32_t> refCount{1};
+        std::mutex joinMtx{};
+        bool joined = false;
+    };
+
+    std::mutex onceMutex{};
+    std::unordered_map<uint16_t, std::unique_ptr<OnceLockEntry>> onceLocks{};
+
+    std::mutex regMutex{};
+    uint64_t nextHandle = 1;
+    std::unordered_map<uint64_t, std::shared_ptr<ChannelBox>> channels{};
+    std::unordered_map<uint64_t, std::shared_ptr<SharedBox>> shareds{};
+    std::unordered_map<uint64_t, std::shared_ptr<IncomingBox>> incomings{};
+    std::unordered_map<ObjectHeader*, std::shared_ptr<ThreadBox>> threads{};
+
+    static void destroyBoxPayload(uint8_t elemKind,
+                                  uint8_t elemSlots,
+                                  std::vector<uint64_t>& slots,
+                                  VmHeap& heap,
+                                  const ir::BytecodeModule& mod) {
+        if (slots.empty()) return;
+        if (elemKind == 1 && slots.size() >= ir::kStringSlots) {
+            StringFrame sf = StringFrame::loadFromSlots(slots.data());
+            sf.destroy();
+        } else if (elemKind == 2 && elemSlots == 1) {
+            ObjectHeader* obj = asObjPtr(slots[0]);
+            if (obj && obj->color == static_cast<uint8_t>(HeapColor::Owned)) {
+                (void)heap.freeOwned(obj, mod);
+            }
+        }
+        slots.clear();
+    }
+
+    void reset() {
+        onceLocks.clear();
+        channels.clear();
+        shareds.clear();
+        incomings.clear();
+        threads.clear();
+        nextHandle = 1;
+    }
+
+    void shutdownAll(VmHeap& heap, const ir::BytecodeModule& mod) {
+        std::vector<std::shared_ptr<ThreadBox>> allThreads;
+        std::vector<std::shared_ptr<IncomingBox>> allIncomings;
+        {
+            std::lock_guard<std::mutex> lk(regMutex);
+            for (auto& [k, tb] : threads) allThreads.push_back(tb);
+            for (auto& [k, ib] : incomings) allIncomings.push_back(ib);
+        }
+        for (auto& tb : allThreads) {
+            std::lock_guard<std::mutex> jlk(tb->joinMtx);
+            if (tb->worker.joinable()) tb->worker.join();
+            tb->joined = true;
+            if (tb->ownsAction && tb->actionObj &&
+                tb->actionObj->color == static_cast<uint8_t>(HeapColor::Owned)) {
+                (void)heap.freeOwned(tb->actionObj, mod);
+                tb->actionObj = nullptr;
+            }
+            if (tb->workerEx && tb->workerEx->color == static_cast<uint8_t>(HeapColor::Owned)) {
+                (void)heap.freeOwned(tb->workerEx, mod);
+                tb->workerEx = nullptr;
+            }
+        }
+        for (auto& ib : allIncomings) {
+            std::lock_guard<std::mutex> jlk(ib->joinMtx);
+            if (ib->worker.joinable()) ib->worker.join();
+            ib->joined = true;
+            destroyBoxPayload(ib->elemKind, ib->elemSlots, ib->resultSlots, heap, mod);
+            if (ib->thrownEx && ib->thrownEx->color == static_cast<uint8_t>(HeapColor::Owned)) {
+                (void)heap.freeOwned(ib->thrownEx, mod);
+                ib->thrownEx = nullptr;
+            }
+        }
+        std::vector<std::shared_ptr<ChannelBox>> allChannels;
+        std::vector<std::shared_ptr<SharedBox>> allShareds;
+        {
+            std::lock_guard<std::mutex> lk(regMutex);
+            for (auto& [k, cb] : channels) allChannels.push_back(cb);
+            for (auto& [k, sb] : shareds) allShareds.push_back(sb);
+            threads.clear();
+            incomings.clear();
+            channels.clear();
+            shareds.clear();
+            onceLocks.clear();
+        }
+        for (auto& cb : allChannels) {
+            std::lock_guard<std::mutex> clk(cb->mtx);
+            while (!cb->queue.empty()) {
+                destroyBoxPayload(cb->elemKind, cb->elemSlots, cb->queue.front(), heap, mod);
+                cb->queue.pop_front();
+            }
+        }
+        for (auto& sb : allShareds) {
+            destroyBoxPayload(sb->elemKind, sb->elemSlots, sb->data, heap, mod);
+        }
+    }
+};
+
+VirtualMachine::VirtualMachine()
+    : rt_(std::make_unique<ConcurrencyRuntime>()) {
+    mainCtx_.stack.assign(kStackSlots, 0u);
+}
+
+VirtualMachine::~VirtualMachine() = default;
 
 bool VirtualMachine::validateModule(const ir::BytecodeModule& module, std::string& outError) {
     return validateBytecodeModule(module, outError);
 }
 
 void VirtualMachine::scanGcRoots(const ir::BytecodeModule& module,
-                                 const std::function<void(ObjectHeader*)>& markRoot,
-                                 ObjectHeader* activeException) noexcept {
-    if (activeException) markRoot(activeException);
+                                 const ExecContext& ctx,
+                                 const std::function<void(ObjectHeader*)>& markRoot) noexcept {
+    if (ctx.activeException) markRoot(ctx.activeException);
     for (const uint16_t gSlot : module.globalRefSlots) {
         if (gSlot < globals_.size()) {
             if (ObjectHeader* obj = asObjPtr(globals_[gSlot])) markRoot(obj);
         }
     }
-    for (size_t fi = 0; fi < frameCount_; ++fi) {
-        const auto& f = frames_[fi];
+    for (size_t fi = 0; fi < ctx.frameCount; ++fi) {
+        const auto& f = ctx.frames[fi];
         if (!f.fn) continue;
-        const uint64_t* baseRegs = stack_.data() + f.base;
+        const uint64_t* baseRegs = ctx.stack.data() + f.base;
         for (const uint8_t slot : f.fn->refRegSlots) {
             if (ObjectHeader* obj = asObjPtr(baseRegs[slot])) {
                 markRoot(obj);
@@ -252,106 +414,148 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
     }
 
     heap_.reset();
-    frameCount_ = 0;
+    rt_->reset();
     dynReflectTypes_.clear();
     globals_.assign(module.globalSlots, 0u);
+    activeOutput_ = &result.output;
 
-    bool runningInit = module.initFuncIdx.has_value();
+    mainCtx_.frameCount = 0;
+    mainCtx_.arena.releaseAll(nullptr);
+    mainCtx_.activeException = nullptr;
+    mainCtx_.isWorker = false;
+    mainCtx_.ok = true;
+    mainCtx_.error.clear();
+    mainCtx_.returnSlots.clear();
+    mainCtx_.stackTrace.clear();
+    mainCtx_.opCount = 0;
+    mainCtx_.thrownExceptionObj = nullptr;
+    if (mainCtx_.stack.size() < kStackSlots) mainCtx_.stack.assign(kStackSlots, 0u);
+
+    const bool runningInit = module.initFuncIdx.has_value();
     const FunctionChunk* startFn = runningInit ? &module.functions[*module.initFuncIdx] : entry;
-    std::fill_n(stack_.begin(), startFn->maxRegs + 4, 0u);
-    if (!runningInit && config.initRegs) config.initRegs(heap_, module, stack_.data());
-    frames_[frameCount_++] = CallFrame{.fn = startFn, .base = 0, .ip = 0};
+    mainCtx_.runningInit = runningInit;
+    mainCtx_.entryFn = entry;
+    std::fill_n(mainCtx_.stack.begin(), startFn->maxRegs + 4, 0u);
+    if (!runningInit && config.initRegs) config.initRegs(heap_, module, mainCtx_.stack.data());
+    mainCtx_.frames[mainCtx_.frameCount++] = CallFrame{.fn = startFn, .base = 0, .ip = 0, .arenaBaseDepth = 0};
 
-    CallFrame* frame = &frames_[frameCount_ - 1];
+    const bool ok = runLoop<DebugTrace>(module, mainCtx_, &config, &result.output);
+    activeOutput_ = nullptr;
+    rt_->shutdownAll(heap_, module);
+
+    result.ok = ok;
+    result.error = std::move(mainCtx_.error);
+    result.returnSlots = std::move(mainCtx_.returnSlots);
+    result.stackTrace = std::move(mainCtx_.stackTrace);
+    result.instructionsExecuted = mainCtx_.opCount;
+    result.liveOwnedAfterRun = heap_.liveOwnedCount();
+    result.liveGcAfterRun = heap_.liveGcCount();
+    result.totalOwnedAllocs = heap_.totalOwnedAllocs();
+    result.totalGcAllocs = heap_.totalGcAllocs();
+    result.totalArenaAllocs = heap_.totalArenaAllocs() + mainCtx_.arena.totalArenaAllocs;
+    result.arenaChunksAllocated = heap_.arenaChunksAllocated() + mainCtx_.arena.arenaChunksAllocated;
+    result.arenaChunkReuses = heap_.arenaChunkReuses() + mainCtx_.arena.arenaChunkReuses;
+    result.slabAllocs = heap_.slabAllocs();
+    result.gcCycles = heap_.gcCycles();
+    result.gcObjectsCollected = heap_.gcObjectsCollected();
+    mainCtx_.arena.releaseAll(&module);
+    heap_.releaseAll(&module);
+    return result;
+}
+
+template <bool DebugTrace>
+bool VirtualMachine::runLoop(const ir::BytecodeModule& module,
+                             ExecContext& ctx,
+                             const VmConfig* config,
+                             std::vector<std::string>* outOutput) {
+    using namespace ir;
+
+    CallFrame* frame = &ctx.frames[ctx.frameCount - 1];
     const uint32_t* code = frame->fn->code.data();
-    const uint32_t* ip = code;
-    uint64_t* regs = stack_.data() + frame->base;
+    const uint32_t* ip = code + frame->ip;
+    uint64_t* regs = ctx.stack.data() + frame->base;
     uint32_t inst = 0;
-    uint64_t opCount = 0;
-    ObjectHeader* activeException = nullptr;
 
     auto syncIp = [&]() noexcept {
-        if (frameCount_ > 0 && code) {
+        if (ctx.frameCount > 0 && code) {
             frame->ip = static_cast<size_t>(ip - code);
         }
     };
 
     auto rootScanner = [&](const std::function<void(ObjectHeader*)>& markRoot) {
-        scanGcRoots(module, markRoot, activeException);
+        scanGcRoots(module, ctx, markRoot);
     };
 
-    auto finish = [&](bool ok, std::string errMsg = {}) -> VmResult {
-        result.ok = ok;
-        result.error = std::move(errMsg);
-        result.instructionsExecuted = opCount;
-        result.liveOwnedAfterRun = heap_.liveOwnedCount();
-        result.liveGcAfterRun = heap_.liveGcCount();
-        result.totalOwnedAllocs = heap_.totalOwnedAllocs();
-        result.totalGcAllocs = heap_.totalGcAllocs();
-        result.totalArenaAllocs = heap_.totalArenaAllocs();
-        result.arenaChunksAllocated = heap_.arenaChunksAllocated();
-        result.arenaChunkReuses = heap_.arenaChunkReuses();
-        result.slabAllocs = heap_.slabAllocs();
-        result.gcCycles = heap_.gcCycles();
-        result.gcObjectsCollected = heap_.gcObjectsCollected();
-        heap_.releaseAll(&module);
-        return result;
-    };
-
-    auto fail = [&](std::string msg) -> VmResult {
+    auto fail = [&](std::string msg) -> bool {
         syncIp();
-        result.stackTrace.clear();
-        for (size_t fi = frameCount_; fi > 0; --fi) {
-            const CallFrame& f = frames_[fi - 1];
+        ctx.stackTrace.clear();
+        for (size_t fi = ctx.frameCount; fi > 0; --fi) {
+            const CallFrame& f = ctx.frames[fi - 1];
             const size_t lIdx = (f.ip > 0) ? (f.ip - 1) : 0;
             const uint32_t ln = (lIdx < f.fn->lines.size()) ? f.fn->lines[lIdx] : 0;
-            result.stackTrace.push_back(f.fn->name + " (line " + std::to_string(ln) + ")");
+            ctx.stackTrace.push_back(f.fn->name + " (line " + std::to_string(ln) + ")");
         }
         std::string fnName = "<unknown>";
         uint32_t line = 0;
-        if (frameCount_ > 0) {
-            const CallFrame& top = frames_[frameCount_ - 1];
+        if (ctx.frameCount > 0) {
+            const CallFrame& top = ctx.frames[ctx.frameCount - 1];
             fnName = top.fn->name;
             const size_t lineIdx = (top.ip > 0) ? (top.ip - 1) : 0;
             line = (lineIdx < top.fn->lines.size()) ? top.fn->lines[lineIdx] : 0;
         }
-        return finish(false, "Runtime error in " + fnName +
-                             " (line " + std::to_string(line) + "): " + std::move(msg));
+        ctx.ok = false;
+        ctx.error = "Runtime error in " + fnName + " (line " + std::to_string(line) + "): " + std::move(msg);
+        ctx.arena.releaseAll(&module);
+        return false;
     };
 
     auto failUnhandled = [&](std::string msg,
                              std::vector<std::string> savedTrace,
                              std::string throwFnName,
-                             uint32_t throwLine) -> VmResult {
-        result.stackTrace = std::move(savedTrace);
-        return finish(false, "Runtime error in " + throwFnName +
-                             " (line " + std::to_string(throwLine) + "): " + std::move(msg));
+                             uint32_t throwLine,
+                             ObjectHeader* unhandledEx) -> bool {
+        ctx.stackTrace = std::move(savedTrace);
+        ctx.ok = false;
+        ctx.error = "Runtime error in " + throwFnName + " (line " + std::to_string(throwLine) + "): " + std::move(msg);
+        ctx.thrownExceptionObj = unhandledEx;
+        ctx.arena.releaseAll(&module);
+        return false;
     };
 
     auto dispatchException = [&](ObjectHeader* exObj) -> bool {
-        activeException = exObj;
-        while (frameCount_ > 0) {
-            CallFrame& cur = frames_[frameCount_ - 1];
+        ctx.activeException = exObj;
+        while (ctx.frameCount > 0) {
+            CallFrame& cur = ctx.frames[ctx.frameCount - 1];
             const uint32_t throwIp = (cur.ip > 0) ? static_cast<uint32_t>(cur.ip - 1) : 0u;
             for (const auto& h : cur.fn->exceptionHandlers) {
                 if (throwIp >= h.tryStart && throwIp < h.tryEnd) {
-                    heap_.exitArenasDownTo(cur.arenaBaseDepth + h.arenaDepth, module);
-                    frame = &frames_[frameCount_ - 1];
+                    heap_.exitArenasDownTo(cur.arenaBaseDepth + h.arenaDepth, module, &ctx.arena);
+                    frame = &ctx.frames[ctx.frameCount - 1];
                     code = frame->fn->code.data();
-                    regs = stack_.data() + frame->base;
+                    regs = ctx.stack.data() + frame->base;
                     if (!h.isUnwind) {
-                        regs[h.errReg] = fromObjPtr(activeException);
-                        activeException = nullptr;
+                        regs[h.errReg] = fromObjPtr(ctx.activeException);
+                        ctx.activeException = nullptr;
                     }
                     frame->ip = h.handlerIp;
                     ip = code + h.handlerIp;
                     return true;
                 }
             }
-            heap_.exitArenasDownTo(cur.arenaBaseDepth, module);
-            --frameCount_;
+            heap_.exitArenasDownTo(cur.arenaBaseDepth, module, &ctx.arena);
+            --ctx.frameCount;
         }
         return false;
+    };
+
+    auto appendOutput = [&](std::string_view sv) {
+        if (!outOutput) return;
+        if (heap_.isMultithreaded()) {
+            std::lock_guard<std::mutex> lk(outputMutex_);
+            outOutput->emplace_back(sv);
+        } else {
+            outOutput->emplace_back(sv);
+        }
     };
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -387,14 +591,16 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
 
 #define DISPATCH() do { \
         inst = *ip++; \
-        ++opCount; \
+        ++ctx.opCount; \
         if constexpr (DebugTrace) { \
-            const size_t curIp = static_cast<size_t>((ip - 1) - code); \
-            (*config.traceOut) << "  [VM] " << frame->fn->name << "@" << std::setw(4) << std::setfill('0') << curIp \
-                               << std::setfill(' ') << "  " << std::left << std::setw(14) << opName(decodeOp(inst)) \
-                               << std::right << " A=" << static_cast<int>(decodeA(inst)) \
-                               << " B=" << static_cast<int>(decodeB(inst)) \
-                               << " C=" << static_cast<int>(decodeC(inst)) << "\n"; \
+            if (config && config->traceOut) { \
+                const size_t curIp = static_cast<size_t>((ip - 1) - code); \
+                (*config->traceOut) << "  [VM] " << frame->fn->name << "@" << std::setw(4) << std::setfill('0') << curIp \
+                                    << std::setfill(' ') << "  " << std::left << std::setw(14) << opName(decodeOp(inst)) \
+                                    << std::right << " A=" << static_cast<int>(decodeA(inst)) \
+                                    << " B=" << static_cast<int>(decodeB(inst)) \
+                                    << " C=" << static_cast<int>(decodeC(inst)) << "\n"; \
+            } \
         } \
         goto *kDispatch[static_cast<size_t>(decodeOp(inst))]; \
     } while (0)
@@ -406,7 +612,7 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
 #define CASE_OP(name) case OpCode::name:
     while (true) {
         inst = *ip++;
-        ++opCount;
+        ++ctx.opCount;
         switch (decodeOp(inst)) {
 #endif
 
@@ -522,7 +728,7 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
     CASE_OP(NEW_OBJ_ARENA) {
         const uint16_t clsIdx = decodeBx(inst);
         if (clsIdx >= module.classes.size()) return fail("InvalidClassIndexError");
-        ObjectHeader* obj = heap_.allocObject(clsIdx, module.classes[clsIdx].totalSlots, HeapColor::Arena, &module);
+        ObjectHeader* obj = heap_.allocObject(clsIdx, module.classes[clsIdx].totalSlots, HeapColor::Arena, &module, &ctx.arena);
         if (!obj) return fail("OutOfMemoryError");
         regs[decodeA(inst)] = fromObjPtr(obj);
         DISPATCH();
@@ -595,7 +801,7 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
                               : (((c & kArrFlagOwned) != 0) ? HeapColor::Owned : HeapColor::Safe);
         if (color == HeapColor::Safe) heap_.gcStep(module, rootScanner);
 
-        ArrayHeader* arr = heap_.allocArray(static_cast<uint64_t>(len), elemSlots, isStr, color, isRef);
+        ArrayHeader* arr = heap_.allocArray(static_cast<uint64_t>(len), elemSlots, isStr, color, isRef, &ctx.arena);
         if (!arr) return fail("OutOfMemoryError");
         regs[decodeA(inst)] = fromObjPtr(&arr->header);
         DISPATCH();
@@ -825,21 +1031,21 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
         DISPATCH();
 
     CASE_OP(CALL) {
-        if (frameCount_ >= kMaxCallDepth) return fail("StackOverflowError");
+        if (ctx.frameCount >= kMaxCallDepth) return fail("StackOverflowError");
         const FunctionChunk* callee = &module.functions[decodeBx(inst)];
         const uint32_t newBase = frame->base + decodeA(inst);
-        if (newBase + callee->maxRegs >= stack_.size()) return fail("RegisterStackOverflowError");
+        if (newBase + callee->maxRegs >= ctx.stack.size()) return fail("RegisterStackOverflowError");
         if (callee->maxRegs > callee->paramSlots &&
             (!callee->refRegSlots.empty() || !callee->unionRegSlots.empty())) {
-            std::memset(stack_.data() + newBase + callee->paramSlots, 0,
+            std::memset(ctx.stack.data() + newBase + callee->paramSlots, 0,
                         static_cast<size_t>(callee->maxRegs - callee->paramSlots) * sizeof(uint64_t));
         }
         frame->ip = static_cast<size_t>(ip - code);
-        frames_[frameCount_++] = CallFrame{.fn = callee, .base = newBase, .ip = 0, .arenaBaseDepth = heap_.arenaDepth()};
-        frame = &frames_[frameCount_ - 1];
+        ctx.frames[ctx.frameCount++] = CallFrame{.fn = callee, .base = newBase, .ip = 0, .arenaBaseDepth = heap_.arenaDepth(&ctx.arena)};
+        frame = &ctx.frames[ctx.frameCount - 1];
         code = frame->fn->code.data();
         ip = code;
-        regs = stack_.data() + frame->base;
+        regs = ctx.stack.data() + frame->base;
         DISPATCH();
     }
 
@@ -847,53 +1053,54 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
         const uint8_t retBase = decodeA(inst);
         const uint8_t retSlots = decodeB(inst);
 
-        if (frameCount_ == 1) {
-            if (runningInit) {
-                runningInit = false;
-                std::fill_n(stack_.begin(), entry->maxRegs + 4, 0u);
-                if (config.initRegs) config.initRegs(heap_, module, stack_.data());
-                frames_[0] = CallFrame{.fn = entry, .base = 0, .ip = 0};
-                frame = &frames_[0];
+        if (ctx.frameCount == 1) {
+            if (!ctx.isWorker && ctx.runningInit) {
+                ctx.runningInit = false;
+                std::fill_n(ctx.stack.begin(), ctx.entryFn->maxRegs + 4, 0u);
+                if (config && config->initRegs) config->initRegs(heap_, module, ctx.stack.data());
+                ctx.frames[0] = CallFrame{.fn = ctx.entryFn, .base = 0, .ip = 0, .arenaBaseDepth = 0};
+                frame = &ctx.frames[0];
                 code = frame->fn->code.data();
                 ip = code;
-                regs = stack_.data();
+                regs = ctx.stack.data();
                 DISPATCH();
             }
-            result.returnSlots.assign(regs + retBase, regs + retBase + retSlots);
-            return finish(true);
+            ctx.returnSlots.assign(regs + retBase, regs + retBase + retSlots);
+            ctx.ok = true;
+            return true;
         }
 
         if (retSlots > 0 && retBase != 0) {
             std::memmove(regs, regs + retBase, static_cast<size_t>(retSlots) * sizeof(uint64_t));
         }
-        --frameCount_;
-        frame = &frames_[frameCount_ - 1];
+        --ctx.frameCount;
+        frame = &ctx.frames[ctx.frameCount - 1];
         code = frame->fn->code.data();
         ip = code + frame->ip;
-        regs = stack_.data() + frame->base;
+        regs = ctx.stack.data() + frame->base;
         DISPATCH();
     }
 
     CASE_OP(PRINT_I64) {
         char buf[32];
         const auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), asI64(regs[decodeA(inst)]));
-        result.output.emplace_back(ec == std::errc{} ? std::string_view(buf, static_cast<size_t>(ptr - buf)) : "0");
+        appendOutput(ec == std::errc{} ? std::string_view(buf, static_cast<size_t>(ptr - buf)) : "0");
         DISPATCH();
     }
 
     CASE_OP(PRINT_F64) {
         char buf[48];
-        result.output.emplace_back(formatDoubleBuf(asF64(regs[decodeA(inst)]), buf, sizeof(buf)));
+        appendOutput(formatDoubleBuf(asF64(regs[decodeA(inst)]), buf, sizeof(buf)));
         DISPATCH();
     }
 
     CASE_OP(PRINT_BOOL)
-        result.output.push_back((regs[decodeA(inst)] != 0) ? "true" : "false");
+        appendOutput((regs[decodeA(inst)] != 0) ? "true" : "false");
         DISPATCH();
 
     CASE_OP(PRINT_STR) {
         const StringFrame s = StringFrame::loadFromSlots(regs + decodeA(inst));
-        result.output.emplace_back(s.view());
+        appendOutput(s.view());
         DISPATCH();
     }
 
@@ -906,11 +1113,19 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
         DISPATCH();
 
     CASE_OP(LOAD_GLOBAL)
-        regs[decodeA(inst)] = globals_[decodeBx(inst)];
+        if (heap_.isMultithreaded()) {
+            regs[decodeA(inst)] = std::atomic_ref<uint64_t>(globals_[decodeBx(inst)]).load(std::memory_order_acquire);
+        } else {
+            regs[decodeA(inst)] = globals_[decodeBx(inst)];
+        }
         DISPATCH();
 
     CASE_OP(SET_GLOBAL)
-        globals_[decodeBx(inst)] = regs[decodeA(inst)];
+        if (heap_.isMultithreaded()) {
+            std::atomic_ref<uint64_t>(globals_[decodeBx(inst)]).store(regs[decodeA(inst)], std::memory_order_release);
+        } else {
+            globals_[decodeBx(inst)] = regs[decodeA(inst)];
+        }
         DISPATCH();
 
     CASE_OP(HOST_CALL) {
@@ -930,8 +1145,31 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
             }
         } else {
             std::string hostErr;
-            if (!handleRuntimeHostCall(module, hostId, regs + decodeA(inst), hostErr)) {
-                return fail(hostErr.empty() ? "Runtime host call failed" : std::move(hostErr));
+            ObjectHeader* hostEx = nullptr;
+            if (!handleRuntimeHostCall(module, ctx, hostId, regs + decodeA(inst), hostErr, &hostEx)) {
+                if (hostEx) {
+                    syncIp();
+                    std::vector<std::string> savedTrace;
+                    savedTrace.reserve(ctx.frameCount);
+                    for (size_t fi = ctx.frameCount; fi > 0; --fi) {
+                        const CallFrame& f = ctx.frames[fi - 1];
+                        const size_t lIdx = (f.ip > 0) ? (f.ip - 1) : 0;
+                        const uint32_t ln = (lIdx < f.fn->lines.size()) ? f.fn->lines[lIdx] : 0;
+                        savedTrace.push_back(f.fn->name + " (line " + std::to_string(ln) + ")");
+                    }
+                    const std::string throwFnName = frame->fn->name;
+                    const size_t throwLIdx = (frame->ip > 0) ? (frame->ip - 1) : 0;
+                    const uint32_t throwLine = (throwLIdx < frame->fn->lines.size()) ? frame->fn->lines[throwLIdx] : 0;
+                    if (!dispatchException(hostEx)) {
+                        std::string exName = "UnhandledException";
+                        if (hostEx->classIdx < module.classes.size()) {
+                            exName = module.classes[hostEx->classIdx].name;
+                        }
+                        return failUnhandled("Unhandled exception: " + exName, std::move(savedTrace), throwFnName, throwLine, hostEx);
+                    }
+                } else {
+                    return fail(hostErr.empty() ? "Runtime host call failed" : std::move(hostErr));
+                }
             }
         }
     }
@@ -954,7 +1192,7 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
     DISPATCH();
 
     CASE_OP(CALL_VIRTUAL) {
-        if (frameCount_ >= kMaxCallDepth) return fail("StackOverflowError");
+        if (ctx.frameCount >= kMaxCallDepth) return fail("StackOverflowError");
         const uint8_t callBaseOff = decodeA(inst);
         const uint16_t vslot = decodeBx(inst);
         ObjectHeader* obj = asObjPtr(regs[callBaseOff]);
@@ -966,18 +1204,18 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
         }
         const FunctionChunk* callee = &module.functions[vt[vslot]];
         const uint32_t newBase = frame->base + callBaseOff;
-        if (newBase + callee->maxRegs >= stack_.size()) return fail("RegisterStackOverflowError");
+        if (newBase + callee->maxRegs >= ctx.stack.size()) return fail("RegisterStackOverflowError");
         if (callee->maxRegs > callee->paramSlots &&
             (!callee->refRegSlots.empty() || !callee->unionRegSlots.empty())) {
-            std::memset(stack_.data() + newBase + callee->paramSlots, 0,
+            std::memset(ctx.stack.data() + newBase + callee->paramSlots, 0,
                         static_cast<size_t>(callee->maxRegs - callee->paramSlots) * sizeof(uint64_t));
         }
         frame->ip = static_cast<size_t>(ip - code);
-        frames_[frameCount_++] = CallFrame{.fn = callee, .base = newBase, .ip = 0, .arenaBaseDepth = heap_.arenaDepth()};
-        frame = &frames_[frameCount_ - 1];
+        ctx.frames[ctx.frameCount++] = CallFrame{.fn = callee, .base = newBase, .ip = 0, .arenaBaseDepth = heap_.arenaDepth(&ctx.arena)};
+        frame = &ctx.frames[ctx.frameCount - 1];
         code = frame->fn->code.data();
         ip = code;
-        regs = stack_.data() + frame->base;
+        regs = ctx.stack.data() + frame->base;
     }
     DISPATCH();
 
@@ -1035,12 +1273,12 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
 
     CASE_OP(ARENA_ENTER) {
         const int64_t bytes = asI64(regs[decodeA(inst)]);
-        heap_.enterArena(bytes > 0 ? static_cast<size_t>(bytes) : 64u);
+        heap_.enterArena(bytes > 0 ? static_cast<size_t>(bytes) : 64u, &ctx.arena);
         DISPATCH();
     }
 
     CASE_OP(ARENA_EXIT) {
-        heap_.exitArena(module);
+        heap_.exitArena(module, &ctx.arena);
         DISPATCH();
     }
 
@@ -1070,9 +1308,9 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
         ObjectHeader* exObj = asObjPtr(regs[exReg]);
         regs[exReg] = 0; // transfer ownership to exception dispatch so thrower's unwind won't free it
         std::vector<std::string> savedTrace;
-        savedTrace.reserve(frameCount_);
-        for (size_t fi = frameCount_; fi > 0; --fi) {
-            const CallFrame& f = frames_[fi - 1];
+        savedTrace.reserve(ctx.frameCount);
+        for (size_t fi = ctx.frameCount; fi > 0; --fi) {
+            const CallFrame& f = ctx.frames[fi - 1];
             const size_t lIdx = (f.ip > 0) ? (f.ip - 1) : 0;
             const uint32_t ln = (lIdx < f.fn->lines.size()) ? f.fn->lines[lIdx] : 0;
             savedTrace.push_back(f.fn->name + " (line " + std::to_string(ln) + ")");
@@ -1085,7 +1323,7 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
             if (exObj && exObj->classIdx < module.classes.size()) {
                 exName = module.classes[exObj->classIdx].name;
             }
-            return failUnhandled("Unhandled exception: " + exName, std::move(savedTrace), throwFnName, throwLine);
+            return failUnhandled("Unhandled exception: " + exName, std::move(savedTrace), throwFnName, throwLine, exObj);
         }
     }
     DISPATCH();
@@ -1093,9 +1331,9 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
     CASE_OP(RETHROW) {
         syncIp();
         std::vector<std::string> savedTrace;
-        savedTrace.reserve(frameCount_);
-        for (size_t fi = frameCount_; fi > 0; --fi) {
-            const CallFrame& f = frames_[fi - 1];
+        savedTrace.reserve(ctx.frameCount);
+        for (size_t fi = ctx.frameCount; fi > 0; --fi) {
+            const CallFrame& f = ctx.frames[fi - 1];
             const size_t lIdx = (f.ip > 0) ? (f.ip - 1) : 0;
             const uint32_t ln = (lIdx < f.fn->lines.size()) ? f.fn->lines[lIdx] : 0;
             savedTrace.push_back(f.fn->name + " (line " + std::to_string(ln) + ")");
@@ -1103,12 +1341,12 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
         const std::string throwFnName = frame->fn->name;
         const size_t throwLIdx = (frame->ip > 0) ? (frame->ip - 1) : 0;
         const uint32_t throwLine = (throwLIdx < frame->fn->lines.size()) ? frame->fn->lines[throwLIdx] : 0;
-        if (!dispatchException(activeException)) {
+        if (!dispatchException(ctx.activeException)) {
             std::string exName = "UnhandledException";
-            if (activeException && activeException->classIdx < module.classes.size()) {
-                exName = module.classes[activeException->classIdx].name;
+            if (ctx.activeException && ctx.activeException->classIdx < module.classes.size()) {
+                exName = module.classes[ctx.activeException->classIdx].name;
             }
-            return failUnhandled("Unhandled exception: " + exName, std::move(savedTrace), throwFnName, throwLine);
+            return failUnhandled("Unhandled exception: " + exName, std::move(savedTrace), throwFnName, throwLine, ctx.activeException);
         }
     }
     DISPATCH();
@@ -1118,9 +1356,9 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
         if (exObj) {
             syncIp();
             std::vector<std::string> savedTrace;
-            savedTrace.reserve(frameCount_);
-            for (size_t fi = frameCount_; fi > 0; --fi) {
-                const CallFrame& f = frames_[fi - 1];
+            savedTrace.reserve(ctx.frameCount);
+            for (size_t fi = ctx.frameCount; fi > 0; --fi) {
+                const CallFrame& f = ctx.frames[fi - 1];
                 const size_t lIdx = (f.ip > 0) ? (f.ip - 1) : 0;
                 const uint32_t ln = (lIdx < f.fn->lines.size()) ? f.fn->lines[lIdx] : 0;
                 savedTrace.push_back(f.fn->name + " (line " + std::to_string(ln) + ")");
@@ -1133,7 +1371,7 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
                 if (exObj->classIdx < module.classes.size()) {
                     exName = module.classes[exObj->classIdx].name;
                 }
-                return failUnhandled("Unhandled exception from Exceptional<T>: " + exName, std::move(savedTrace), throwFnName, throwLine);
+                return failUnhandled("Unhandled exception from Exceptional<T>: " + exName, std::move(savedTrace), throwFnName, throwLine, exObj);
             }
         }
     }
@@ -1210,9 +1448,12 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
 }
 
 bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
+                                           ExecContext& ctx,
                                            uint16_t hostId,
                                            uint64_t* baseRegs,
-                                           std::string& outError) {
+                                           std::string& outError,
+                                           ObjectHeader** outException) {
+    (void)ctx;
     using ir::HostFuncId;
 
     constexpr uint64_t kTagMask = 0xFFFF000000000000ULL;
@@ -1789,6 +2030,728 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
         case HostFuncId::ParamIsLink:     storeBool(rp && rp->isLink); return true;
         case HostFuncId::ParamIsProvided: storeBool(rp && rp->isProvided); return true;
         case HostFuncId::ParamHasDefault: storeBool(rp && rp->hasDefault); return true;
+
+        // ==================== Stage 6.2 Concurrency ====================
+        case HostFuncId::OnceLockEnter: {
+            const uint16_t slot = static_cast<uint16_t>(baseRegs[0]);
+            std::unique_lock<std::mutex> lk(rt_->onceMutex);
+            auto& entry = rt_->onceLocks[slot];
+            if (!entry) entry = std::make_unique<ConcurrencyRuntime::OnceLockEntry>();
+            auto* ptr = entry.get();
+            ptr->cv.wait(lk, [&] { return !ptr->locked; });
+            ptr->locked = true;
+            return true;
+        }
+        case HostFuncId::OnceLockExit: {
+            const uint16_t slot = static_cast<uint16_t>(baseRegs[0]);
+            std::lock_guard<std::mutex> lk(rt_->onceMutex);
+            if (auto it = rt_->onceLocks.find(slot); it != rt_->onceLocks.end() && it->second) {
+                it->second->locked = false;
+                it->second->cv.notify_one();
+            }
+            return true;
+        }
+
+        // AtomicInt
+        case HostFuncId::AtomicIntNew: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in AtomicInt"; return false; }
+            std::atomic_ref<int64_t>(*reinterpret_cast<int64_t*>(heap_.objectSlots(obj)))
+                .store(asI64(baseRegs[1]), std::memory_order_release);
+            return true;
+        }
+        case HostFuncId::AtomicIntGet: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in AtomicInt.get"; return false; }
+            baseRegs[0] = fromI64(
+                std::atomic_ref<int64_t>(*reinterpret_cast<int64_t*>(heap_.objectSlots(obj)))
+                    .load(std::memory_order_seq_cst));
+            return true;
+        }
+        case HostFuncId::AtomicIntSet: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in AtomicInt.set"; return false; }
+            std::atomic_ref<int64_t>(*reinterpret_cast<int64_t*>(heap_.objectSlots(obj)))
+                .store(asI64(baseRegs[1]), std::memory_order_seq_cst);
+            return true;
+        }
+        case HostFuncId::AtomicIntAdd: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in AtomicInt.add"; return false; }
+            const int64_t d = asI64(baseRegs[1]);
+            const int64_t prev = std::atomic_ref<int64_t>(*reinterpret_cast<int64_t*>(heap_.objectSlots(obj)))
+                .fetch_add(d, std::memory_order_seq_cst);
+            baseRegs[0] = fromI64(prev + d);
+            return true;
+        }
+        case HostFuncId::AtomicIntSub: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in AtomicInt.sub"; return false; }
+            const int64_t d = asI64(baseRegs[1]);
+            const int64_t prev = std::atomic_ref<int64_t>(*reinterpret_cast<int64_t*>(heap_.objectSlots(obj)))
+                .fetch_sub(d, std::memory_order_seq_cst);
+            baseRegs[0] = fromI64(prev - d);
+            return true;
+        }
+        case HostFuncId::AtomicIntCas: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in AtomicInt.compareAndSet"; return false; }
+            int64_t exp = asI64(baseRegs[1]);
+            const bool ok = std::atomic_ref<int64_t>(*reinterpret_cast<int64_t*>(heap_.objectSlots(obj)))
+                .compare_exchange_strong(exp, asI64(baseRegs[2]), std::memory_order_seq_cst);
+            baseRegs[0] = ok ? 1u : 0u;
+            return true;
+        }
+
+        // AtomicBool
+        case HostFuncId::AtomicBoolNew: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in AtomicBool"; return false; }
+            std::atomic_ref<uint64_t>(heap_.objectSlots(obj)[0])
+                .store(baseRegs[1] != 0 ? 1u : 0u, std::memory_order_release);
+            return true;
+        }
+        case HostFuncId::AtomicBoolGet: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in AtomicBool.get"; return false; }
+            baseRegs[0] = std::atomic_ref<uint64_t>(heap_.objectSlots(obj)[0])
+                .load(std::memory_order_seq_cst) != 0 ? 1u : 0u;
+            return true;
+        }
+        case HostFuncId::AtomicBoolSet: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in AtomicBool.set"; return false; }
+            std::atomic_ref<uint64_t>(heap_.objectSlots(obj)[0])
+                .store(baseRegs[1] != 0 ? 1u : 0u, std::memory_order_seq_cst);
+            return true;
+        }
+        case HostFuncId::AtomicBoolCas: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in AtomicBool.compareAndSet"; return false; }
+            uint64_t exp = (baseRegs[1] != 0) ? 1u : 0u;
+            const bool ok = std::atomic_ref<uint64_t>(heap_.objectSlots(obj)[0])
+                .compare_exchange_strong(exp, baseRegs[2] != 0 ? 1u : 0u, std::memory_order_seq_cst);
+            baseRegs[0] = ok ? 1u : 0u;
+            return true;
+        }
+
+        // Shared<T>
+        case HostFuncId::SharedNew: {
+            auto sb = std::make_shared<ConcurrencyRuntime::SharedBox>();
+            sb->elemKind = static_cast<uint8_t>(baseRegs[0]);
+            sb->elemSlots = static_cast<uint8_t>(baseRegs[1]);
+            sb->data.resize(sb->elemSlots, 0u);
+            if (sb->elemKind == 1 && sb->elemSlots >= ir::kStringSlots) {
+                const StringFrame sf = StringFrame::loadFromSlots(baseRegs + 2);
+                StringFrame::storeToSlots(sb->data.data(), sf.clone());
+            } else {
+                std::memcpy(sb->data.data(), baseRegs + 2, static_cast<size_t>(sb->elemSlots) * sizeof(uint64_t));
+            }
+            std::lock_guard<std::mutex> lk(rt_->regMutex);
+            const uint64_t id = rt_->nextHandle++;
+            rt_->shareds.emplace(id, std::move(sb));
+            baseRegs[0] = id;
+            return true;
+        }
+        case HostFuncId::SharedClone:
+        case HostFuncId::SharedRetain: {
+            const uint64_t id = baseRegs[0];
+            std::shared_ptr<ConcurrencyRuntime::SharedBox> sb;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->shareds.find(id); it != rt_->shareds.end()) sb = it->second;
+            }
+            if (!sb) { outError = "NullPointerException in Shared<T>"; return false; }
+            sb->refCount.fetch_add(1u, std::memory_order_relaxed);
+            baseRegs[0] = id;
+            return true;
+        }
+        case HostFuncId::SharedGet: {
+            const uint64_t id = baseRegs[0];
+            std::shared_ptr<ConcurrencyRuntime::SharedBox> sb;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->shareds.find(id); it != rt_->shareds.end()) sb = it->second;
+            }
+            if (!sb) { outError = "NullPointerException in Shared<T>.get"; return false; }
+            if (sb->elemKind == 1 && sb->elemSlots >= ir::kStringSlots) {
+                const StringFrame sf = StringFrame::loadFromSlots(sb->data.data());
+                StringFrame::storeToSlots(baseRegs, sf.clone());
+            } else {
+                std::memcpy(baseRegs, sb->data.data(), static_cast<size_t>(sb->elemSlots) * sizeof(uint64_t));
+            }
+            return true;
+        }
+        case HostFuncId::SharedRefCount: {
+            const uint64_t id = baseRegs[0];
+            std::shared_ptr<ConcurrencyRuntime::SharedBox> sb;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->shareds.find(id); it != rt_->shareds.end()) sb = it->second;
+            }
+            baseRegs[0] = sb ? static_cast<uint64_t>(sb->refCount.load(std::memory_order_acquire)) : 0u;
+            return true;
+        }
+        case HostFuncId::SharedFree: {
+            const uint64_t id = baseRegs[0];
+            if (id == 0) return true;
+            std::shared_ptr<ConcurrencyRuntime::SharedBox> sb;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->shareds.find(id); it != rt_->shareds.end()) {
+                    sb = it->second;
+                    if (sb->refCount.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+                        rt_->shareds.erase(it);
+                    } else {
+                        sb.reset();
+                    }
+                }
+            }
+            if (sb) {
+                ConcurrencyRuntime::destroyBoxPayload(sb->elemKind, sb->elemSlots, sb->data, heap_, module);
+            }
+            baseRegs[0] = 0;
+            return true;
+        }
+
+        // Channel<T>
+        case HostFuncId::ChannelNew: {
+            auto cb = std::make_shared<ConcurrencyRuntime::ChannelBox>();
+            cb->elemKind = static_cast<uint8_t>(baseRegs[0]);
+            cb->elemSlots = static_cast<uint8_t>(baseRegs[1]);
+            std::lock_guard<std::mutex> lk(rt_->regMutex);
+            const uint64_t id = rt_->nextHandle++;
+            rt_->channels.emplace(id, std::move(cb));
+            baseRegs[0] = id;
+            return true;
+        }
+        case HostFuncId::ChannelSend: {
+            const uint64_t id = baseRegs[0];
+            std::shared_ptr<ConcurrencyRuntime::ChannelBox> cb;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->channels.find(id); it != rt_->channels.end()) cb = it->second;
+            }
+            if (!cb) { outError = "NullPointerException in Channel.send"; return false; }
+            std::vector<uint64_t> item(cb->elemSlots, 0u);
+            if (cb->elemKind == 1 && cb->elemSlots >= ir::kStringSlots) {
+                const StringFrame sf = StringFrame::loadFromSlots(baseRegs + 1);
+                StringFrame::storeToSlots(item.data(), sf.clone());
+            } else {
+                std::memcpy(item.data(), baseRegs + 1, static_cast<size_t>(cb->elemSlots) * sizeof(uint64_t));
+            }
+            {
+                std::lock_guard<std::mutex> clk(cb->mtx);
+                if (cb->closed) {
+                    ConcurrencyRuntime::destroyBoxPayload(cb->elemKind, cb->elemSlots, item, heap_, module);
+                    outError = "ChannelClosedException: cannot send to closed channel";
+                    return false;
+                }
+                cb->queue.push_back(std::move(item));
+            }
+            cb->cv.notify_one();
+            return true;
+        }
+        case HostFuncId::ChannelReceive: {
+            const uint64_t id = baseRegs[0];
+            const uint16_t exClsIdx = static_cast<uint16_t>(baseRegs[1]);
+            std::shared_ptr<ConcurrencyRuntime::ChannelBox> cb;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->channels.find(id); it != rt_->channels.end()) cb = it->second;
+            }
+            if (!cb) { outError = "NullPointerException in Channel.receive"; return false; }
+            std::unique_lock<std::mutex> clk(cb->mtx);
+            cb->cv.wait(clk, [&] { return !cb->queue.empty() || cb->closed; });
+            if (!cb->queue.empty()) {
+                auto item = std::move(cb->queue.front());
+                cb->queue.pop_front();
+                clk.unlock();
+                std::memcpy(baseRegs, item.data(), static_cast<size_t>(cb->elemSlots) * sizeof(uint64_t));
+                return true;
+            }
+            clk.unlock();
+            if (outException && exClsIdx != 0xFFFFu && exClsIdx < module.classes.size()) {
+                ObjectHeader* exObj = heap_.allocObject(
+                    exClsIdx, module.classes[exClsIdx].totalSlots,
+                    ctx.isWorker ? HeapColor::Owned : HeapColor::Safe, &module);
+                if (exObj && !module.classes[exClsIdx].stringFieldOffsets.empty()) {
+                    const uint16_t msgOff = module.classes[exClsIdx].stringFieldOffsets[0];
+                    StringFrame::storeToSlots(heap_.objectSlots(exObj) + msgOff,
+                                              StringFrame::makeFromView("ChannelClosedException"));
+                }
+                *outException = exObj;
+            }
+            outError = "ChannelClosedException";
+            return false;
+        }
+        case HostFuncId::ChannelTryReceive: {
+            const uint64_t id = baseRegs[0];
+            std::shared_ptr<ConcurrencyRuntime::ChannelBox> cb;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->channels.find(id); it != rt_->channels.end()) cb = it->second;
+            }
+            if (!cb) { outError = "NullPointerException in Channel.tryReceive"; return false; }
+            std::lock_guard<std::mutex> clk(cb->mtx);
+            if (!cb->queue.empty()) {
+                auto item = std::move(cb->queue.front());
+                cb->queue.pop_front();
+                std::memcpy(baseRegs, item.data(), static_cast<size_t>(cb->elemSlots) * sizeof(uint64_t));
+            } else {
+                std::memset(baseRegs, 0, static_cast<size_t>(cb->elemSlots) * sizeof(uint64_t));
+            }
+            return true;
+        }
+        case HostFuncId::ChannelClose: {
+            const uint64_t id = baseRegs[0];
+            std::shared_ptr<ConcurrencyRuntime::ChannelBox> cb;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->channels.find(id); it != rt_->channels.end()) cb = it->second;
+            }
+            if (!cb) { outError = "NullPointerException in Channel.close"; return false; }
+            {
+                std::lock_guard<std::mutex> clk(cb->mtx);
+                cb->closed = true;
+            }
+            cb->cv.notify_all();
+            return true;
+        }
+        case HostFuncId::ChannelIsClosed: {
+            const uint64_t id = baseRegs[0];
+            std::shared_ptr<ConcurrencyRuntime::ChannelBox> cb;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->channels.find(id); it != rt_->channels.end()) cb = it->second;
+            }
+            if (!cb) { baseRegs[0] = 1u; return true; }
+            std::lock_guard<std::mutex> clk(cb->mtx);
+            baseRegs[0] = cb->closed ? 1u : 0u;
+            return true;
+        }
+        case HostFuncId::ChannelSize: {
+            const uint64_t id = baseRegs[0];
+            std::shared_ptr<ConcurrencyRuntime::ChannelBox> cb;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->channels.find(id); it != rt_->channels.end()) cb = it->second;
+            }
+            if (!cb) { baseRegs[0] = 0u; return true; }
+            std::lock_guard<std::mutex> clk(cb->mtx);
+            baseRegs[0] = static_cast<uint64_t>(cb->queue.size());
+            return true;
+        }
+        case HostFuncId::ChannelRetain: {
+            const uint64_t id = baseRegs[0];
+            std::shared_ptr<ConcurrencyRuntime::ChannelBox> cb;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->channels.find(id); it != rt_->channels.end()) cb = it->second;
+            }
+            if (cb) cb->refCount.fetch_add(1u, std::memory_order_relaxed);
+            return true;
+        }
+        case HostFuncId::ChannelFree: {
+            const uint64_t id = baseRegs[0];
+            if (id == 0) return true;
+            std::shared_ptr<ConcurrencyRuntime::ChannelBox> cb;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->channels.find(id); it != rt_->channels.end()) {
+                    cb = it->second;
+                    if (cb->refCount.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+                        rt_->channels.erase(it);
+                    } else {
+                        cb.reset();
+                    }
+                }
+            }
+            if (cb) {
+                std::lock_guard<std::mutex> clk(cb->mtx);
+                while (!cb->queue.empty()) {
+                    ConcurrencyRuntime::destroyBoxPayload(cb->elemKind, cb->elemSlots, cb->queue.front(), heap_, module);
+                    cb->queue.pop_front();
+                }
+            }
+            baseRegs[0] = 0;
+            return true;
+        }
+
+        // Thread
+        case HostFuncId::ThreadStart: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            const uint16_t runVslot = static_cast<uint16_t>(baseRegs[1]);
+            if (!obj) { outError = "NullPointerException in Thread.start"; return false; }
+            if (obj->classIdx >= module.classes.size()) { outError = "InvalidClassIndexError in Thread.start"; return false; }
+            const auto& vt = module.classes[obj->classIdx].vtable;
+            if (runVslot >= vt.size() || vt[runVslot] == 0xFFFFu || vt[runVslot] >= module.functions.size()) {
+                outError = "AbstractMethodError: Thread.run not implemented";
+                return false;
+            }
+            const uint16_t fnIdx = vt[runVslot];
+            std::shared_ptr<ConcurrencyRuntime::ThreadBox> tb;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                auto& slot = rt_->threads[obj];
+                if (!slot) slot = std::make_shared<ConcurrencyRuntime::ThreadBox>();
+                tb = slot;
+            }
+            if (tb->started.exchange(true, std::memory_order_acq_rel)) {
+                outError = "IllegalStateException: Thread already started";
+                return false;
+            }
+            tb->running.store(true, std::memory_order_release);
+            heap_.setMultithreaded(true);
+            tb->worker = std::thread([this, &module, fnIdx, obj, tb]() {
+                ExecContext wCtx;
+                wCtx.isWorker = true;
+                wCtx.stack.assign(kWorkerStackSlots, 0u);
+                wCtx.stack[0] = fromObjPtr(obj);
+                wCtx.frames[wCtx.frameCount++] = CallFrame{
+                    .fn = &module.functions[fnIdx], .base = 0, .ip = 0, .arenaBaseDepth = 0
+                };
+                (void)runLoop<false>(module, wCtx, nullptr, activeOutput_);
+                tb->workerEx = wCtx.thrownExceptionObj;
+                tb->workerError = std::move(wCtx.error);
+                tb->running.store(false, std::memory_order_release);
+            });
+            return true;
+        }
+        case HostFuncId::ThreadSpawnNoGc: {
+            ObjectHeader* actionObj = asObjPtr(baseRegs[0]);
+            const uint16_t actionRunVslot = static_cast<uint16_t>(baseRegs[1]);
+            const bool ownsAction = (baseRegs[2] != 0);
+            const uint16_t threadClsIdx = static_cast<uint16_t>(baseRegs[3]);
+            if (!actionObj) { outError = "NullPointerException in Thread.spawnNoGc"; return false; }
+            if (actionObj->classIdx >= module.classes.size()) { outError = "InvalidClassIndexError in Thread.spawnNoGc"; return false; }
+            const auto& vt = module.classes[actionObj->classIdx].vtable;
+            if (actionRunVslot >= vt.size() || vt[actionRunVslot] == 0xFFFFu || vt[actionRunVslot] >= module.functions.size()) {
+                outError = "AbstractMethodError: Action.run not implemented";
+                return false;
+            }
+            if (threadClsIdx >= module.classes.size()) { outError = "Invalid Thread class index"; return false; }
+            const uint16_t fnIdx = vt[actionRunVslot];
+            heap_.setMultithreaded(true);
+            ObjectHeader* threadObj = heap_.allocObject(threadClsIdx, module.classes[threadClsIdx].totalSlots, HeapColor::Owned, &module);
+            if (!threadObj) { outError = "OutOfMemoryError in Thread.spawnNoGc"; return false; }
+            auto tb = std::make_shared<ConcurrencyRuntime::ThreadBox>();
+            tb->actionObj = actionObj;
+            tb->ownsAction = ownsAction;
+            tb->started.store(true, std::memory_order_release);
+            tb->running.store(true, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                rt_->threads.emplace(threadObj, tb);
+            }
+            tb->worker = std::thread([this, &module, fnIdx, actionObj, tb]() {
+                ExecContext wCtx;
+                wCtx.isWorker = true;
+                wCtx.stack.assign(kWorkerStackSlots, 0u);
+                wCtx.stack[0] = fromObjPtr(actionObj);
+                wCtx.frames[wCtx.frameCount++] = CallFrame{
+                    .fn = &module.functions[fnIdx], .base = 0, .ip = 0, .arenaBaseDepth = 0
+                };
+                (void)runLoop<false>(module, wCtx, nullptr, activeOutput_);
+                tb->workerEx = wCtx.thrownExceptionObj;
+                tb->workerError = std::move(wCtx.error);
+                tb->running.store(false, std::memory_order_release);
+            });
+            baseRegs[0] = fromObjPtr(threadObj);
+            return true;
+        }
+        case HostFuncId::ThreadJoin: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) return true;
+            std::shared_ptr<ConcurrencyRuntime::ThreadBox> tb;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->threads.find(obj); it != rt_->threads.end()) tb = it->second;
+            }
+            if (!tb) return true;
+            std::lock_guard<std::mutex> jlk(tb->joinMtx);
+            if (tb->worker.joinable()) tb->worker.join();
+            tb->joined = true;
+            return true;
+        }
+        case HostFuncId::ThreadIsRunning: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { baseRegs[0] = 0; return true; }
+            std::shared_ptr<ConcurrencyRuntime::ThreadBox> tb;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->threads.find(obj); it != rt_->threads.end()) tb = it->second;
+            }
+            baseRegs[0] = (tb && tb->running.load(std::memory_order_acquire)) ? 1u : 0u;
+            return true;
+        }
+        case HostFuncId::ThreadYield:
+            std::this_thread::yield();
+            return true;
+        case HostFuncId::ThreadSleep: {
+            const int64_t ms = asI64(baseRegs[1]);
+            if (ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+            return true;
+        }
+        case HostFuncId::ThreadFree: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) return true;
+            std::shared_ptr<ConcurrencyRuntime::ThreadBox> tb;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->threads.find(obj); it != rt_->threads.end()) {
+                    tb = std::move(it->second);
+                    rt_->threads.erase(it);
+                }
+            }
+            if (tb) {
+                {
+                    std::lock_guard<std::mutex> jlk(tb->joinMtx);
+                    if (tb->worker.joinable()) tb->worker.join();
+                    tb->joined = true;
+                }
+                if (tb->ownsAction && tb->actionObj &&
+                    tb->actionObj->color == static_cast<uint8_t>(HeapColor::Owned)) {
+                    (void)heap_.freeOwned(tb->actionObj, module);
+                    tb->actionObj = nullptr;
+                }
+                if (tb->workerEx && tb->workerEx->color == static_cast<uint8_t>(HeapColor::Owned)) {
+                    (void)heap_.freeOwned(tb->workerEx, module);
+                    tb->workerEx = nullptr;
+                }
+            }
+            return true;
+        }
+
+        // Tasks.scope & TaskScope.spawn
+        case HostFuncId::TasksScopeRun: {
+            ObjectHeader* actionObj = asObjPtr(baseRegs[1]);
+            const uint16_t runVslot = static_cast<uint16_t>(baseRegs[2]);
+            if (!actionObj) { outError = "NullPointerException in Tasks.scope"; return false; }
+            if (actionObj->classIdx >= module.classes.size()) { outError = "InvalidClassIndexError in Tasks.scope"; return false; }
+            const auto& vt = module.classes[actionObj->classIdx].vtable;
+            if (runVslot >= vt.size() || vt[runVslot] == 0xFFFFu || vt[runVslot] >= module.functions.size()) {
+                outError = "AbstractMethodError: TaskScopeAction.run not implemented";
+                return false;
+            }
+            const uint16_t fnIdx = vt[runVslot];
+            ConcurrencyRuntime::TaskScopeBox scopeBox;
+
+            ExecContext sCtx;
+            sCtx.isWorker = true;
+            sCtx.stack.assign(kWorkerStackSlots, 0u);
+            sCtx.stack[0] = fromObjPtr(actionObj);
+            sCtx.stack[1] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&scopeBox));
+            sCtx.frames[sCtx.frameCount++] = CallFrame{
+                .fn = &module.functions[fnIdx], .base = 0, .ip = 0, .arenaBaseDepth = 0
+            };
+            const bool scopeOk = runLoop<false>(module, sCtx, nullptr, activeOutput_);
+
+            for (auto& w : scopeBox.workers) {
+                if (w.joinable()) w.join();
+            }
+            for (const auto& [aObj, owns] : scopeBox.ownedActions) {
+                if (owns && aObj && aObj->color == static_cast<uint8_t>(HeapColor::Owned)) {
+                    (void)heap_.freeOwned(aObj, module);
+                }
+            }
+            if (!scopeOk) {
+                if (sCtx.thrownExceptionObj) {
+                    if (outException) *outException = sCtx.thrownExceptionObj;
+                    outError = std::move(sCtx.error);
+                    if (scopeBox.firstEx && scopeBox.firstEx->color == static_cast<uint8_t>(HeapColor::Owned)) {
+                        (void)heap_.freeOwned(scopeBox.firstEx, module);
+                    }
+                    return false;
+                }
+                outError = std::move(sCtx.error);
+                return false;
+            }
+            if (scopeBox.firstEx) {
+                if (outException) *outException = scopeBox.firstEx;
+                outError = std::move(scopeBox.firstError);
+                return false;
+            }
+            if (!scopeBox.firstError.empty()) {
+                outError = std::move(scopeBox.firstError);
+                return false;
+            }
+            return true;
+        }
+        case HostFuncId::TaskScopeSpawn: {
+            auto* scopeBox = reinterpret_cast<ConcurrencyRuntime::TaskScopeBox*>(static_cast<uintptr_t>(baseRegs[0]));
+            ObjectHeader* actionObj = asObjPtr(baseRegs[1]);
+            const uint16_t runVslot = static_cast<uint16_t>(baseRegs[2]);
+            const bool ownsAction = (baseRegs[3] != 0);
+            if (!scopeBox || !actionObj) { outError = "NullPointerException in TaskScope.spawn"; return false; }
+            if (actionObj->classIdx >= module.classes.size()) { outError = "InvalidClassIndexError in TaskScope.spawn"; return false; }
+            const auto& vt = module.classes[actionObj->classIdx].vtable;
+            if (runVslot >= vt.size() || vt[runVslot] == 0xFFFFu || vt[runVslot] >= module.functions.size()) {
+                outError = "AbstractMethodError: Action.run not implemented";
+                return false;
+            }
+            const uint16_t fnIdx = vt[runVslot];
+            heap_.setMultithreaded(true);
+            std::lock_guard<std::mutex> slk(scopeBox->mtx);
+            scopeBox->ownedActions.emplace_back(actionObj, ownsAction);
+            scopeBox->workers.emplace_back([this, &module, fnIdx, actionObj, scopeBox]() {
+                ExecContext wCtx;
+                wCtx.isWorker = true;
+                wCtx.stack.assign(kWorkerStackSlots, 0u);
+                wCtx.stack[0] = fromObjPtr(actionObj);
+                wCtx.frames[wCtx.frameCount++] = CallFrame{
+                    .fn = &module.functions[fnIdx], .base = 0, .ip = 0, .arenaBaseDepth = 0
+                };
+                if (!runLoop<false>(module, wCtx, nullptr, activeOutput_)) {
+                    std::lock_guard<std::mutex> elk(scopeBox->mtx);
+                    if (scopeBox->firstError.empty() && !scopeBox->firstEx) {
+                        scopeBox->firstEx = wCtx.thrownExceptionObj;
+                        scopeBox->firstError = std::move(wCtx.error);
+                    } else if (wCtx.thrownExceptionObj &&
+                               wCtx.thrownExceptionObj->color == static_cast<uint8_t>(HeapColor::Owned)) {
+                        (void)heap_.freeOwned(wCtx.thrownExceptionObj, module);
+                    }
+                }
+            });
+            return true;
+        }
+
+        // async / Incoming<T> / wait
+        case HostFuncId::AsyncSpawn: {
+            const uint16_t fnOrSlot = static_cast<uint16_t>(baseRegs[0]);
+            const bool isVirtual = (baseRegs[1] != 0);
+            const uint8_t elemKind = static_cast<uint8_t>(baseRegs[2]);
+            const uint8_t elemSlots = static_cast<uint8_t>(baseRegs[3]);
+            const uint8_t paramSlots = static_cast<uint8_t>(baseRegs[4]);
+            uint16_t fnIdx = fnOrSlot;
+            if (isVirtual) {
+                ObjectHeader* obj = (paramSlots > 0) ? asObjPtr(baseRegs[5]) : nullptr;
+                if (!obj) { outError = "NullPointerException in async call"; return false; }
+                if (obj->classIdx >= module.classes.size()) { outError = "InvalidClassIndexError in async call"; return false; }
+                const auto& vt = module.classes[obj->classIdx].vtable;
+                if (fnOrSlot >= vt.size() || vt[fnOrSlot] == 0xFFFFu || vt[fnOrSlot] >= module.functions.size()) {
+                    outError = "AbstractMethodError in async call";
+                    return false;
+                }
+                fnIdx = vt[fnOrSlot];
+            }
+            if (fnIdx >= module.functions.size()) { outError = "Invalid async function index"; return false; }
+            std::vector<uint64_t> initArgs(baseRegs + 5, baseRegs + 5 + paramSlots);
+            auto ib = std::make_shared<ConcurrencyRuntime::IncomingBox>();
+            ib->elemKind = elemKind;
+            ib->elemSlots = elemSlots;
+            heap_.setMultithreaded(true);
+            uint64_t id = 0;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                id = rt_->nextHandle++;
+                rt_->incomings.emplace(id, ib);
+            }
+            ib->worker = std::thread([this, &module, fnIdx, initArgs = std::move(initArgs), ib]() {
+                ExecContext wCtx;
+                wCtx.isWorker = true;
+                wCtx.stack.assign(kWorkerStackSlots, 0u);
+                const size_t copyCount = std::min(initArgs.size(), wCtx.stack.size());
+                if (copyCount > 0) {
+                    std::memcpy(wCtx.stack.data(), initArgs.data(), copyCount * sizeof(uint64_t));
+                }
+                wCtx.frames[wCtx.frameCount++] = CallFrame{
+                    .fn = &module.functions[fnIdx], .base = 0, .ip = 0, .arenaBaseDepth = 0
+                };
+                if (runLoop<false>(module, wCtx, nullptr, activeOutput_)) {
+                    ib->resultSlots = std::move(wCtx.returnSlots);
+                } else {
+                    ib->thrownEx = wCtx.thrownExceptionObj;
+                    ib->error = std::move(wCtx.error);
+                }
+                ib->ready.store(true, std::memory_order_release);
+            });
+            baseRegs[0] = id;
+            return true;
+        }
+        case HostFuncId::IncomingWait: {
+            const uint64_t id = baseRegs[0];
+            std::shared_ptr<ConcurrencyRuntime::IncomingBox> ib;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->incomings.find(id); it != rt_->incomings.end()) ib = it->second;
+            }
+            if (!ib) { outError = "NullPointerException in wait"; return false; }
+            {
+                std::lock_guard<std::mutex> jlk(ib->joinMtx);
+                if (ib->worker.joinable()) ib->worker.join();
+                ib->joined = true;
+            }
+            if (ib->thrownEx) {
+                if (outException) {
+                    *outException = ib->thrownEx;
+                    ib->thrownEx = nullptr;
+                }
+                outError = std::move(ib->error);
+                return false;
+            }
+            if (!ib->error.empty()) {
+                outError = ib->error;
+                return false;
+            }
+            if (ib->elemKind == 1 && ib->resultSlots.size() >= ir::kStringSlots) {
+                const StringFrame sf = StringFrame::loadFromSlots(ib->resultSlots.data());
+                StringFrame::storeToSlots(baseRegs, sf.clone());
+            } else if (!ib->resultSlots.empty()) {
+                std::memcpy(baseRegs, ib->resultSlots.data(), ib->resultSlots.size() * sizeof(uint64_t));
+            }
+            return true;
+        }
+        case HostFuncId::IncomingIsReady: {
+            const uint64_t id = baseRegs[0];
+            std::shared_ptr<ConcurrencyRuntime::IncomingBox> ib;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->incomings.find(id); it != rt_->incomings.end()) ib = it->second;
+            }
+            baseRegs[0] = (ib && ib->ready.load(std::memory_order_acquire)) ? 1u : 0u;
+            return true;
+        }
+        case HostFuncId::IncomingRetain: {
+            const uint64_t id = baseRegs[0];
+            std::shared_ptr<ConcurrencyRuntime::IncomingBox> ib;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->incomings.find(id); it != rt_->incomings.end()) ib = it->second;
+            }
+            if (ib) ib->refCount.fetch_add(1u, std::memory_order_relaxed);
+            return true;
+        }
+        case HostFuncId::IncomingFree: {
+            const uint64_t id = baseRegs[0];
+            if (id == 0) return true;
+            std::shared_ptr<ConcurrencyRuntime::IncomingBox> ib;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->incomings.find(id); it != rt_->incomings.end()) {
+                    ib = it->second;
+                    if (ib->refCount.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+                        rt_->incomings.erase(it);
+                    } else {
+                        ib.reset();
+                    }
+                }
+            }
+            if (ib) {
+                {
+                    std::lock_guard<std::mutex> jlk(ib->joinMtx);
+                    if (ib->worker.joinable()) ib->worker.join();
+                    ib->joined = true;
+                }
+                ConcurrencyRuntime::destroyBoxPayload(ib->elemKind, ib->elemSlots, ib->resultSlots, heap_, module);
+                if (ib->thrownEx && ib->thrownEx->color == static_cast<uint8_t>(HeapColor::Owned)) {
+                    (void)heap_.freeOwned(ib->thrownEx, module);
+                    ib->thrownEx = nullptr;
+                }
+            }
+            baseRegs[0] = 0;
+            return true;
+        }
 
         default:
             outError = "Unsupported runtime host function ID: " + std::to_string(hostId);

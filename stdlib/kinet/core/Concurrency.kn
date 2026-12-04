@@ -1,0 +1,82 @@
+namespace kinet.core;
+
+*no-gc
+public class ChannelClosedException {
+    parent this public RuntimeException;
+
+    constructor {
+        -arg msg: string = "ChannelClosedException";
+        construct RuntimeException <- msg;
+    }
+}
+
+*no-gc
+public scoped class AtomicInt {
+    constructor {
+        -arg initial: int = 0;
+    }
+
+    get (int) { return 0; }
+    set { -arg value: int; }
+    add (int) { -arg delta: int = 1; return 0; }
+    sub (int) { -arg delta: int = 1; return 0; }
+    compareAndSet (bool) {
+        -arg expected: int;
+        -arg desired: int;
+        return false;
+    }
+    destructor {}
+}
+
+*no-gc
+public scoped class AtomicBool {
+    constructor {
+        -arg initial: bool = false;
+    }
+
+    get (bool) { return false; }
+    set { -arg value: bool; }
+    compareAndSet (bool) {
+        -arg expected: bool;
+        -arg desired: bool;
+        return false;
+    }
+    destructor {}
+}
+
+*no-gc
+public scoped class Thread {
+    constructor {}
+
+    embody run;
+    start {}
+    join {}
+    isRunning (bool) { return false; }
+
+    destructor {}
+
+    class-manage yield {}
+    class-manage sleep { -arg ms: int; }
+    class-manage spawnNoGc (Thread) {
+        -arg action: Action;
+    }
+}
+
+*no-gc
+public class TaskScope {
+    spawn { -arg action: Action; }
+}
+
+*no-gc
+public lambda-contract TaskScopeAction {
+    embody run {
+        -arg scope: TaskScope;
+    }
+}
+
+*no-gc
+public class Tasks {
+    class-manage scope {
+        -arg action: TaskScopeAction;
+    }
+}

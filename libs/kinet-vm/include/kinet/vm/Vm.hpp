@@ -5,9 +5,12 @@
 #include "kinet/vm/StringFrame.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <ostream>
 #include <string>
 #include <string_view>
@@ -44,11 +47,13 @@ struct VmResult {
 class VirtualMachine {
 public:
     static constexpr size_t kStackSlots = 65536;
+    static constexpr size_t kWorkerStackSlots = 16384;
     static constexpr size_t kMaxCallDepth = 1024;
 
     using HostCallHandler = std::function<bool(uint16_t hostId, uint64_t* baseRegs, VmHeap& heap, std::string& outError)>;
 
     VirtualMachine();
+    ~VirtualMachine();
 
     VirtualMachine(const VirtualMachine&) = delete;
     VirtualMachine& operator=(const VirtualMachine&) = delete;
@@ -65,6 +70,8 @@ public:
 
     static bool validateModule(const ir::BytecodeModule& module, std::string& outError);
 
+    struct ConcurrencyRuntime;
+
 private:
     struct CallFrame {
         const ir::FunctionChunk* fn = nullptr;
@@ -73,26 +80,54 @@ private:
         size_t arenaBaseDepth = 0;
     };
 
+    struct ExecContext {
+        std::vector<uint64_t> stack{};
+        std::array<CallFrame, kMaxCallDepth> frames{};
+        size_t frameCount = 0;
+        VmHeap::ArenaState arena{};
+        ObjectHeader* activeException = nullptr;
+        bool isWorker = false;
+        bool runningInit = false;
+        const ir::FunctionChunk* entryFn = nullptr;
+        bool ok = true;
+        std::string error{};
+        std::vector<uint64_t> returnSlots{};
+        std::vector<std::string> stackTrace{};
+        std::string throwFnName{};
+        uint32_t throwLine = 0;
+        uint64_t opCount = 0;
+        ObjectHeader* thrownExceptionObj = nullptr;
+    };
+
     template <bool DebugTrace>
     VmResult executeImpl(const ir::BytecodeModule& module,
                          std::string_view entryFunc,
                          const VmConfig& config);
 
+    template <bool DebugTrace>
+    bool runLoop(const ir::BytecodeModule& module,
+                 ExecContext& ctx,
+                 const VmConfig* config,
+                 std::vector<std::string>* outOutput);
+
     void scanGcRoots(const ir::BytecodeModule& module,
-                     const std::function<void(ObjectHeader*)>& markRoot,
-                     ObjectHeader* activeException) noexcept;
+                     const ExecContext& ctx,
+                     const std::function<void(ObjectHeader*)>& markRoot) noexcept;
     bool handleRuntimeHostCall(const ir::BytecodeModule& module,
+                               ExecContext& ctx,
                                uint16_t hostId,
                                uint64_t* baseRegs,
-                               std::string& outError);
+                               std::string& outError,
+                               ObjectHeader** outException = nullptr);
 
-    std::vector<uint64_t> stack_;
+    ExecContext mainCtx_{};
     std::vector<uint64_t> globals_;
-    std::array<CallFrame, kMaxCallDepth> frames_{};
-    size_t frameCount_ = 0;
     VmHeap heap_;
     HostCallHandler hostHandler_{};
     std::vector<ir::ReflectTypeEntry> dynReflectTypes_{};
+    std::unique_ptr<ConcurrencyRuntime> rt_{};
+    std::vector<std::string>* activeOutput_ = nullptr;
+    std::mutex outputMutex_{};
 };
 
 } // namespace kinet::vm

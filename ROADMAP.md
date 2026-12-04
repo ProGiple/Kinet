@@ -1,6 +1,6 @@
 # Kinet Development Roadmap
 
-## Completed (Stages 1 – 6.1d + v0.6.2 Perf & Ergonomics, 152/152 tests passing)
+## Completed (Stages 1 – 6.2 + v0.6.2 Perf & Ergonomics, 162/162 tests passing)
 - **Frontend & Core:** Lexer, Pratt Parser, `props.kn` loader (`maxStructuresPerFile`, `disableGC`, `manageAccess`), `import` (`*`, `#`), strict numeric typing, `as` smart-casting, prohibition of variable shadowing.
 - **OOP & Type System:** Family Tree extending (no class diamonds + secondary base vtable specialization), `chain field`, `contract`, `embody`, `sealed`, `lambda-contract`, `template` (duck typing), `enum`, `frame` algebra (`+`/`-`), `*packed` frames (`bit[N]`/`sbit[N]` + `sizeOf`), zero-alloc union types (`||`), `when`/`that` exhaustiveness, `provide`/`provided`/`*auto-providing`, compile-time `phase` & atomic `shared phase` (`PhaseCas`).
 - **Memory & Exceptions:** Tri-color incremental Mark-and-Sweep GC + `SlabAllocator`, chunked `arena` + escape analysis, stack-unwinding `throw`/`try` + LIFO `defer` (`always`/`return`/`exception`) + zero-alloc `Exceptional<T>` (`T~`), 24B SSO/Static/Heap `StringFrame` + `$[expr]` interpolation.
@@ -30,10 +30,10 @@
   - `method.appendArguments`, `method.addDefer`, `method.replaceBody`, `method.setReturnType`, `cls.removeField`, `cls.removeMethod`, `cls.addContract`, `cls.addParent`.
 
 ### Stage 6.2 — Concurrency & Multithreading
-- [ ] `scoped class Thread` (explicit `.start`, deterministic `join` in `destructor`, `*no-gc` execution without GC safepoints).
-- [ ] `Channel<T>` (thread-safe MPMC queue enforcing move semantics for `scoped` and `phase` objects + compile-time `use-after-move`).
-- [ ] `AtomicInt`, `AtomicBool`, `Shared<T>` (atomic ref-counted pointer for `*no-gc`), thread-safe `lazy class-manage` (`std::call_once`).
-- [ ] `Tasks.scope` (structured concurrency allowing safe zero-copy `link` borrows across child tasks) and `async` / `wait` (`Incoming<T>`).
+- [x] `scoped class Thread` (explicit `.start`, deterministic `join` in `destructor`, `*no-gc` execution without GC safepoints).
+- [x] `Channel<T>` (thread-safe MPMC queue enforcing move semantics for `scoped` and `phase` objects + compile-time `use-after-move`).
+- [x] `AtomicInt`, `AtomicBool`, `Shared<T>` (atomic ref-counted pointer for `*no-gc`), thread-safe `lazy class-manage` (`OnceLock`).
+- [x] `Tasks.scope` (structured concurrency allowing safe zero-copy `link` borrows across child tasks) and `async` / `wait` (`Incoming<T>`).
 
 ### Stage 6.3 — `*runtime` Marks, C/C++ FFI & `kinet.io`
 - [ ] Persist `*runtime` mark metadata in `.kbc` (`Serializer.hpp`) and invoke `runtimeExecute` in `kinet-vm` alongside `RuntimeField` / `RuntimeMethod`.

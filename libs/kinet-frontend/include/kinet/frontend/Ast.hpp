@@ -156,6 +156,10 @@ struct CopyExpr {
     ExprPtr operand{};
 };
 
+struct WaitExpr {
+    ExprPtr operand{};
+};
+
 struct LambdaMethod {
     core::Span span{};
     std::optional<std::string_view> name{};
@@ -201,6 +205,7 @@ using ExprNode = std::variant<
     RangeExpr,
     WhenExpr,
     CopyExpr,
+    WaitExpr,
     LambdaExpr,
     ExceptionalWrapExpr,
     CascadeExpr

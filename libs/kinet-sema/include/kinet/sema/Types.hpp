@@ -73,7 +73,10 @@ enum class TypeKind : uint8_t {
     Intersection,
     Union,
     Phased,
-    Lazy
+    Lazy,
+    Channel,
+    Shared,
+    Incoming
 };
 
 enum class MemoryColor : uint8_t {
@@ -235,6 +238,18 @@ public:
     TypeID getOrCreateLazy(TypeID inner) {
         if (inner == kErrorType || get(inner).kind == TypeKind::Lazy) return inner;
         return internWrapper(TypeKind::Lazy, inner, "", lazyCache_);
+    }
+
+    TypeID getOrCreateChannel(TypeID inner) {
+        return internGeneric1(TypeKind::Channel, inner, "Channel", channelCache_);
+    }
+
+    TypeID getOrCreateShared(TypeID inner) {
+        return internGeneric1(TypeKind::Shared, inner, "Shared", sharedCache_);
+    }
+
+    TypeID getOrCreateIncoming(TypeID inner) {
+        return internGeneric1(TypeKind::Incoming, inner, "Incoming", incomingCache_);
     }
 
     TypeID getOrCreateExceptional(TypeID inner) {
@@ -531,6 +546,26 @@ private:
         return id;
     }
 
+    TypeID internGeneric1(TypeKind kind,
+                          TypeID inner,
+                          std::string_view prefix,
+                          std::unordered_map<TypeID, TypeID>& cache) {
+        if (inner == kErrorType) return kErrorType;
+        if (auto it = cache.find(inner); it != cache.end()) return it->second;
+        const TypeID id = static_cast<TypeID>(types_.size());
+        std::string name = std::string(prefix) + "<" + get(inner).name + ">";
+        types_.push_back(TypeInfo{
+            .id = id,
+            .kind = kind,
+            .name = std::move(name),
+            .inner = inner,
+            .elements = {},
+            .decl = nullptr
+        });
+        cache.emplace(inner, id);
+        return id;
+    }
+
     TypeID internComposite(TypeKind kind,
                            std::vector<TypeID> elems,
                            std::string_view open,
@@ -571,6 +606,9 @@ private:
     std::unordered_map<TypeID, TypeID> nonNullCache_;
     std::unordered_map<TypeID, TypeID> exceptionalCache_;
     std::unordered_map<TypeID, TypeID> lazyCache_;
+    std::unordered_map<TypeID, TypeID> channelCache_;
+    std::unordered_map<TypeID, TypeID> sharedCache_;
+    std::unordered_map<TypeID, TypeID> incomingCache_;
     std::unordered_map<TypeID, TypeID> exactCache_;
     std::unordered_map<uint16_t, TypeID> bitIntCache_;
     std::unordered_map<uint64_t, TypeID> phasedCache_;

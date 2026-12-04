@@ -470,7 +470,57 @@ enum class HostFuncId : uint16_t {
     ClassBuilderBuild = 394,
 
     // Template lambda capture
-    CreateCodeTemplate = 400
+    CreateCodeTemplate = 400,
+
+    // Concurrency & Thread-Safe Lazy Init (Stage 6.2)
+    OnceLockEnter = 420,
+    OnceLockExit = 421,
+
+    AtomicIntNew = 430,
+    AtomicIntGet = 431,
+    AtomicIntSet = 432,
+    AtomicIntAdd = 433,
+    AtomicIntSub = 434,
+    AtomicIntCas = 435,
+
+    AtomicBoolNew = 440,
+    AtomicBoolGet = 441,
+    AtomicBoolSet = 442,
+    AtomicBoolCas = 443,
+
+    SharedNew = 450,
+    SharedClone = 451,
+    SharedGet = 452,
+    SharedRefCount = 453,
+    SharedFree = 454,
+    SharedRetain = 455,
+
+    ChannelNew = 460,
+    ChannelSend = 461,
+    ChannelReceive = 462,
+    ChannelTryReceive = 463,
+    ChannelClose = 464,
+    ChannelIsClosed = 465,
+    ChannelSize = 466,
+    ChannelFree = 467,
+    ChannelRetain = 468,
+
+    ThreadStart = 470,
+    ThreadJoin = 471,
+    ThreadIsRunning = 472,
+    ThreadYield = 473,
+    ThreadSleep = 474,
+    ThreadSpawnNoGc = 475,
+    ThreadFree = 476,
+
+    TasksScopeRun = 480,
+    TaskScopeSpawn = 481,
+
+    AsyncSpawn = 490,
+    IncomingWait = 491,
+    IncomingIsReady = 492,
+    IncomingFree = 493,
+    IncomingRetain = 494
 };
 
 constexpr uint32_t encodeABC(OpCode op, uint8_t a, uint8_t b = 0, uint8_t c = 0) noexcept {

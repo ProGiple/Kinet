@@ -136,6 +136,7 @@ private:
     TypeID checkBuiltinOpExpr(const frontend::BuiltinOpExpr& expr, core::Span span);
     TypeID checkLoopExpr(const frontend::LoopExpr& expr, core::Span span, TypeID expectedType);
     TypeID checkCopyExpr(const frontend::CopyExpr& expr);
+    TypeID checkWaitExpr(const frontend::WaitExpr& expr, core::Span span);
     TypeID checkLambdaExpr(const frontend::LambdaExpr& expr, core::Span span, TypeID expectedType);
     TypeID checkExceptionalWrapExpr(const frontend::ExceptionalWrapExpr& expr, core::Span span, TypeID expectedType);
     TypeID checkCascadeExpr(const frontend::Expr& exprNode, const frontend::CascadeExpr& expr, TypeID expectedType);
@@ -161,6 +162,12 @@ private:
                                   const std::vector<TypeID>& argTypes,
                                   TypeID expectedType,
                                   core::Span span);
+    std::optional<TypeID> checkConcurrencyMethod(TypeID objType,
+                                                 std::string_view methodName,
+                                                 const std::vector<frontend::CallArg>& args,
+                                                 const std::vector<TypeID>& argTypes,
+                                                 core::Span span);
+    void markConcurrencyMoveIfNeeded(const frontend::Expr& argExpr, TypeID argType);
 
     void pushScope();
     void popScope();

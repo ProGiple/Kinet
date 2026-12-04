@@ -410,6 +410,9 @@ SemaContext TypeChecker::analyze(const std::vector<const frontend::Program*>& pr
             if (sig.isLazy && sig.returnType != kNoneType && sig.returnType != kErrorType) {
                 sig.returnType = ctx_.types.getOrCreateLazy(sig.returnType);
             }
+            if (sig.isAsync && sig.returnType != kErrorType) {
+                sig.returnType = ctx_.types.getOrCreateIncoming(sig.returnType);
+            }
         }
         currentProgram_ = nullptr;
         currentClass_ = nullptr;
@@ -582,6 +585,7 @@ void TypeChecker::collectClassMembers(const frontend::ClassDecl& cls,
         sig.isNoGc = sym.isNoGc;
         sig.isClassManage = m.isClassManage;
         sig.isLazy = m.isLazy;
+        sig.isAsync = m.isAsync;
         sig.overrideQualifier = m.overrideQualifier;
         if (!m.requiredPhases.empty()) {
             uint32_t mask = 0;
@@ -609,6 +613,9 @@ void TypeChecker::collectClassMembers(const frontend::ClassDecl& cls,
         }
         if (m.isLazy && sig.returnType != kNoneType && sig.returnType != kErrorType) {
             sig.returnType = ctx_.types.getOrCreateLazy(sig.returnType);
+        }
+        if (m.isAsync && sig.returnType != kErrorType) {
+            sig.returnType = ctx_.types.getOrCreateIncoming(sig.returnType);
         }
 
         for (const auto& p : m.params) {
@@ -1647,6 +1654,16 @@ TypeID TypeChecker::resolveTypeRef(const frontend::TypeRef& ref) {
         base = ctx_.types.getOrCreateTuple(std::move(elems));
     } else if (ref.bitWidth > 0 && (ref.name == "bit" || ref.name == "sbit")) {
         base = ctx_.types.getOrCreateBitInt(ref.bitWidth, ref.name == "sbit");
+    } else if (ref.name == "Channel" || ref.name == "Shared" || ref.name == "Incoming") {
+        if (ref.typeArgs.size() != 1) {
+            reportError("'" + std::string(ref.name) + "<T>' requires exactly 1 type argument", ref.span);
+            return kErrorType;
+        }
+        const TypeID inner = resolveTypeRef(ref.typeArgs[0]);
+        if (inner == kErrorType) return kErrorType;
+        if (ref.name == "Channel")       base = ctx_.types.getOrCreateChannel(inner);
+        else if (ref.name == "Shared")   base = ctx_.types.getOrCreateShared(inner);
+        else                             base = ctx_.types.getOrCreateIncoming(inner);
     } else {
         base = resolveNamedType(ref.name, ref.span);
         if (base == kErrorType) {
@@ -1701,6 +1718,12 @@ void TypeChecker::checkClass(ClassSymbol& cls) {
     currentClass_ = &cls;
     if (!cls.isEnum && !cls.isMark && !cls.isMarkProcessor) {
         validateFamilyTree(cls, core::Span{});
+        if (const auto threadTid = ctx_.types.lookupByFqn("kinet.core.Thread");
+            threadTid && cls.typeId != *threadTid && isSubtypeOf(cls.typeId, *threadTid)) {
+            for (auto& sig : cls.methods) {
+                if (sig.name == "run") sig.isNoGc = true;
+            }
+        }
     }
 
     if (cls.isEnum && cls.decl) {
@@ -2645,9 +2668,14 @@ void TypeChecker::checkReturnStmt(const frontend::ReturnStmt& stmt, core::Span s
         return;
     }
 
+    TypeID expectedRet = currentMethod_->returnType;
+    if (currentMethod_->isAsync && ctx_.types.get(expectedRet).kind == TypeKind::Incoming) {
+        expectedRet = ctx_.types.get(expectedRet).inner;
+    }
+
     TypeID actualType = kNoneType;
     if (stmt.values.size() == 1) {
-        actualType = checkExpr(*stmt.values[0], currentMethod_->returnType);
+        actualType = checkExpr(*stmt.values[0], expectedRet);
         markCheckedInExpr(*stmt.values[0]);
         if (arenaDepth_ > 0 && !ctx_.types.isValueType(actualType)) {
             if (const auto* id = std::get_if<frontend::IdentExpr>(&stmt.values[0]->node)) {
@@ -2658,7 +2686,7 @@ void TypeChecker::checkReturnStmt(const frontend::ReturnStmt& stmt, core::Span s
             }
         }
     } else if (stmt.values.size() > 1) {
-        const TypeInfo& retInfo = ctx_.types.get(currentMethod_->returnType);
+        const TypeInfo& retInfo = ctx_.types.get(expectedRet);
         std::vector<TypeID> elems;
         elems.reserve(stmt.values.size());
         for (size_t i = 0; i < stmt.values.size(); ++i) {
@@ -2675,9 +2703,9 @@ void TypeChecker::checkReturnStmt(const frontend::ReturnStmt& stmt, core::Span s
         return;
     }
 
-    if (!isAssignableWithHierarchy(currentMethod_->returnType, actualType)) {
+    if (!isAssignableWithHierarchy(expectedRet, actualType)) {
         reportError("Method '" + std::string(currentMethod_->name) + "' expects return type '" +
-                    ctx_.types.get(currentMethod_->returnType).name + "', got '" +
+                    ctx_.types.get(expectedRet).name + "', got '" +
                     ctx_.types.get(actualType).name + "'", span);
     }
 }
@@ -2720,6 +2748,7 @@ TypeID TypeChecker::checkExpr(const frontend::Expr& expr, TypeID expectedType) {
         },
         [&](const frontend::WhenExpr& e)         { return checkWhenCommon(*e.subject, e.branches, expectedType, true, expr.span); },
         [&](const frontend::CopyExpr& e)            { return checkCopyExpr(e); },
+        [&](const frontend::WaitExpr& e)            { return checkWaitExpr(e, expr.span); },
         [&](const frontend::LambdaExpr& e)          { return checkLambdaExpr(e, expr.span, expectedType); },
         [&](const frontend::ExceptionalWrapExpr& e) { return checkExceptionalWrapExpr(e, expr.span, expectedType); },
         [&](const frontend::CascadeExpr& e)         { return checkCascadeExpr(expr, e, expectedType); }
@@ -3176,6 +3205,19 @@ TypeID TypeChecker::checkMemberExpr(const frontend::Expr& exprNode,
     if (expr.member == "capitalize" && lookupType == kStringType) {
         return expr.isNullSafe ? ctx_.types.getOrCreateNullable(kStringType) : kStringType;
     }
+    if (const auto& lkInfo = ctx_.types.get(lookupType);
+        lkInfo.kind == TypeKind::Channel || lkInfo.kind == TypeKind::Shared || lkInfo.kind == TypeKind::Incoming) {
+        static const std::vector<frontend::CallArg> kNoArgs;
+        static const std::vector<TypeID> kNoArgTypes;
+        if (auto ret = checkConcurrencyMethod(lookupType, expr.member, kNoArgs, kNoArgTypes, exprNode.span)) {
+            return (expr.isNullSafe && *ret != kErrorType && *ret != kNoneType)
+                ? ctx_.types.getOrCreateNullable(*ret)
+                : *ret;
+        }
+        reportError("Unknown member '" + std::string(expr.member) + "' on type '" +
+                    lkInfo.name + "'", exprNode.span);
+        return kErrorType;
+    }
 
     // Qualified base view: `val.I1.onUse` or `val.I2.x`
     if (const TypeID baseCand = resolveNamedType(expr.member, exprNode.span);
@@ -3289,6 +3331,7 @@ TypeID TypeChecker::checkCallExpr(const frontend::CallExpr& expr, core::Span spa
 
     std::optional<TypeID> cachedMemObjType;
     const MethodSig* hintMethod = nullptr;
+    TypeID hintFirstParam = kErrorType;
     if (const auto* id = std::get_if<frontend::IdentExpr>(&target->node); id && currentClass_) {
         const auto cands = collectMethodCandidates(currentClass_->typeId, id->name, unifier);
         for (const MethodSig* c : cands) {
@@ -3298,10 +3341,22 @@ TypeID TypeChecker::checkCallExpr(const frontend::CallExpr& expr, core::Span spa
         const TypeID ot = checkExpr(*mem->object);
         cachedMemObjType = ot;
         if (ot != kErrorType) {
-            const auto cands = collectMethodCandidates(ot, mem->member, unifier);
-            for (const MethodSig* c : cands) {
-                if (c->params.size() == expr.args.size()) { hintMethod = c; break; }
+            const TypeInfo& otInfo = ctx_.types.get(ot);
+            const TypeID actualOt = (otInfo.kind == TypeKind::Nullable && mem->isNullSafe) ? otInfo.inner : ot;
+            const TypeInfo& actInfo = ctx_.types.get(actualOt);
+            if (actInfo.kind == TypeKind::Channel && mem->member == "send") {
+                hintFirstParam = actInfo.inner;
+            } else {
+                const auto cands = collectMethodCandidates(ot, mem->member, unifier);
+                for (const MethodSig* c : cands) {
+                    if (c->params.size() == expr.args.size()) { hintMethod = c; break; }
+                }
             }
+        }
+    } else if (const auto* nw = std::get_if<frontend::NewExpr>(&target->node)) {
+        const TypeID nwType = resolveTypeRef(nw->type);
+        if (ctx_.types.get(nwType).kind == TypeKind::Shared) {
+            hintFirstParam = ctx_.types.get(nwType).inner;
         }
     }
 
@@ -3309,7 +3364,9 @@ TypeID TypeChecker::checkCallExpr(const frontend::CallExpr& expr, core::Span spa
     argTypes.reserve(expr.args.size());
     for (size_t i = 0; i < expr.args.size(); ++i) {
         TypeID expParam = kErrorType;
-        if (hintMethod && i < hintMethod->params.size()) {
+        if (i == 0 && hintFirstParam != kErrorType) {
+            expParam = hintFirstParam;
+        } else if (hintMethod && i < hintMethod->params.size()) {
             expParam = hintMethod->params[i].type;
         }
         argTypes.push_back(checkExpr(*expr.args[i].value, expParam));
@@ -3320,6 +3377,14 @@ TypeID TypeChecker::checkCallExpr(const frontend::CallExpr& expr, core::Span spa
         if (objType == kErrorType) return kErrorType;
         const TypeInfo& info = ctx_.types.get(objType);
         const TypeID actualObj = (info.kind == TypeKind::Nullable && mem->isNullSafe) ? info.inner : objType;
+        const TypeInfo& actInfo = ctx_.types.get(actualObj);
+        if (actInfo.kind == TypeKind::Channel || actInfo.kind == TypeKind::Shared || actInfo.kind == TypeKind::Incoming) {
+            if (auto ret = checkConcurrencyMethod(actualObj, mem->member, expr.args, argTypes, span)) {
+                return *ret;
+            }
+            reportError("Unknown method '" + std::string(mem->member) + "' on type '" + actInfo.name + "'", span);
+            return kErrorType;
+        }
         const TypeID ret = invokeMethodOnReceiver(expr.callee.get(), actualObj, mem->member,
                                                   unifier, expr.args, argTypes, expectedType, span);
         if (const auto* recvId = std::get_if<frontend::IdentExpr>(&mem->object->node)) {
@@ -3353,6 +3418,28 @@ TypeID TypeChecker::checkCallExpr(const frontend::CallExpr& expr, core::Span spa
     if (const auto* nw = std::get_if<frontend::NewExpr>(&target->node)) {
         const TypeID clsType = resolveTypeRef(nw->type);
         if (clsType == kErrorType) return kErrorType;
+        const TypeInfo& cInfo = ctx_.types.get(clsType);
+        if (cInfo.kind == TypeKind::Channel) {
+            if (!expr.args.empty()) {
+                reportError("'Channel<T>' constructor takes no arguments", span);
+            }
+            return clsType;
+        }
+        if (cInfo.kind == TypeKind::Shared) {
+            if (expr.args.size() != 1) {
+                reportError("'Shared<T>' constructor requires 1 argument", span);
+            } else if (!isAssignableWithHierarchy(cInfo.inner, argTypes[0])) {
+                reportError("Cannot initialize 'Shared<" + ctx_.types.get(cInfo.inner).name +
+                            ">' with '" + ctx_.types.get(argTypes[0]).name + "'", expr.args[0].span);
+            } else {
+                markConcurrencyMoveIfNeeded(*expr.args[0].value, argTypes[0]);
+            }
+            return clsType;
+        }
+        if (cInfo.kind == TypeKind::Incoming) {
+            reportError("Cannot instantiate 'Incoming<T>' directly with 'new'", span);
+            return kErrorType;
+        }
         if (const ClassSymbol* cls = findClassByType(clsType)) {
             if (cls->isEnum) {
                 reportError("Cannot instantiate enum '" + ctx_.types.get(clsType).name + "' with 'new'", span);
@@ -3466,6 +3553,16 @@ TypeID TypeChecker::checkCascadeExpr(const frontend::Expr& exprNode,
 
 TypeID TypeChecker::checkNewExpr(const frontend::NewExpr& expr) {
     const TypeID tid = resolveTypeRef(expr.type);
+    if (tid == kErrorType) return kErrorType;
+    const TypeInfo& tInfo = ctx_.types.get(tid);
+    if (tInfo.kind == TypeKind::Shared) {
+        reportError("'Shared<T>' requires an initial value ('new Shared<T> <- value')", expr.type.span);
+        return kErrorType;
+    }
+    if (tInfo.kind == TypeKind::Incoming) {
+        reportError("Cannot instantiate 'Incoming<T>' directly with 'new'", expr.type.span);
+        return kErrorType;
+    }
     if (const ClassSymbol* cls = findClassByType(tid)) {
         if (cls->isEnum) {
             reportError("Cannot instantiate enum '" + ctx_.types.get(tid).name + "' with 'new'", expr.type.span);
@@ -3734,6 +3831,105 @@ void TypeChecker::checkTupleUnpackStmt(const frontend::Stmt& stmtNode,
 
 TypeID TypeChecker::checkCopyExpr(const frontend::CopyExpr& expr) {
     return checkExpr(*expr.operand);
+}
+
+TypeID TypeChecker::checkWaitExpr(const frontend::WaitExpr& expr, core::Span span) {
+    const TypeID opType = checkExpr(*expr.operand);
+    if (opType == kErrorType) return kErrorType;
+    const TypeInfo& info = ctx_.types.get(opType);
+    if (info.kind != TypeKind::Incoming) {
+        reportError("'wait' requires an 'Incoming<T>' value, got '" + info.name + "'", span);
+        return kErrorType;
+    }
+    return info.inner;
+}
+
+void TypeChecker::markConcurrencyMoveIfNeeded(const frontend::Expr& argExpr, TypeID argType) {
+    if (argType == kErrorType || ctx_.types.isValueType(argType) || isHandleType(argType)) return;
+    const frontend::Expr* cur = &argExpr;
+    while (const auto* grp = std::get_if<frontend::GroupingExpr>(&cur->node)) {
+        cur = grp->inner.get();
+    }
+    if (const auto* id = std::get_if<frontend::IdentExpr>(&cur->node)) {
+        if (LocalSymbol* sym = resolveLocal(id->name)) {
+            const ClassSymbol* cls = findClassByType(argType);
+            const bool hasPhases = cls && !cls->phases.empty();
+            if (sym->color == MemoryColor::Scoped || hasPhases) {
+                sym->isMoved = true;
+                invalidateBoolFactsFor(sym->name);
+            }
+        }
+    }
+}
+
+std::optional<TypeID> TypeChecker::checkConcurrencyMethod(TypeID objType,
+                                                          std::string_view methodName,
+                                                          const std::vector<frontend::CallArg>& args,
+                                                          const std::vector<TypeID>& argTypes,
+                                                          core::Span span) {
+    const TypeInfo& info = ctx_.types.get(objType);
+    if (info.kind == TypeKind::Channel) {
+        if (methodName == "send") {
+            if (args.size() != 1) {
+                reportError("'Channel.send' expects 1 argument, got " + std::to_string(args.size()), span);
+            } else if (!isAssignableWithHierarchy(info.inner, argTypes[0])) {
+                reportError("'Channel<" + ctx_.types.get(info.inner).name + ">.send' expects '" +
+                            ctx_.types.get(info.inner).name + "', got '" +
+                            ctx_.types.get(argTypes[0]).name + "'", args[0].span);
+            } else {
+                markConcurrencyMoveIfNeeded(*args[0].value, argTypes[0]);
+            }
+            return kNoneType;
+        }
+        if (methodName == "receive") {
+            if (!args.empty()) reportError("'Channel.receive' takes no arguments", span);
+            return info.inner;
+        }
+        if (methodName == "tryReceive") {
+            if (!args.empty()) reportError("'Channel.tryReceive' takes no arguments", span);
+            return ctx_.types.getOrCreateNullable(info.inner);
+        }
+        if (methodName == "close") {
+            if (!args.empty()) reportError("'Channel.close' takes no arguments", span);
+            return kNoneType;
+        }
+        if (methodName == "isClosed") {
+            if (!args.empty()) reportError("'Channel.isClosed' takes no arguments", span);
+            return kBoolType;
+        }
+        if (methodName == "size") {
+            if (!args.empty()) reportError("'Channel.size' takes no arguments", span);
+            return kIntType;
+        }
+        return std::nullopt;
+    }
+    if (info.kind == TypeKind::Shared) {
+        if (methodName == "clone") {
+            if (!args.empty()) reportError("'Shared.clone' takes no arguments", span);
+            return objType;
+        }
+        if (methodName == "get") {
+            if (!args.empty()) reportError("'Shared.get' takes no arguments", span);
+            return info.inner;
+        }
+        if (methodName == "refCount") {
+            if (!args.empty()) reportError("'Shared.refCount' takes no arguments", span);
+            return kIntType;
+        }
+        return std::nullopt;
+    }
+    if (info.kind == TypeKind::Incoming) {
+        if (methodName == "wait") {
+            if (!args.empty()) reportError("'Incoming.wait' takes no arguments", span);
+            return info.inner;
+        }
+        if (methodName == "isReady") {
+            if (!args.empty()) reportError("'Incoming.isReady' takes no arguments", span);
+            return kBoolType;
+        }
+        return std::nullopt;
+    }
+    return std::nullopt;
 }
 
 TypeID TypeChecker::checkExceptionalWrapExpr(const frontend::ExceptionalWrapExpr& expr,
@@ -4380,10 +4576,16 @@ bool TypeChecker::isHandleType(TypeID type) const noexcept {
     if (const TypeInfo& info = ctx_.types.get(base); info.kind == TypeKind::Nullable) {
         base = ctx_.types.unwrapExact(info.inner);
     }
+    if (const TypeInfo& tInfo = ctx_.types.get(base);
+        tInfo.kind == TypeKind::Channel || tInfo.kind == TypeKind::Shared || tInfo.kind == TypeKind::Incoming) {
+        return true;
+    }
     const ClassSymbol* cls = findClassByType(base);
     if (!cls || cls->namespaceName != "kinet.core" || !cls->decl) return false;
     const std::string_view n = cls->decl->name;
-    return n == "ReflectTarget" ||
+    return n == "TaskScope" ||
+           n == "Tasks" ||
+           n == "ReflectTarget" ||
            n == "ParamMeta" ||
            n == "FieldMeta" ||
            n == "MethodMeta" ||
