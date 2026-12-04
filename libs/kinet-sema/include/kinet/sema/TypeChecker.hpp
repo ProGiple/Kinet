@@ -83,6 +83,7 @@ private:
     TypeID resolveTypeRef(const frontend::TypeRef& ref);
 
     void checkClass(ClassSymbol& cls);
+    void validateRuntimeExecute(const ClassSymbol& proc, const MethodSig& sig);
     void checkMethod(ClassSymbol& cls, MethodSig& sig);
     void checkStmt(const frontend::Stmt& stmt);
     void checkBlock(const frontend::BlockStmt& block);

@@ -3693,6 +3693,7 @@ class UnwindInnerDemo {
     t.expectKbcRoundTrip("137. Reflect 6.1d: Runtime classOf(primitives & classes), TypeMeta/FieldMeta/MethodMeta/ParamMeta + getMark + .kbc round-trip", R"kn(
 namespace demo.refl;
 
+*runtime
 *applicate <- Application.CLASS, Application.FIELD
 public mark Info {
     field tag: string = "def";
@@ -4705,6 +4706,193 @@ class AsyncDemo {
     }
 }
 )kn", "AsyncDemo::main", {"42", "async-hello-exceeding-23-bytes-kinet", "true", "async-boom"});
+
+    t.expectKbcRoundTrip("162. Runtime Marks 6.3a: *runtime retains field values in .kbc while non-runtime marks keep name only", R"kn(
+*runtime
+*applicate <- Application.CLASS
+public mark RtTag {
+    field label: string = "def";
+    field code: int = 9;
+}
+
+*applicate <- Application.CLASS
+public mark CompileTag {
+    field label: string = "compile-def";
+    field code: int = 42;
+}
+
+*rt-tag <- "live", code: 77
+*compile-tag <- "build-only", code: 99
+class TargetObj {}
+
+class RetentionApp {
+    main {
+        c: Class = classOf(TargetObj);
+        Console.log <- (c.hasMark <- classOf(RtTag));
+        Console.log <- (c.hasMark <- classOf(CompileTag));
+
+        if (c.getMark <- classOf(RtTag)) as RtTag rt {
+            Console.log <- rt.label + ":" + rt.code;
+        }
+        if (c.getMark <- classOf(CompileTag)) as CompileTag ct {
+            Console.log <- ct.label + ":" + ct.code;
+        }
+    }
+}
+)kn", "RetentionApp::main", {"true", "true", "live:77", ":0"});
+
+    t.expectKbcRoundTrip("163. Runtime Marks 6.3a: runtimeExecute bootstrap across Class/Field/Method/Param ordered by *order", R"kn(
+*runtime
+*applicate <- Application.CLASS, Application.FIELD, Application.METHOD, Application.PARAM
+public mark TraceRt {
+    field tag: string = "def";
+}
+
+*order <- 2
+public mark-processor SecondRtProc {
+    runtimeExecute {
+        -arg m: TraceRt;
+        -arg target: ReflectTarget;
+        Console.log <- "p2:any:" + target.name + ":" + m.tag;
+    }
+}
+
+*order <- 1
+public mark-processor FirstRtProc {
+    runtimeExecute {
+        -arg m: TraceRt;
+        -arg cls: Class;
+        Console.log <- "p1:class:" + cls.name + ":" + m.tag;
+    }
+
+    runtimeExecute {
+        -arg m: TraceRt;
+        -arg fld: RuntimeField;
+        Console.log <- "p1:field:" + fld.name + ":" + m.tag;
+    }
+
+    runtimeExecute {
+        -arg m: TraceRt;
+        -arg meth: RuntimeMethod;
+        Console.log <- "p1:method:" + meth.name + ":" + m.tag;
+    }
+
+    runtimeExecute {
+        -arg m: TraceRt;
+        -arg prm: RuntimeParam;
+        Console.log <- "p1:param:" + prm.name + ":" + m.tag;
+    }
+}
+
+*trace-rt <- "svc"
+class ServiceRt {
+    *trace-rt <- "id"
+    field uid: int = 1;
+
+    *trace-rt <- "op"
+    handle {
+        *trace-rt <- "arg"
+        -arg payload: string;
+    }
+}
+
+class BootApp {
+    main {
+        Console.log <- "main";
+    }
+}
+)kn", "BootApp::main", {
+        "p1:class:ServiceRt:svc",
+        "p1:field:uid:id",
+        "p1:method:handle:op",
+        "p1:param:payload:arg",
+        "p2:any:ServiceRt:svc",
+        "p2:any:uid:id",
+        "p2:any:handle:op",
+        "p2:any:payload:arg",
+        "main"
+    });
+
+    t.expectSema("164. Sema 6.3a: runtimeExecute on non-*runtime mark is rejected", R"kn(
+*applicate <- Application.CLASS
+public mark PlainMark {
+    field v: int = 1;
+}
+
+public mark-processor BadRtProc {
+    runtimeExecute {
+        -arg m: PlainMark;
+        -arg cls: Class;
+    }
+}
+
+class App { main {} }
+)kn", true);
+
+    t.expectVmOutput("165. Runtime Marks 6.3a: Types.classesWithMark + Class.fieldsWithMark/methodsWithMark + target-typed Class.newInstance", R"kn(
+*runtime
+*applicate <- Application.CLASS
+public mark Command {
+    field name: string = "";
+}
+
+*runtime
+*applicate <- Application.FIELD, Application.METHOD
+public mark Flag {}
+
+public contract CommandHandler {
+    embody run (string);
+}
+
+*command <- "ping"
+class PingCmd {
+    contract this public CommandHandler;
+
+    *flag
+    field count: int = 3;
+
+    *flag
+    override run (string) {
+        return "pong:" + count;
+    }
+}
+
+*command <- "echo"
+class EchoCmd {
+    contract this public CommandHandler;
+
+    override run (string) {
+        return "echo-ok";
+    }
+}
+
+class RegistryApp {
+    main {
+        cmds: Class[] = Types.classesWithMark <- classOf(Command);
+        Console.log <- cmds.len;
+        for c in cmds {
+            if (c.getMark <- classOf(Command)) as Command cmd {
+                h: CommandHandler? = c.newInstance;
+                if h != null {
+                    Console.log <- cmd.name + "=" + h.run;
+                }
+            }
+        }
+        pCls: Class = classOf(PingCmd);
+        Console.log <- (pCls.fieldsWithMark <- classOf(Flag)).len;
+        Console.log <- (pCls.methodsWithMark <- classOf(Flag)).len;
+    }
+}
+)kn", "RegistryApp::main", {"2", "ping=pong:3", "echo=echo-ok", "1", "1"});
+
+    t.expectSema("166. Sema 6.3a: Class.newInstance without explicit nullable target type is rejected", R"kn(
+class Box {}
+class App {
+    main {
+        x = classOf(Box).newInstance;
+    }
+}
+)kn", true);
 
     return t.summary();
 }

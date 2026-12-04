@@ -432,6 +432,23 @@ SemaContext TypeChecker::analyze(const std::vector<const frontend::Program*>& pr
             }
         }
     }
+    for (const frontend::Program* program : programs) {
+        if (!program) continue;
+        currentProgram_ = program;
+        for (const auto& decl : program->declarations) {
+            const auto* cls = std::get_if<frontend::ClassDecl>(&decl->node);
+            if (!cls || !cls->isMarkProcessor) continue;
+            if (ClassSymbol* sym = ctx_.findClassByDecl(cls)) {
+                currentClass_ = sym;
+                for (auto& sig : sym->methods) {
+                    if (!sig.decl || sig.name != "runtimeExecute") continue;
+                    validateRuntimeExecute(*sym, sig);
+                    checkMethod(*sym, sig);
+                }
+            }
+        }
+    }
+    currentClass_ = nullptr;
     currentProgram_ = nullptr;
     for (ClassSymbol* genCls : ctx_.generatedClasses) {
         if (genCls) checkClass(*genCls);
@@ -1421,6 +1438,7 @@ void TypeChecker::registerUserMark(const frontend::ClassDecl& cls, ClassSymbol& 
         reportError("Duplicate mark kebab-case name '*" + pascalToKebab(cls.name) +
                     "' from mark '" + std::string(cls.name) + "'", core::Span{});
     }
+    sym.isRuntimeMark = def.isRuntime;
 }
 
 bool TypeChecker::matchMarkArgs(const MarkDefinition& def,
@@ -1779,10 +1797,44 @@ void TypeChecker::checkClass(ClassSymbol& cls) {
     }
 
     for (auto& sig : cls.methods) {
-        if (sig.decl) checkMethod(cls, sig);
+        if (!sig.decl) continue;
+        if (cls.isMarkProcessor && sig.name == "runtimeExecute") continue;
+        checkMethod(cls, sig);
     }
 
     currentClass_ = nullptr;
+}
+
+void TypeChecker::validateRuntimeExecute(const ClassSymbol& proc, const MethodSig& sig) {
+    (void)proc;
+    const core::Span sp = (sig.decl && sig.decl->body) ? sig.decl->body->span : core::Span{};
+    if (sig.params.size() != 2) {
+        reportError("runtimeExecute must have exactly 2 parameters: mark and target", sp);
+        return;
+    }
+
+    const TypeInfo& p0 = ctx_.types.get(sig.params[0].type);
+    if (p0.kind != TypeKind::Mark) {
+        reportError("First parameter of runtimeExecute must be a mark type, got '" + p0.name + "'", sp);
+    } else {
+        const ClassSymbol* markSym = findClassByType(sig.params[0].type);
+        if (!markSym || !markSym->isRuntimeMark) {
+            reportError("runtimeExecute requires mark '" + p0.name + "' to be declared *runtime", sp);
+        }
+    }
+
+    const TypeInfo& p1 = ctx_.types.get(sig.params[1].type);
+    const std::string_view n = p1.name;
+    const bool validTarget =
+        n == "Class" || n == "TypeMeta" ||
+        n == "RuntimeField" || n == "FieldMeta" ||
+        n == "RuntimeMethod" || n == "MethodMeta" ||
+        n == "RuntimeParam" || n == "ParamMeta" ||
+        n == "ReflectTarget";
+    if (!validTarget) {
+        reportError("Second parameter of runtimeExecute must be Class, RuntimeField, RuntimeMethod, RuntimeParam, or ReflectTarget, got '" +
+                    p1.name + "'", sp);
+    }
 }
 
 void TypeChecker::checkMethod(ClassSymbol& /*cls*/, MethodSig& sig) {
@@ -4294,6 +4346,23 @@ TypeID TypeChecker::invokeMethodOnReceiver(const frontend::Expr* callSite,
     if (callSite) {
         ctx_.resolvedCalls[callSite] = method;
         if (chosen.packTrailingVararg) ctx_.varargCallSites[callSite] = true;
+    }
+
+    if (method->ownerClass == "Class" && method->name == "newInstance" && args.empty()) {
+        const TypeInfo& expInfo = ctx_.types.get(expectedType);
+        if (expectedType == kErrorType || expInfo.kind != TypeKind::Nullable) {
+            reportError("newInstance requires an explicit nullable target type", span);
+            return kErrorType;
+        }
+        const TypeID innerTid = ctx_.types.unwrapExact(expInfo.inner);
+        const TypeInfo& innerInfo = ctx_.types.get(innerTid);
+        if ((innerInfo.kind != TypeKind::Class && innerInfo.kind != TypeKind::Contract) ||
+            innerInfo.name == "Class" || innerInfo.name == "Types" ||
+            innerInfo.name == "RuntimeField" || innerInfo.name == "RuntimeMethod" || innerInfo.name == "RuntimeParam") {
+            reportError("newInstance target type must be a nullable class or contract, got '" + expInfo.name + "'", span);
+            return kErrorType;
+        }
+        return expectedType;
     }
 
     std::vector<ProvidedBinding> provBindings;

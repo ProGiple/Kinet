@@ -13,7 +13,7 @@
 namespace kinet::ir {
 
 inline constexpr uint32_t kKbcMagic   = 0x0043424Bu; // "KBC\0"
-inline constexpr uint32_t kKbcVersion = 7u;
+inline constexpr uint32_t kKbcVersion = 8u;
 
 class KbcSerializer {
 public:
@@ -67,6 +67,7 @@ public:
             writeVecU16(out, cls.refFieldOffsets);
             writeVecU16(out, cls.baseClassIndices);
             writeVecU16(out, cls.vtable);
+            writeU16(out, cls.zeroArgCtorFuncIdx);
         }
 
         // PhaseCasSpecs
@@ -130,6 +131,7 @@ public:
                 writeStr(out, m.kebabName);
                 writeU16(out, m.markClassIdx);
                 writeU32(out, m.markTypeIdx);
+                writeU8(out, m.isRuntime ? 1u : 0u);
                 writeU32(out, static_cast<uint32_t>(m.fields.size()));
                 for (const auto& fv : m.fields) {
                     writeU16(out, fv.slotOffset);
@@ -206,6 +208,13 @@ public:
         writeU16(out, mod.accessEnumGlobalBase);
         writeU16(out, mod.memoryColorEnumGlobalBase);
         writeU16(out, mod.deferKindEnumGlobalBase);
+
+        writeU32(out, static_cast<uint32_t>(mod.runtimeBootstrap.size()));
+        for (const auto& rb : mod.runtimeBootstrap) {
+            writeU16(out, rb.funcIdx);
+            writeU64(out, rb.targetHandle);
+            writeU32(out, rb.markIndex);
+        }
 
         return out;
     }
@@ -313,7 +322,8 @@ public:
             if (!readVecU16(data, pos, cls.stringFieldOffsets) ||
                 !readVecU16(data, pos, cls.refFieldOffsets) ||
                 !readVecU16(data, pos, cls.baseClassIndices) ||
-                !readVecU16(data, pos, cls.vtable)) {
+                !readVecU16(data, pos, cls.vtable) ||
+                !readU16(data, pos, cls.zeroArgCtorFuncIdx)) {
                 return fail("Truncated class offset/vtable arrays");
             }
         }
@@ -429,12 +439,15 @@ public:
                 marks.resize(len);
                 for (uint32_t i = 0; i < len; ++i) {
                     uint32_t nf = 0;
+                    uint8_t isRt = 0;
                     if (!readStr(data, pos, marks[i].kebabName) ||
                         !readU16(data, pos, marks[i].markClassIdx) ||
                         !readU32(data, pos, marks[i].markTypeIdx) ||
+                        !readU8(data, pos, isRt) ||
                         !readU32(data, pos, nf) || !checkCount(nf, 15)) {
                         return false;
                     }
+                    marks[i].isRuntime = (isRt != 0);
                     marks[i].fields.resize(nf);
                     for (uint32_t f = 0; f < nf; ++f) {
                         if (!readU16(data, pos, marks[i].fields[f].slotOffset) ||
@@ -548,6 +561,21 @@ public:
                 !readU16(data, pos, mod.memoryColorEnumGlobalBase) ||
                 !readU16(data, pos, mod.deferKindEnumGlobalBase)) {
                 return fail("Truncated enum global bases");
+            }
+            uint32_t nBoot = 0;
+            if (!readU32(data, pos, nBoot) || !checkCount(nBoot, 14)) {
+                return fail("Truncated runtimeBootstrap count");
+            }
+            mod.runtimeBootstrap.resize(nBoot);
+            for (uint32_t i = 0; i < nBoot; ++i) {
+                if (!readU16(data, pos, mod.runtimeBootstrap[i].funcIdx) ||
+                    !readU64(data, pos, mod.runtimeBootstrap[i].targetHandle) ||
+                    !readU32(data, pos, mod.runtimeBootstrap[i].markIndex)) {
+                    return fail("Truncated runtimeBootstrap entry");
+                }
+                if (mod.runtimeBootstrap[i].funcIdx >= mod.functions.size()) {
+                    return fail("Invalid runtimeBootstrap funcIdx in .kbc");
+                }
             }
         }
 

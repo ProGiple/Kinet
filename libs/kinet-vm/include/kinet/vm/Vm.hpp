@@ -88,6 +88,7 @@ private:
         ObjectHeader* activeException = nullptr;
         bool isWorker = false;
         bool runningInit = false;
+        size_t bootstrapNext = 0;
         const ir::FunctionChunk* entryFn = nullptr;
         bool ok = true;
         std::string error{};
@@ -113,6 +114,13 @@ private:
     void scanGcRoots(const ir::BytecodeModule& module,
                      const ExecContext& ctx,
                      const std::function<void(ObjectHeader*)>& markRoot) noexcept;
+    const ir::ReflectTypeEntry* resolveReflectType(const ir::BytecodeModule& module, uint64_t handle) const noexcept;
+    const ir::ReflectFieldEntry* resolveReflectField(const ir::BytecodeModule& module, uint64_t handle) const noexcept;
+    const ir::ReflectMethodEntry* resolveReflectMethod(const ir::BytecodeModule& module, uint64_t handle) const noexcept;
+    const ir::ReflectParamEntry* resolveReflectParam(const ir::BytecodeModule& module, uint64_t handle) const noexcept;
+    const std::vector<ir::ReflectMarkEntry>* resolveTargetMarks(const ir::BytecodeModule& module, uint64_t handle) const noexcept;
+    uint64_t materializeMarkObject(const ir::BytecodeModule& module, const ir::ReflectMarkEntry& rme);
+    void setupBootstrapFrame(const ir::BytecodeModule& module, ExecContext& ctx, size_t bootIdx);
     bool handleRuntimeHostCall(const ir::BytecodeModule& module,
                                ExecContext& ctx,
                                uint16_t hostId,

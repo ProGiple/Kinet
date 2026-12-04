@@ -271,6 +271,10 @@ public lock class Class {
     innerType (Class?) { return null; }
     elementTypes (Class[]) { return []; }
     equals (bool) { -arg other: Class; return false; }
+
+    fieldsWithMark (RuntimeField[]) { -arg markType: Class; return []; }
+    methodsWithMark (RuntimeMethod[]) { -arg markType: Class; return []; }
+    newInstance (any?) { return null; }
 }
 
 *no-gc
@@ -288,5 +292,10 @@ public lock class Types {
     class-manage sbit (Class) {
         -arg width: int;
         return classOf(int);
+    }
+
+    class-manage classesWithMark (Class[]) {
+        -arg markType: Class;
+        return [];
     }
 }

@@ -150,6 +150,7 @@ bool Compiler::isHeapRefType(sema::TypeID type) const noexcept {
            info.kind == sema::TypeKind::Frame ||
            info.kind == sema::TypeKind::Contract ||
            info.kind == sema::TypeKind::Template ||
+           info.kind == sema::TypeKind::Mark ||
            info.kind == sema::TypeKind::Array ||
            (info.kind == sema::TypeKind::Nullable && isHeapRefType(info.inner));
 }
@@ -573,6 +574,59 @@ CompileResult Compiler::compile(const std::vector<const frontend::Program*>& pro
                 lit->second.defaultCtorFuncIdx = idx;
             }
         }
+
+        if (auto lit = layouts_.find(cls->typeId); lit != layouts_.end()) {
+            uint16_t zeroArgCtor = 0xFFFFu;
+            if (!cls->isContract && !cls->isAbstract && !clsDecl->isEnum && !clsDecl->isFrame && !clsDecl->isMark) {
+                if (hasExplicitCtor) {
+                    for (const auto& sig : cls->methods) {
+                        if (sig.decl && sig.decl->isConstructor && !sig.isClassManage && sig.params.empty()) {
+                            if (auto fit = sigToFuncIdx_.find(&sig); fit != sigToFuncIdx_.end()) {
+                                zeroArgCtor = fit->second;
+                                break;
+                            }
+                        }
+                    }
+                } else if (lit->second.defaultCtorFuncIdx) {
+                    zeroArgCtor = *lit->second.defaultCtorFuncIdx;
+                }
+            }
+            module_.classes[lit->second.classIdx].zeroArgCtorFuncIdx = zeroArgCtor;
+        }
+    }
+
+    struct RuntimeExecReg {
+        const sema::ClassSymbol* procCls = nullptr;
+        const sema::MethodSig* sig = nullptr;
+        uint16_t funcIdx = 0;
+    };
+    std::vector<RuntimeExecReg> runtimeExecRegs;
+    {
+        std::unordered_set<const sema::ClassSymbol*> seenProcs;
+        for (const frontend::Program* program : markPrograms) {
+            if (!program) continue;
+            for (const auto& decl : program->declarations) {
+                const auto* clsDecl = std::get_if<frontend::ClassDecl>(&decl->node);
+                if (!clsDecl || !clsDecl->isMarkProcessor) continue;
+                const sema::ClassSymbol* cls = sema_->findClassByDecl(clsDecl);
+                if (!cls || !seenProcs.insert(cls).second) continue;
+                for (const auto& sig : cls->methods) {
+                    if (!sig.decl || sig.isEmbody || sig.name != "runtimeExecute") continue;
+                    const auto idx = static_cast<uint16_t>(module_.functions.size());
+                    std::string name = mangleMethod(clsDecl->name, sig);
+                    if (module_.funcIndex.contains(name)) {
+                        name += "#" + std::to_string(idx);
+                    }
+                    module_.funcIndex.emplace(name, idx);
+                    sigToFuncIdx_.emplace(&sig, idx);
+                    FunctionChunk fn;
+                    fn.name = std::move(name);
+                    fn.returnSlots = slotWidth(sig.returnType);
+                    module_.functions.push_back(std::move(fn));
+                    runtimeExecRegs.push_back(RuntimeExecReg{cls, &sig, idx});
+                }
+            }
+        }
     }
 
     if (hasEnumEntries) {
@@ -600,6 +654,10 @@ CompileResult Compiler::compile(const std::vector<const frontend::Program*>& pro
         }
     }
 
+    for (const auto& re : runtimeExecRegs) {
+        compileMethod(*re.procCls, *re.sig, re.funcIdx);
+    }
+
     populateVtables(allForLayouts);
 
     if (module_.initFuncIdx) {
@@ -607,6 +665,114 @@ CompileResult Compiler::compile(const std::vector<const frontend::Program*>& pro
     }
 
     populateRuntimeReflection(allForLayouts);
+
+    if (!runtimeExecRegs.empty()) {
+        auto readOrderPriority = [&](const frontend::ClassDecl* decl) -> int32_t {
+            if (!decl) return 0;
+            for (const auto& m : decl->marks) {
+                if (m.name == "order" && !m.args.empty() && m.args[0].value) {
+                    if (const auto iv = tryEvalConstInt(*m.args[0].value)) {
+                        return static_cast<int32_t>(*iv);
+                    }
+                }
+            }
+            return 0;
+        };
+
+        struct PreparedExec {
+            uint16_t funcIdx = 0;
+            std::string markKebab{};
+            uint8_t targetMask = 0;
+            int32_t procOrder = 0;
+            int32_t markOrder = 0;
+        };
+        std::vector<PreparedExec> prepared;
+        for (const auto& re : runtimeExecRegs) {
+            if (!re.sig || re.sig->params.size() != 2) continue;
+            const sema::TypeInfo& p0 = sema_->types.get(re.sig->params[0].type);
+            if (p0.kind != sema::TypeKind::Mark) continue;
+            const sema::ClassSymbol* markSym = sema_->findClassByType(re.sig->params[0].type);
+            if (!markSym || !markSym->isRuntimeMark) continue;
+            const std::string_view p1Name = sema_->types.get(re.sig->params[1].type).name;
+            uint8_t mask = 0;
+            if (p1Name == "Class" || p1Name == "TypeMeta") mask = 1u;
+            else if (p1Name == "RuntimeField" || p1Name == "FieldMeta") mask = 2u;
+            else if (p1Name == "RuntimeMethod" || p1Name == "MethodMeta") mask = 4u;
+            else if (p1Name == "RuntimeParam" || p1Name == "ParamMeta") mask = 8u;
+            else if (p1Name == "ReflectTarget") mask = 15u;
+            if (mask == 0) continue;
+            prepared.push_back(PreparedExec{
+                .funcIdx = re.funcIdx,
+                .markKebab = sema::pascalToKebab(p0.name),
+                .targetMask = mask,
+                .procOrder = readOrderPriority(re.procCls ? re.procCls->decl : nullptr),
+                .markOrder = readOrderPriority(markSym->decl)
+            });
+        }
+
+        struct BootSortable {
+            RuntimeBootstrapEntry entry{};
+            int32_t procOrder = 0;
+            int32_t markOrder = 0;
+            size_t seq = 0;
+        };
+        std::vector<BootSortable> items;
+        size_t seq = 0;
+        auto collectForTarget = [&](uint64_t handle, uint8_t kindBit, const std::vector<ReflectMarkEntry>& marks) {
+            for (size_t mi = 0; mi < marks.size(); ++mi) {
+                if (!marks[mi].isRuntime) continue;
+                for (const auto& pe : prepared) {
+                    if ((pe.targetMask & kindBit) != 0 && pe.markKebab == marks[mi].kebabName) {
+                        items.push_back(BootSortable{
+                            .entry = RuntimeBootstrapEntry{
+                                .funcIdx = pe.funcIdx,
+                                .targetHandle = handle,
+                                .markIndex = static_cast<uint32_t>(mi)
+                            },
+                            .procOrder = pe.procOrder,
+                            .markOrder = pe.markOrder,
+                            .seq = seq++
+                        });
+                    }
+                }
+            }
+        };
+
+        for (size_t ti = 0; ti < module_.reflectTypes.size(); ++ti) {
+            const auto& rt = module_.reflectTypes[ti];
+            if (rt.kind != 0 || rt.isPrimitive) continue;
+            collectForTarget(static_cast<uint64_t>(ti + 1), 1u, rt.marks);
+            for (const uint32_t fIdx : rt.fieldIndices) {
+                if (fIdx < module_.reflectFields.size()) {
+                    const uint64_t fH = (1ULL << 48) | static_cast<uint64_t>(fIdx + 1);
+                    collectForTarget(fH, 2u, module_.reflectFields[fIdx].marks);
+                }
+            }
+            for (const uint32_t mIdx : rt.methodIndices) {
+                if (mIdx < module_.reflectMethods.size()) {
+                    const uint64_t mH = (2ULL << 48) | static_cast<uint64_t>(mIdx + 1);
+                    const auto& rm = module_.reflectMethods[mIdx];
+                    collectForTarget(mH, 4u, rm.marks);
+                    for (const uint32_t pIdx : rm.paramIndices) {
+                        if (pIdx < module_.reflectParams.size()) {
+                            const uint64_t pH = (3ULL << 48) | static_cast<uint64_t>(pIdx + 1);
+                            collectForTarget(pH, 8u, module_.reflectParams[pIdx].marks);
+                        }
+                    }
+                }
+            }
+        }
+
+        std::stable_sort(items.begin(), items.end(), [](const BootSortable& a, const BootSortable& b) {
+            if (a.procOrder != b.procOrder) return a.procOrder < b.procOrder;
+            if (a.markOrder != b.markOrder) return a.markOrder < b.markOrder;
+            return a.seq < b.seq;
+        });
+        module_.runtimeBootstrap.reserve(items.size());
+        for (const auto& it : items) {
+            module_.runtimeBootstrap.push_back(it.entry);
+        }
+    }
 
     (void)BytecodeOptimizer::optimize(module_);
 
@@ -839,57 +1005,60 @@ void Compiler::populateRuntimeReflection(const std::vector<const frontend::Progr
                 }
             }
             if (markSym && markSym->decl) {
-                const auto& fDecls = markSym->decl->fields;
-                std::vector<const frontend::Expr*> bound(fDecls.size(), nullptr);
-                if (ast) {
-                    for (size_t ai = 0; ai < ast->args.size(); ++ai) {
-                        size_t fIdx = ai;
-                        if (ast->args[ai].name) {
-                            for (size_t f = 0; f < fDecls.size(); ++f) {
-                                if (fDecls[f].name == *ast->args[ai].name) { fIdx = f; break; }
+                rme.isRuntime = markSym->isRuntimeMark;
+                if (rme.isRuntime) {
+                    const auto& fDecls = markSym->decl->fields;
+                    std::vector<const frontend::Expr*> bound(fDecls.size(), nullptr);
+                    if (ast) {
+                        for (size_t ai = 0; ai < ast->args.size(); ++ai) {
+                            size_t fIdx = ai;
+                            if (ast->args[ai].name) {
+                                for (size_t f = 0; f < fDecls.size(); ++f) {
+                                    if (fDecls[f].name == *ast->args[ai].name) { fIdx = f; break; }
+                                }
+                            }
+                            if (fIdx < bound.size()) bound[fIdx] = ast->args[ai].value.get();
+                        }
+                    }
+                    const ClassLayout* mLay = findLayout(markSym->typeId);
+                    for (size_t f = 0; f < fDecls.size(); ++f) {
+                        const frontend::Expr* valExpr = bound[f] ? bound[f] : fDecls[f].initializer.get();
+                        if (!valExpr) continue;
+                        uint16_t slotOff = static_cast<uint16_t>(f);
+                        sema::TypeID ft = sema::kIntType;
+                        if (mLay) {
+                            if (auto fl = mLay->fields.find(fDecls[f].name); fl != mLay->fields.end()) {
+                                slotOff = fl->second.slotOffset;
+                                ft = fl->second.type;
                             }
                         }
-                        if (fIdx < bound.size()) bound[fIdx] = ast->args[ai].value.get();
-                    }
-                }
-                const ClassLayout* mLay = findLayout(markSym->typeId);
-                for (size_t f = 0; f < fDecls.size(); ++f) {
-                    const frontend::Expr* valExpr = bound[f] ? bound[f] : fDecls[f].initializer.get();
-                    if (!valExpr) continue;
-                    uint16_t slotOff = static_cast<uint16_t>(f);
-                    sema::TypeID ft = sema::kIntType;
-                    if (mLay) {
-                        if (auto fl = mLay->fields.find(fDecls[f].name); fl != mLay->fields.end()) {
-                            slotOff = fl->second.slotOffset;
-                            ft = fl->second.type;
+                        ReflectMarkFieldVal fv;
+                        fv.slotOffset = slotOff;
+                        if (const auto iv = tryEvalConstInt(*valExpr)) {
+                            fv.kind = 0;
+                            fv.rawVal = static_cast<uint64_t>(*iv);
+                            rme.fields.push_back(std::move(fv));
+                        } else if (const auto bv = tryEvalConstBool(*valExpr)) {
+                            fv.kind = 0;
+                            fv.rawVal = *bv ? 1u : 0u;
+                            rme.fields.push_back(std::move(fv));
+                        } else if (const auto dv = tryEvalConstDouble(*valExpr)) {
+                            fv.kind = 1;
+                            std::memcpy(&fv.rawVal, &(*dv), sizeof(double));
+                            rme.fields.push_back(std::move(fv));
+                        } else if (const auto* lit = std::get_if<frontend::LiteralExpr>(&valExpr->node);
+                                   lit && lit->kind == frontend::TokenKind::StringLiteral) {
+                            fv.kind = 2;
+                            std::string_view raw = lit->value;
+                            if (raw.size() >= 2 && raw.front() == '"' && raw.back() == '"') {
+                                raw = raw.substr(1, raw.size() - 2);
+                            }
+                            fv.strVal = std::string(raw);
+                            rme.fields.push_back(std::move(fv));
+                        } else if (ft == sema::kStringType) {
+                            fv.kind = 2;
+                            rme.fields.push_back(std::move(fv));
                         }
-                    }
-                    ReflectMarkFieldVal fv;
-                    fv.slotOffset = slotOff;
-                    if (const auto iv = tryEvalConstInt(*valExpr)) {
-                        fv.kind = 0;
-                        fv.rawVal = static_cast<uint64_t>(*iv);
-                        rme.fields.push_back(std::move(fv));
-                    } else if (const auto bv = tryEvalConstBool(*valExpr)) {
-                        fv.kind = 0;
-                        fv.rawVal = *bv ? 1u : 0u;
-                        rme.fields.push_back(std::move(fv));
-                    } else if (const auto dv = tryEvalConstDouble(*valExpr)) {
-                        fv.kind = 1;
-                        std::memcpy(&fv.rawVal, &(*dv), sizeof(double));
-                        rme.fields.push_back(std::move(fv));
-                    } else if (const auto* lit = std::get_if<frontend::LiteralExpr>(&valExpr->node);
-                               lit && lit->kind == frontend::TokenKind::StringLiteral) {
-                        fv.kind = 2;
-                        std::string_view raw = lit->value;
-                        if (raw.size() >= 2 && raw.front() == '"' && raw.back() == '"') {
-                            raw = raw.substr(1, raw.size() - 2);
-                        }
-                        fv.strVal = std::string(raw);
-                        rme.fields.push_back(std::move(fv));
-                    } else if (ft == sema::kStringType) {
-                        fv.kind = 2;
-                        rme.fields.push_back(std::move(fv));
                     }
                 }
             }
@@ -1062,7 +1231,7 @@ CompileResult Compiler::compileProcessors(const std::vector<const frontend::Prog
             if (!cls) continue;
 
             for (const auto& sig : cls->methods) {
-                if (!sig.decl || sig.isEmbody) continue;
+                if (!sig.decl || sig.isEmbody || sig.name == "runtimeExecute") continue;
                 const auto idx = static_cast<uint16_t>(module_.functions.size());
                 std::string name = mangleMethod(clsDecl->name, sig);
                 if (module_.funcIndex.contains(name)) {
@@ -4052,7 +4221,7 @@ uint8_t Compiler::compileExpr(const frontend::Expr& expr,
                 if (const auto* mem = std::get_if<frontend::MemberExpr>(&e.target->node)) {
                     recv = compileExpr(*mem->object);
                 }
-                return compileZeroArgCall(*it->second, recv, dst, expr.span);
+                return compileZeroArgCall(*it->second, recv, dst, expr.span, false, &expr);
             }
             reportError("Cannot resolve unifier call", expr.span);
             return dst;
@@ -4888,7 +5057,7 @@ uint8_t Compiler::compileCall(const frontend::CallExpr& expr,
                 recvReg = compileExpr(*mem->object);
             }
         }
-        const uint8_t res = compileHostCall(*sig, recvReg, &expr.args, dst, span, packVararg);
+        const uint8_t res = compileHostCall(*sig, recvReg, &expr.args, dst, span, packVararg, callResultType);
         regTop_ = savedRecv;
         return res;
     }
@@ -5237,7 +5406,7 @@ uint8_t Compiler::compileCascade(const frontend::Expr& exprNode,
     const bool packVararg = sema_->varargCallSites.contains(&exprNode);
 
     if (isHandleClass(sig->ownerClass)) {
-        compileHostCall(*sig, dst, expr.hasFlowArgs ? &expr.args : nullptr, tmpDst, span, packVararg);
+        compileHostCall(*sig, dst, expr.hasFlowArgs ? &expr.args : nullptr, tmpDst, span, packVararg, exprType(exprNode));
     } else if (!expr.hasFlowArgs) {
         compileZeroArgCall(*sig, dst, tmpDst, span, true, &exprNode);
     } else {
@@ -5394,7 +5563,8 @@ uint8_t Compiler::compileHostCall(const sema::MethodSig& sig,
                                   const std::vector<frontend::CallArg>* args,
                                   uint8_t dst,
                                   core::Span span,
-                                  bool packVararg) {
+                                  bool packVararg,
+                                  sema::TypeID expectedRetType) {
     std::optional<HostFuncId> hostId;
     const std::string_view cls = sig.ownerClass;
     const std::string_view fn = sig.name;
@@ -5461,9 +5631,10 @@ uint8_t Compiler::compileHostCall(const sema::MethodSig& sig,
     }
     // Types static factory
     else if (cls == "Types") {
-        if (fn == "tuple")     hostId = HostFuncId::TypesTuple;
-        else if (fn == "bit")  hostId = HostFuncId::TypesBit;
-        else if (fn == "sbit") hostId = HostFuncId::TypesSbit;
+        if (fn == "tuple")               hostId = HostFuncId::TypesTuple;
+        else if (fn == "bit")            hostId = HostFuncId::TypesBit;
+        else if (fn == "sbit")           hostId = HostFuncId::TypesSbit;
+        else if (fn == "classesWithMark")hostId = HostFuncId::TypesClassesWithMark;
     }
     // CompileClass / Class / TypeMeta
     else if (cls == "CompileClass" || cls == "Class" || cls == "TypeMeta") {
@@ -5511,6 +5682,38 @@ uint8_t Compiler::compileHostCall(const sema::MethodSig& sig,
         else if (fn == "innerType")       hostId = HostFuncId::ClassInnerType;
         else if (fn == "elementTypes")    hostId = HostFuncId::ClassElementTypes;
         else if (fn == "equals")          hostId = HostFuncId::ClassEquals;
+        else if (cls == "Class" && fn == "fieldsWithMark")  hostId = HostFuncId::ClassFieldsWithMark;
+        else if (cls == "Class" && fn == "methodsWithMark") hostId = HostFuncId::ClassMethodsWithMark;
+        else if (cls == "Class" && fn == "newInstance") {
+            const uint8_t savedTop = regTop_;
+            const uint8_t w = allocRegs(2);
+            if (receiverReg) {
+                emit(encodeABC(OpCode::Mov, w, *receiverReg), span.line);
+            } else {
+                emit(encodeAsBx(OpCode::LoadI16, w, 0), span.line);
+            }
+            emit(encodeABx(OpCode::HostCall, w, static_cast<uint16_t>(HostFuncId::ClassNewInstance)), span.line);
+            emit(encodeABC(OpCode::Mov, dst, w), span.line);
+            emit(encodeABC(OpCode::CallDyn, w, static_cast<uint8_t>(w + 1)), span.line);
+
+            if (expectedRetType != sema::kErrorType) {
+                const sema::TypeInfo& expInfo = sema_->types.get(expectedRetType);
+                const sema::TypeID innerTid = sema_->types.unwrapExact(
+                    expInfo.kind == sema::TypeKind::Nullable ? expInfo.inner : expectedRetType);
+                if (const ClassLayout* lay = findLayout(innerTid)) {
+                    if (lay->classIdx > 255) {
+                        reportError("Class index exceeds 8-bit IsInstance limit", span);
+                    } else {
+                        const uint8_t chkReg = allocRegs(1);
+                        emit(encodeABC(OpCode::IsInstance, chkReg, dst, static_cast<uint8_t>(lay->classIdx)), span.line);
+                        emit(encodeAsBx(OpCode::JmpIfTrue, chkReg, 1), span.line);
+                        emit(encodeABC(OpCode::LoadNull, dst), span.line);
+                    }
+                }
+            }
+            regTop_ = savedTop;
+            return dst;
+        }
         // CompileClass mutators & builders
         else if (fn == "setNoGc")            hostId = HostFuncId::ClassSetNoGc;
         else if (fn == "setLock")            hostId = HostFuncId::ClassSetLock;
@@ -6159,7 +6362,8 @@ uint8_t Compiler::compileZeroArgCall(const sema::MethodSig& sig,
         return *intr;
     }
     if (isHandleClass(sig.ownerClass)) {
-        return compileHostCall(sig, receiverReg, nullptr, dst, span);
+        return compileHostCall(sig, receiverReg, nullptr, dst, span, false,
+                               callSite ? exprType(*callSite) : sema::kErrorType);
     }
     if (sig.ownerClass == "Kinet" && sig.name == "gc") {
         emit(encodeABC(OpCode::GcCollect, 0), span.line);

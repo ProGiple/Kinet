@@ -142,6 +142,9 @@ enum class OpCode : uint8_t {
     PhaseSet,
     PhaseCas,
 
+    // Stage 6.3a opcodes
+    CallDyn,
+
     Count
 };
 
@@ -520,7 +523,13 @@ enum class HostFuncId : uint16_t {
     IncomingWait = 491,
     IncomingIsReady = 492,
     IncomingFree = 493,
-    IncomingRetain = 494
+    IncomingRetain = 494,
+
+    // Stage 6.3a Runtime Mark Queries & Instantiation
+    TypesClassesWithMark = 500,
+    ClassFieldsWithMark = 501,
+    ClassMethodsWithMark = 502,
+    ClassNewInstance = 503
 };
 
 constexpr uint32_t encodeABC(OpCode op, uint8_t a, uint8_t b = 0, uint8_t c = 0) noexcept {
@@ -612,6 +621,7 @@ struct ClassMetadata {
     std::vector<uint16_t> refFieldOffsets{};
     std::vector<uint16_t> baseClassIndices{}; // Runtime `as` / IsInstance hierarchy
     std::vector<uint16_t> vtable{};           // vtableSlot -> funcIdx (0xFFFF = unimplemented)
+    uint16_t zeroArgCtorFuncIdx = 0xFFFFu;
 };
 
 struct ExceptionHandler {
@@ -676,6 +686,7 @@ struct ReflectMarkEntry {
     std::string kebabName{};
     uint16_t markClassIdx = 0xFFFFu;
     uint32_t markTypeIdx = 0;
+    bool isRuntime = false;
     std::vector<ReflectMarkFieldVal> fields{};
 };
 
@@ -755,6 +766,12 @@ struct ReflectTypeEntry {
     std::vector<ReflectMarkEntry> marks{};
 };
 
+struct RuntimeBootstrapEntry {
+    uint16_t funcIdx = 0;
+    uint64_t targetHandle = 0;
+    uint32_t markIndex = 0;
+};
+
 struct BytecodeModule {
     ConstantPool constants{};
     std::vector<ClassMetadata> classes{};
@@ -782,6 +799,7 @@ struct BytecodeModule {
     uint16_t accessEnumGlobalBase = 0xFFFFu;
     uint16_t memoryColorEnumGlobalBase = 0xFFFFu;
     uint16_t deferKindEnumGlobalBase = 0xFFFFu;
+    std::vector<RuntimeBootstrapEntry> runtimeBootstrap{};
 
     const FunctionChunk* findFunction(std::string_view name) const noexcept {
         if (auto it = funcIndex.find(name); it != funcIndex.end()) {
@@ -884,6 +902,7 @@ inline std::string_view opName(OpCode op) noexcept {
         case OpCode::PhaseGet:        return "PHASE_GET";
         case OpCode::PhaseSet:        return "PHASE_SET";
         case OpCode::PhaseCas:        return "PHASE_CAS";
+        case OpCode::CallDyn:         return "CALL_DYN";
         default:                      return "UNKNOWN";
     }
 }
@@ -938,6 +957,9 @@ inline std::string disassemble(const BytecodeModule& mod) {
                     break;
                 case OpCode::CallVirtual:
                     out << "r" << static_cast<int>(decodeA(inst)) << ", vslot[" << decodeBx(inst) << "]";
+                    break;
+                case OpCode::CallDyn:
+                    out << "r" << static_cast<int>(decodeA(inst)) << ", r" << static_cast<int>(decodeB(inst));
                     break;
                 default:
                     out << "r" << static_cast<int>(decodeA(inst))

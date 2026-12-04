@@ -1,6 +1,6 @@
 # Kinet Development Roadmap
 
-## Completed (Stages 1 – 6.2 + v0.6.2 Perf & Ergonomics, 162/162 tests passing)
+## Completed (Stages 1 – 6.3a, 167/167 tests passing)
 - **Frontend & Core:** Lexer, Pratt Parser, `props.kn` loader (`maxStructuresPerFile`, `disableGC`, `manageAccess`), `import` (`*`, `#`), strict numeric typing, `as` smart-casting, prohibition of variable shadowing.
 - **OOP & Type System:** Family Tree extending (no class diamonds + secondary base vtable specialization), `chain field`, `contract`, `embody`, `sealed`, `lambda-contract`, `template` (duck typing), `enum`, `frame` algebra (`+`/`-`), `*packed` frames (`bit[N]`/`sbit[N]` + `sizeOf`), zero-alloc union types (`||`), `when`/`that` exhaustiveness, `provide`/`provided`/`*auto-providing`, compile-time `phase` & atomic `shared phase` (`PhaseCas`).
 - **Memory & Exceptions:** Tri-color incremental Mark-and-Sweep GC + `SlabAllocator`, chunked `arena` + escape analysis, stack-unwinding `throw`/`try` + LIFO `defer` (`always`/`return`/`exception`) + zero-alloc `Exceptional<T>` (`T~`), 24B SSO/Static/Heap `StringFrame` + `$[expr]` interpolation.
@@ -35,10 +35,17 @@
 - [x] `AtomicInt`, `AtomicBool`, `Shared<T>` (atomic ref-counted pointer for `*no-gc`), thread-safe `lazy class-manage` (`OnceLock`).
 - [x] `Tasks.scope` (structured concurrency allowing safe zero-copy `link` borrows across child tasks) and `async` / `wait` (`Incoming<T>`).
 
-### Stage 6.3 — `*runtime` Marks, C/C++ FFI & `kinet.io`
-- [ ] Persist `*runtime` mark metadata in `.kbc` (`Serializer.hpp`) and invoke `runtimeExecute` in `kinet-vm` alongside `RuntimeField` / `RuntimeMethod`.
-- [ ] C/C++ FFI (`import "header.h" from cpp;` / `extern "C"` + `RawPointer<T>` + `dlopen`/`dlsym` bridge).
-- [ ] `kinet.io`: `scoped class File`, `FileReader`, `FileWriter` (`read`, `readAll`, `write`, `append`).
+### Stage 6.3a — `*runtime` Marks & `runtimeExecute`
+- [x] Retention policy: persist `*runtime` mark field values in `.kbc` (`Serializer.hpp`); keep non-`*runtime` marks name-only without field values.
+- [x] `runtimeExecute` bootstrap on `mark-processor`: validate `*runtime` mark + target overloads (`Class | RuntimeField | RuntimeMethod | RuntimeParam | ReflectTarget`), execute once at VM start (after `$module_init`, before `main`) ordered by `*order`.
+- [x] Runtime mark queries & instantiation: `Types.classesWithMark`, `Class.fieldsWithMark`, `Class.methodsWithMark`, and target-typed `Class.newInstance` (`T?`) for registry/singleton patterns.
+
+### Stage 6.3b — C/C++ FFI & `kn bind`
+- [ ] Direct plain C `.h`/`.c` parsing into Kinet without bridges (`import "header.h" from cpp;` / `extern "C"` + `RawPointer<T>` + `dlopen`/`dlsym` trampolines).
+- [ ] Automatic C++ (`.cpp`/`.hpp`) bridge generation via `kn bind` CLI command.
+
+### Stage 6.3c — `kinet.io`
+- [ ] `kinet.io`: `scoped class File`, `FileReader`, `FileWriter` (`read`, `readAll`, `write`, `append`) with zero-alloc `Exceptional<T>` (`T~`) and `IOException`.
 
 ### Stage 6.4 — `kinet.net.http` & Release v1.0
 - [ ] Non-blocking TCP/HTTP engine (`epoll`/`poll` + zero-copy parser over 24B `StringFrame`).

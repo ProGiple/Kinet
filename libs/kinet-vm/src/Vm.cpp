@@ -21,6 +21,12 @@ namespace kinet::vm {
 
 namespace {
 
+inline constexpr uint64_t kReflectTagMask   = 0xFFFF000000000000ULL;
+inline constexpr uint64_t kReflectIdxMask   = 0x0000FFFFFFFFFFFFULL;
+inline constexpr uint64_t kTagField         = 1ULL << 48;
+inline constexpr uint64_t kTagMethod        = 2ULL << 48;
+inline constexpr uint64_t kTagParam         = 3ULL << 48;
+
 inline int64_t asI64(uint64_t v) noexcept { return std::bit_cast<int64_t>(v); }
 inline uint64_t fromI64(int64_t v) noexcept { return std::bit_cast<uint64_t>(v); }
 inline double asF64(uint64_t v) noexcept { return std::bit_cast<double>(v); }
@@ -98,6 +104,12 @@ bool validateBytecodeModule(const ir::BytecodeModule& mod, std::string& outErr) 
         outErr = "Invalid initFuncIdx in bytecode module";
         return false;
     }
+    for (const auto& rb : mod.runtimeBootstrap) {
+        if (rb.funcIdx >= mod.functions.size()) {
+            outErr = "Invalid runtimeBootstrap funcIdx in bytecode module";
+            return false;
+        }
+    }
     for (const auto& cls : mod.classes) {
         for (const auto& bf : cls.bitFields) {
             if (bf.bitWidth == 0 || bf.bitWidth > 64u) {
@@ -115,6 +127,10 @@ bool validateBytecodeModule(const ir::BytecodeModule& mod, std::string& outErr) 
                 outErr = "Invalid vtable function index in class '" + cls.name + "'";
                 return false;
             }
+        }
+        if (cls.zeroArgCtorFuncIdx != 0xFFFFu && cls.zeroArgCtorFuncIdx >= mod.functions.size()) {
+            outErr = "Invalid zeroArgCtorFuncIdx in class '" + cls.name + "'";
+            return false;
         }
     }
     for (const auto& fn : mod.functions) {
@@ -431,13 +447,24 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
     mainCtx_.thrownExceptionObj = nullptr;
     if (mainCtx_.stack.size() < kStackSlots) mainCtx_.stack.assign(kStackSlots, 0u);
 
-    const bool runningInit = module.initFuncIdx.has_value();
-    const FunctionChunk* startFn = runningInit ? &module.functions[*module.initFuncIdx] : entry;
-    mainCtx_.runningInit = runningInit;
+    mainCtx_.bootstrapNext = 0;
+    const bool hasInit = module.initFuncIdx.has_value();
+    const bool hasBoot = !module.runtimeBootstrap.empty();
+    mainCtx_.runningInit = hasInit || hasBoot;
     mainCtx_.entryFn = entry;
-    std::fill_n(mainCtx_.stack.begin(), startFn->maxRegs + 4, 0u);
-    if (!runningInit && config.initRegs) config.initRegs(heap_, module, mainCtx_.stack.data());
-    mainCtx_.frames[mainCtx_.frameCount++] = CallFrame{.fn = startFn, .base = 0, .ip = 0, .arenaBaseDepth = 0};
+    if (hasInit) {
+        const FunctionChunk* startFn = &module.functions[*module.initFuncIdx];
+        std::fill_n(mainCtx_.stack.begin(), startFn->maxRegs + 4, 0u);
+        mainCtx_.frames[mainCtx_.frameCount++] = CallFrame{.fn = startFn, .base = 0, .ip = 0, .arenaBaseDepth = 0};
+    } else if (hasBoot) {
+        mainCtx_.frameCount = 1;
+        setupBootstrapFrame(module, mainCtx_, 0);
+        mainCtx_.bootstrapNext = 1;
+    } else {
+        std::fill_n(mainCtx_.stack.begin(), entry->maxRegs + 4, 0u);
+        if (config.initRegs) config.initRegs(heap_, module, mainCtx_.stack.data());
+        mainCtx_.frames[mainCtx_.frameCount++] = CallFrame{.fn = entry, .base = 0, .ip = 0, .arenaBaseDepth = 0};
+    }
 
     const bool ok = runLoop<DebugTrace>(module, mainCtx_, &config, &result.output);
     activeOutput_ = nullptr;
@@ -586,7 +613,8 @@ bool VirtualMachine::runLoop(const ir::BytecodeModule& module,
         &&OP_ARENA_ENTER, &&OP_ARENA_EXIT, &&OP_NEW_OBJ_ARENA, &&OP_PROMOTE_ARENA_OBJ, &&OP_GC_COLLECT,
         &&OP_THROW, &&OP_RETHROW, &&OP_TRAP_EXCEPTIONAL,
         &&OP_GET_BITS, &&OP_SET_BITS,
-        &&OP_PHASE_GET, &&OP_PHASE_SET, &&OP_PHASE_CAS
+        &&OP_PHASE_GET, &&OP_PHASE_SET, &&OP_PHASE_CAS,
+        &&OP_CALL_DYN
     };
 
 #define DISPATCH() do { \
@@ -1055,6 +1083,14 @@ bool VirtualMachine::runLoop(const ir::BytecodeModule& module,
 
         if (ctx.frameCount == 1) {
             if (!ctx.isWorker && ctx.runningInit) {
+                if (ctx.bootstrapNext < module.runtimeBootstrap.size()) {
+                    setupBootstrapFrame(module, ctx, ctx.bootstrapNext++);
+                    frame = &ctx.frames[0];
+                    code = frame->fn->code.data();
+                    ip = code;
+                    regs = ctx.stack.data();
+                    DISPATCH();
+                }
                 ctx.runningInit = false;
                 std::fill_n(ctx.stack.begin(), ctx.entryFn->maxRegs + 4, 0u);
                 if (config && config->initRegs) config->initRegs(heap_, module, ctx.stack.data());
@@ -1434,6 +1470,32 @@ bool VirtualMachine::runLoop(const ir::BytecodeModule& module,
         DISPATCH();
     }
 
+    CASE_OP(CALL_DYN) {
+        const uint16_t fnIdx = static_cast<uint16_t>(regs[decodeB(inst)]);
+        if (fnIdx == 0xFFFFu) {
+            DISPATCH();
+        }
+        if (fnIdx >= module.functions.size()) {
+            return fail("Invalid dynamic call function index");
+        }
+        if (ctx.frameCount >= kMaxCallDepth) return fail("StackOverflowError");
+        const FunctionChunk* callee = &module.functions[fnIdx];
+        const uint32_t newBase = frame->base + decodeA(inst);
+        if (newBase + callee->maxRegs >= ctx.stack.size()) return fail("RegisterStackOverflowError");
+        if (callee->maxRegs > callee->paramSlots &&
+            (!callee->refRegSlots.empty() || !callee->unionRegSlots.empty())) {
+            std::memset(ctx.stack.data() + newBase + callee->paramSlots, 0,
+                        static_cast<size_t>(callee->maxRegs - callee->paramSlots) * sizeof(uint64_t));
+        }
+        frame->ip = static_cast<size_t>(ip - code);
+        ctx.frames[ctx.frameCount++] = CallFrame{.fn = callee, .base = newBase, .ip = 0, .arenaBaseDepth = heap_.arenaDepth(&ctx.arena)};
+        frame = &ctx.frames[ctx.frameCount - 1];
+        code = frame->fn->code.data();
+        ip = code;
+        regs = ctx.stack.data() + frame->base;
+        DISPATCH();
+    }
+
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic pop
 #else
@@ -1447,6 +1509,71 @@ bool VirtualMachine::runLoop(const ir::BytecodeModule& module,
 #undef CASE_OP
 }
 
+const ir::ReflectTypeEntry* VirtualMachine::resolveReflectType(const ir::BytecodeModule& module, uint64_t handle) const noexcept {
+    if (handle == 0 || (handle & kReflectTagMask) != 0) return nullptr;
+    const size_t idx = static_cast<size_t>((handle & kReflectIdxMask) - 1);
+    if (idx < module.reflectTypes.size()) return &module.reflectTypes[idx];
+    const size_t dIdx = idx - module.reflectTypes.size();
+    if (dIdx < dynReflectTypes_.size()) return &dynReflectTypes_[dIdx];
+    return nullptr;
+}
+
+const ir::ReflectFieldEntry* VirtualMachine::resolveReflectField(const ir::BytecodeModule& module, uint64_t handle) const noexcept {
+    if ((handle & kReflectTagMask) != kTagField) return nullptr;
+    const size_t idx = static_cast<size_t>((handle & kReflectIdxMask) - 1);
+    return (idx < module.reflectFields.size()) ? &module.reflectFields[idx] : nullptr;
+}
+
+const ir::ReflectMethodEntry* VirtualMachine::resolveReflectMethod(const ir::BytecodeModule& module, uint64_t handle) const noexcept {
+    if ((handle & kReflectTagMask) != kTagMethod) return nullptr;
+    const size_t idx = static_cast<size_t>((handle & kReflectIdxMask) - 1);
+    return (idx < module.reflectMethods.size()) ? &module.reflectMethods[idx] : nullptr;
+}
+
+const ir::ReflectParamEntry* VirtualMachine::resolveReflectParam(const ir::BytecodeModule& module, uint64_t handle) const noexcept {
+    if ((handle & kReflectTagMask) != kTagParam) return nullptr;
+    const size_t idx = static_cast<size_t>((handle & kReflectIdxMask) - 1);
+    return (idx < module.reflectParams.size()) ? &module.reflectParams[idx] : nullptr;
+}
+
+const std::vector<ir::ReflectMarkEntry>* VirtualMachine::resolveTargetMarks(const ir::BytecodeModule& module, uint64_t handle) const noexcept {
+    if (const auto* rt = resolveReflectType(module, handle)) return &rt->marks;
+    if (const auto* rf = resolveReflectField(module, handle)) return &rf->marks;
+    if (const auto* rm = resolveReflectMethod(module, handle)) return &rm->marks;
+    if (const auto* rp = resolveReflectParam(module, handle)) return &rp->marks;
+    return nullptr;
+}
+
+uint64_t VirtualMachine::materializeMarkObject(const ir::BytecodeModule& module, const ir::ReflectMarkEntry& rme) {
+    if (rme.markClassIdx == 0xFFFFu || rme.markClassIdx >= module.classes.size()) return 0u;
+    ObjectHeader* obj = heap_.allocObject(rme.markClassIdx, module.classes[rme.markClassIdx].totalSlots, HeapColor::Safe);
+    if (!obj) return 0u;
+    uint64_t* slots = heap_.objectSlots(obj);
+    for (const auto& fv : rme.fields) {
+        if (fv.kind == 2) {
+            StringFrame::storeToSlots(slots + fv.slotOffset, StringFrame::makeFromView(fv.strVal));
+        } else {
+            slots[fv.slotOffset] = fv.rawVal;
+        }
+    }
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(obj));
+}
+
+void VirtualMachine::setupBootstrapFrame(const ir::BytecodeModule& module, ExecContext& ctx, size_t bootIdx) {
+    const auto& rb = module.runtimeBootstrap[bootIdx];
+    const ir::FunctionChunk* fn = &module.functions[rb.funcIdx];
+    const size_t clearSlots = std::max<size_t>(static_cast<size_t>(fn->maxRegs) + 4, 4);
+    std::fill_n(ctx.stack.begin(), clearSlots, 0u);
+    const auto* marks = resolveTargetMarks(module, rb.targetHandle);
+    const uint64_t markObj = (marks && rb.markIndex < marks->size())
+        ? materializeMarkObject(module, (*marks)[rb.markIndex])
+        : 0u;
+    ctx.stack[0] = 0u;
+    ctx.stack[1] = markObj;
+    ctx.stack[2] = rb.targetHandle;
+    ctx.frames[0] = CallFrame{.fn = fn, .base = 0, .ip = 0, .arenaBaseDepth = 0};
+}
+
 bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
                                            ExecContext& ctx,
                                            uint16_t hostId,
@@ -1456,37 +1583,20 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
     (void)ctx;
     using ir::HostFuncId;
 
-    constexpr uint64_t kTagMask = 0xFFFF000000000000ULL;
-    constexpr uint64_t kIdxMask = 0x0000FFFFFFFFFFFFULL;
-    constexpr uint64_t kTagField  = 1ULL << 48;
-    constexpr uint64_t kTagMethod = 2ULL << 48;
-    constexpr uint64_t kTagParam  = 3ULL << 48;
-
     const uint64_t selfH = baseRegs[0];
     const uint64_t* argRegs = baseRegs + 1;
 
     auto getType = [&](uint64_t h) -> const ir::ReflectTypeEntry* {
-        if (h == 0 || (h & kTagMask) != 0) return nullptr;
-        const size_t idx = static_cast<size_t>((h & kIdxMask) - 1);
-        if (idx < module.reflectTypes.size()) return &module.reflectTypes[idx];
-        const size_t dIdx = idx - module.reflectTypes.size();
-        if (dIdx < dynReflectTypes_.size()) return &dynReflectTypes_[dIdx];
-        return nullptr;
+        return resolveReflectType(module, h);
     };
     auto getField = [&](uint64_t h) -> const ir::ReflectFieldEntry* {
-        if ((h & kTagMask) != kTagField) return nullptr;
-        const size_t idx = static_cast<size_t>((h & kIdxMask) - 1);
-        return (idx < module.reflectFields.size()) ? &module.reflectFields[idx] : nullptr;
+        return resolveReflectField(module, h);
     };
     auto getMethod = [&](uint64_t h) -> const ir::ReflectMethodEntry* {
-        if ((h & kTagMask) != kTagMethod) return nullptr;
-        const size_t idx = static_cast<size_t>((h & kIdxMask) - 1);
-        return (idx < module.reflectMethods.size()) ? &module.reflectMethods[idx] : nullptr;
+        return resolveReflectMethod(module, h);
     };
     auto getParam = [&](uint64_t h) -> const ir::ReflectParamEntry* {
-        if ((h & kTagMask) != kTagParam) return nullptr;
-        const size_t idx = static_cast<size_t>((h & kIdxMask) - 1);
-        return (idx < module.reflectParams.size()) ? &module.reflectParams[idx] : nullptr;
+        return resolveReflectParam(module, h);
     };
 
     auto storeStr = [&](std::string_view sv) {
@@ -1526,26 +1636,11 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
     };
 
     auto getMarksVec = [&]() -> const std::vector<ir::ReflectMarkEntry>* {
-        if (const auto* rt = getType(selfH)) return &rt->marks;
-        if (const auto* rf = getField(selfH)) return &rf->marks;
-        if (const auto* rm = getMethod(selfH)) return &rm->marks;
-        if (const auto* rp = getParam(selfH)) return &rp->marks;
-        return nullptr;
+        return resolveTargetMarks(module, selfH);
     };
 
     auto materializeMark = [&](const ir::ReflectMarkEntry& rme) -> uint64_t {
-        if (rme.markClassIdx == 0xFFFFu || rme.markClassIdx >= module.classes.size()) return 0u;
-        ObjectHeader* obj = heap_.allocObject(rme.markClassIdx, module.classes[rme.markClassIdx].totalSlots, HeapColor::Safe);
-        if (!obj) return 0u;
-        uint64_t* slots = heap_.objectSlots(obj);
-        for (const auto& fv : rme.fields) {
-            if (fv.kind == 2) {
-                StringFrame::storeToSlots(slots + fv.slotOffset, StringFrame::makeFromView(fv.strVal));
-            } else {
-                slots[fv.slotOffset] = fv.rawVal;
-            }
-        }
-        return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(obj));
+        return materializeMarkObject(module, rme);
     };
 
     auto internDynType = [&](ir::ReflectTypeEntry entry) -> uint64_t {
@@ -1921,6 +2016,81 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
         case HostFuncId::ClassEquals:
             storeBool(selfH == argRegs[0]);
             return true;
+        case HostFuncId::TypesClassesWithMark: {
+            const uint64_t mTypeH = argRegs[0];
+            const auto* mRt = getType(mTypeH);
+            const std::string key = mRt ? toKebab(mRt->name) : std::string{};
+            std::vector<uint64_t> ids;
+            for (size_t i = 0; i < module.reflectTypes.size(); ++i) {
+                const auto& t = module.reflectTypes[i];
+                if (t.kind != 0 || t.isPrimitive) continue;
+                for (const auto& m : t.marks) {
+                    if ((mTypeH != 0 && m.markTypeIdx == mTypeH) || (!key.empty() && m.kebabName == key)) {
+                        ids.push_back(static_cast<uint64_t>(i + 1));
+                        break;
+                    }
+                }
+            }
+            return storeU64Arr(ids);
+        }
+        case HostFuncId::ClassFieldsWithMark: {
+            const uint64_t mTypeH = argRegs[0];
+            const auto* mRt = getType(mTypeH);
+            const std::string key = mRt ? toKebab(mRt->name) : std::string{};
+            std::vector<uint64_t> ids;
+            if (rt) {
+                for (const uint32_t fi : rt->fieldIndices) {
+                    if (fi >= module.reflectFields.size()) continue;
+                    for (const auto& m : module.reflectFields[fi].marks) {
+                        if ((mTypeH != 0 && m.markTypeIdx == mTypeH) || (!key.empty() && m.kebabName == key)) {
+                            ids.push_back(kTagField | (static_cast<uint64_t>(fi) + 1));
+                            break;
+                        }
+                    }
+                }
+            }
+            return storeU64Arr(ids);
+        }
+        case HostFuncId::ClassMethodsWithMark: {
+            const uint64_t mTypeH = argRegs[0];
+            const auto* mRt = getType(mTypeH);
+            const std::string key = mRt ? toKebab(mRt->name) : std::string{};
+            std::vector<uint64_t> ids;
+            if (rt) {
+                for (const uint32_t mi : rt->methodIndices) {
+                    if (mi >= module.reflectMethods.size()) continue;
+                    for (const auto& m : module.reflectMethods[mi].marks) {
+                        if ((mTypeH != 0 && m.markTypeIdx == mTypeH) || (!key.empty() && m.kebabName == key)) {
+                            ids.push_back(kTagMethod | (static_cast<uint64_t>(mi) + 1));
+                            break;
+                        }
+                    }
+                }
+            }
+            return storeU64Arr(ids);
+        }
+        case HostFuncId::ClassNewInstance: {
+            if (!rt || rt->kind != 0 || rt->isPrimitive || rt->isContract || rt->isAbstract ||
+                rt->isEnum || rt->isFrame || rt->classIdx == 0xFFFFu || rt->classIdx >= module.classes.size()) {
+                baseRegs[0] = 0u;
+                baseRegs[1] = 0xFFFFu;
+                return true;
+            }
+            const auto& meta = module.classes[rt->classIdx];
+            if (meta.zeroArgCtorFuncIdx == 0xFFFFu || meta.zeroArgCtorFuncIdx >= module.functions.size()) {
+                baseRegs[0] = 0u;
+                baseRegs[1] = 0xFFFFu;
+                return true;
+            }
+            ObjectHeader* obj = heap_.allocObject(rt->classIdx, meta.totalSlots, HeapColor::Safe, &module);
+            if (!obj) {
+                outError = "OutOfMemoryError in Class.newInstance";
+                return false;
+            }
+            baseRegs[0] = fromObjPtr(obj);
+            baseRegs[1] = static_cast<uint64_t>(meta.zeroArgCtorFuncIdx);
+            return true;
+        }
         case HostFuncId::TypesTuple: {
             ArrayHeader* arr = reinterpret_cast<ArrayHeader*>(static_cast<uintptr_t>(argRegs[0]));
             std::vector<uint32_t> elems;

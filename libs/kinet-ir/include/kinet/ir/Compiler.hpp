@@ -157,7 +157,8 @@ private:
                             const std::vector<frontend::CallArg>* args,
                             uint8_t dst,
                             core::Span span,
-                            bool packVararg = false);
+                            bool packVararg = false,
+                            sema::TypeID expectedRetType = sema::kErrorType);
     uint8_t compileZeroArgCall(const sema::MethodSig& sig,
                                std::optional<uint8_t> receiverReg,
                                uint8_t dst,

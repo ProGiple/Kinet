@@ -115,6 +115,7 @@ struct ClassSymbol {
     bool isTemplate = false;
     bool isEnum = false;
     bool isMark = false;
+    bool isRuntimeMark = false;
     bool isMarkProcessor = false;
     bool isSealed = false;
     bool isLock = false;

@@ -529,6 +529,39 @@ public mark-processor RepoGenerator {
 * **Нулевой оверхед `.select`:** во время подстановки AST-шаблона компилятор сворачивает `arg.select <- method` и `field.select <- method` напрямую в `IdentExpr` целевого параметра или поля — в итоговом байткоде нет никаких вызовов рефлексии.
 * **Отсутствие хардкода:** все стандартные метки языка (`*no-gc`, `*packed`, `*setter`, `*full-split`, `*auto-providing`, `*check-require`, `*async-thread`) написаны на самом Kinet в `stdlib/kinet/core/Processors.kn`.
 
+### `*runtime` метки и `runtimeExecute`
+* **Политика хранения (Retention):** только метки, помеченные `*runtime`, сохраняют значения своих полей в `.kbc` и материализуются с ними в `getMark` / `getMarks`. Метки без `*runtime` сохраняют в рантайме лишь имя (значения их полей обнуляются).
+* **`runtimeExecute` в `mark-processor`:** зеркально `compileExecute` принимает ровно 2 параметра: `-arg m: MyMark;` (где `MyMark` обязан быть `*runtime`) и `-arg target: Class | RuntimeField | RuntimeMethod | RuntimeParam | ReflectTarget`. ВМ автоматически вызывает `runtimeExecute` один раз при старте (после `$module_init`, до `main`) для каждой цели с данной меткой, в порядке возрастания `*order`.
+* **Рантайм-поиск и инстанциация (`Class.newInstance`):**
+  * `Types.classesWithMark <- classOf(M)` (`Class[]`) — все классы, отмеченные меткой `M`.
+  * `cls.fieldsWithMark <- classOf(M)` (`RuntimeField[]`) и `cls.methodsWithMark <- classOf(M)` (`RuntimeMethod[]`).
+  * `cls.newInstance` — создаёт экземпляр через конструктор без параметров и проверяет совместимость с ожидаемым nullable-типом `T?` (`h: CommandHandler? = c.newInstance;`). Вызов без явного целевого nullable-типа запрещён.
+
+```kinet
+*runtime
+*applicate <- Application.CLASS
+public mark Command { field name: string = ""; }
+
+public contract CommandHandler { embody run (string); }
+
+*command <- "ping"
+class PingCmd {
+    contract this public CommandHandler;
+    override run (string) { return "pong"; }
+}
+
+class Registry {
+    main {
+        for c in Types.classesWithMark <- classOf(Command) {
+            if (c.getMark <- classOf(Command)) as Command cmd {
+                h: CommandHandler? = c.newInstance;
+                if h != null { Console.log <- cmd.name + "=" + h.run; }
+            }
+        }
+    }
+}
+```
+
 ---
 
 ## Глава 8. Умная перегрузка методов и унификаторы (`^`)
