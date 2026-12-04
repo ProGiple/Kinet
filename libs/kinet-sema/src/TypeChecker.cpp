@@ -500,6 +500,13 @@ void TypeChecker::collectClassMembers(const frontend::ClassDecl& cls,
                                       ClassSymbol& sym,
                                       core::Span declSpan,
                                       bool runMarks) {
+    struct ClassScopeGuard {
+        ClassSymbol*& cur;
+        ClassSymbol* prev;
+        ~ClassScopeGuard() { cur = prev; }
+    } classGuard{currentClass_, currentClass_};
+    currentClass_ = &sym;
+
     if (cls.isEnum) {
         sym.fields.emplace("ordinal", FieldSig{
             .decl = nullptr, .name = "ordinal", .type = kIntType,
@@ -1726,14 +1733,93 @@ TypeID TypeChecker::resolveTypeRef(const frontend::TypeRef& ref) {
         else if (ref.name == "Incoming")   base = ctx_.types.getOrCreateIncoming(inner);
         else                               base = ctx_.types.getOrCreateRawPointer(inner);
     } else {
-        base = resolveNamedType(ref.name, ref.span);
-        if (base == kErrorType) {
-            {
-            const std::string sug = suggestClosestType(ref.name);
-            reportError("Unknown type '" + std::string(ref.name) + "'" +
-                        (sug.empty() ? std::string{} : ("; did you mean '" + sug + "'?")), ref.span);
+        bool isGenericParam = false;
+        if (currentClass_ && currentClass_->decl) {
+            for (const auto& gp : currentClass_->decl->genericParams) {
+                if (gp.name == ref.name) {
+                    isGenericParam = true;
+                    break;
+                }
+            }
         }
-            return kErrorType;
+        if (isGenericParam) {
+            base = kAnyType;
+        } else {
+            base = resolveNamedType(ref.name, ref.span);
+            if (base == kErrorType) {
+                const std::string sug = suggestClosestType(ref.name);
+                reportError("Unknown type '" + std::string(ref.name) + "'" +
+                            (sug.empty() ? std::string{} : ("; did you mean '" + sug + "'?")), ref.span);
+                return kErrorType;
+            }
+            if (!ref.typeArgs.empty()) {
+                const ClassSymbol* baseSym = findClassByType(base);
+                if (baseSym && baseSym->decl && baseSym->decl->genericParams.size() == ref.typeArgs.size()) {
+                    std::vector<TypeID> argTids;
+                    argTids.reserve(ref.typeArgs.size());
+                    for (const auto& ta : ref.typeArgs) {
+                        const TypeID at = resolveTypeRef(ta);
+                        if (at == kErrorType) return kErrorType;
+                        argTids.push_back(at);
+                    }
+                    std::string specName(baseSym->decl->name);
+                    specName.push_back('<');
+                    for (size_t i = 0; i < argTids.size(); ++i) {
+                        if (i > 0) specName += ", ";
+                        specName += ctx_.types.get(argTids[i]).name;
+                    }
+                    specName.push_back('>');
+                    const std::string specFqn = baseSym->namespaceName.empty()
+                        ? specName
+                        : (baseSym->namespaceName + "." + specName);
+                    if (auto existing = ctx_.types.lookupByFqn(specFqn)) {
+                        base = *existing;
+                    } else {
+                        const TypeKind kind = ctx_.types.get(base).kind;
+                        const TypeID specTid = ctx_.types.registerNominal(specName, kind, baseSym->decl, specFqn);
+                        ClassSymbol specSym = *baseSym;
+                        specSym.typeId = specTid;
+                        specSym.fqn = specFqn;
+
+                        std::unordered_map<std::string_view, TypeID> gpSubst;
+                        for (size_t i = 0; i < argTids.size(); ++i) {
+                            gpSubst.emplace(baseSym->decl->genericParams[i].name, argTids[i]);
+                        }
+                        auto substRef = [&](const frontend::TypeRef& tr) -> TypeID {
+                            TypeID t = kErrorType;
+                            if (auto gi = gpSubst.find(tr.name); gi != gpSubst.end()) {
+                                t = gi->second;
+                                if (tr.isArray)       t = ctx_.types.getOrCreateArray(t);
+                                if (tr.isNullable)    t = ctx_.types.getOrCreateNullable(t);
+                                if (tr.isNonNull)     t = ctx_.types.getOrCreateNonNull(t);
+                                if (tr.isExceptional) t = ctx_.types.getOrCreateExceptional(t);
+                            } else {
+                                t = resolveTypeRef(tr);
+                            }
+                            return t;
+                        };
+                        const std::string_view internedOwner = ctx_.internString(specName);
+                        for (auto& m : specSym.methods) {
+                            m.ownerClass = internedOwner;
+                            if (!m.decl) continue;
+                            if (m.decl->returnTypes.size() == 1) {
+                                m.returnType = substRef(m.decl->returnTypes[0]);
+                            } else if (m.decl->returnTypes.size() > 1) {
+                                std::vector<TypeID> elems;
+                                elems.reserve(m.decl->returnTypes.size());
+                                for (const auto& rt : m.decl->returnTypes) elems.push_back(substRef(rt));
+                                m.returnType = ctx_.types.getOrCreateTuple(std::move(elems));
+                            }
+                            for (size_t pi = 0; pi < m.params.size() && pi < m.decl->params.size(); ++pi) {
+                                m.params[pi].type = substRef(m.decl->params[pi].type);
+                            }
+                        }
+                        ctx_.typeIdToFqn[specTid] = specFqn;
+                        ctx_.classes.emplace(specFqn, std::move(specSym));
+                        base = specTid;
+                    }
+                }
+            }
         }
     }
 

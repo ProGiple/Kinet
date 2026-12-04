@@ -1,0 +1,61 @@
+namespace kinet.io;
+
+*no-gc
+public class IOException {
+    parent this public CheckedException;
+
+    constructor {
+        -arg msg: string = "IOException";
+        construct CheckedException <- msg;
+    }
+}
+
+*no-gc
+public scoped class FileReader {
+    read (string~) {
+        -arg maxBytes: int = 4096;
+        return "";
+    }
+
+    readAll (string~) {
+        return "";
+    }
+
+    close {}
+    destructor {}
+}
+
+*no-gc
+public scoped class FileWriter {
+    write (bool~) {
+        -arg data: string;
+        return true;
+    }
+
+    append (bool~) {
+        -arg data: string;
+        return true;
+    }
+
+    flush {}
+    close {}
+    destructor {}
+}
+
+*no-gc
+public scoped class File {
+    constructor {
+        -arg path: string;
+    }
+
+    path (string) { return ""; }
+    exists (bool) { return false; }
+    size (long~) { return 0 as long; }
+    readAll (string~) { return ""; }
+    write (bool~) { -arg content: string; return true; }
+    append (bool~) { -arg content: string; return true; }
+    remove (bool~) { return true; }
+    openReader (FileReader~) { return new FileReader; }
+    openWriter (FileWriter~) { -arg append: bool = false; return new FileWriter; }
+    destructor {}
+}

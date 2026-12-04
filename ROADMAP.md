@@ -1,6 +1,6 @@
 # Kinet Development Roadmap
 
-## Completed (Stages 1 – 6.3b, 174/174 tests passing)
+## Completed (Stages 1 – 6.3, 177/177 tests passing)
 - **Frontend & Core:** Lexer, Pratt Parser, `props.kn` loader (`maxStructuresPerFile`, `disableGC`, `manageAccess`), `import` (`*`, `#`), strict numeric typing, `as` smart-casting, prohibition of variable shadowing.
 - **OOP & Type System:** Family Tree extending (no class diamonds + secondary base vtable specialization), `chain field`, `contract`, `embody`, `sealed`, `lambda-contract`, `template` (duck typing), `enum`, `frame` algebra (`+`/`-`), `*packed` frames (`bit[N]`/`sbit[N]` + `sizeOf`), zero-alloc union types (`||`), `when`/`that` exhaustiveness, `provide`/`provided`/`*auto-providing`, compile-time `phase` & atomic `shared phase` (`PhaseCas`).
 - **Memory & Exceptions:** Tri-color incremental Mark-and-Sweep GC + `SlabAllocator`, chunked `arena` + escape analysis, stack-unwinding `throw`/`try` + LIFO `defer` (`always`/`return`/`exception`) + zero-alloc `Exceptional<T>` (`T~`), 24B SSO/Static/Heap `StringFrame` + `$[expr]` interpolation.
@@ -44,8 +44,9 @@
 - [x] Direct plain C `.h`/`.c` parsing into Kinet without bridges (`import "header.h" from cpp;` / `extern "C"` + `RawPointer<T>` + `dlopen`/`dlsym` trampolines).
 - [x] Automatic C++ (`.cpp`/`.hpp`) bridge generation via `kn bind` CLI command.
 
-### Stage 6.3c — `kinet.io`
-- [ ] `kinet.io`: `scoped class File`, `FileReader`, `FileWriter` (`read`, `readAll`, `write`, `append`) with zero-alloc `Exceptional<T>` (`T~`) and `IOException`.
+### Stage 6.3c — `kinet.io` & Generic `lambda-contract`
+- [x] `kinet.io`: `scoped class File`, `FileReader`, `FileWriter` (`read`, `readAll`, `write`, `append`) with zero-alloc `Exceptional<T>` (`T~`) and `IOException`.
+- [x] Generic `lambda-contract` specialization (`Predicate<T>`, `Consumer<T>`, `Supplier<T>`, `UnaryOp<T>`, `BinaryOp<T>`, `Function<T, R>` in `Functional.kn`).
 
 ### Stage 6.4 — `kinet.net.http` & Release v1.0
 - [ ] Non-blocking TCP/HTTP engine (`epoll`/`poll` + zero-copy parser over 24B `StringFrame`).

@@ -2,7 +2,7 @@
 
 ## Build & Test
 - Standard: C++20 (`-std=c++20 -O2 -Wall -Wextra -Wpedantic`, 0 warnings allowed).
-- Compile & run full test suite (currently 174/174 passing):
+- Build CLI binary (`build/kn`):
   ```bash
   g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic \
     -Ilibs/kinet-core/include -Ilibs/kinet-frontend/include \
@@ -10,7 +10,17 @@
     -DKINET_STDLIB_DIR="$(pwd)/stdlib" \
     libs/kinet-frontend/src/Lexer.cpp libs/kinet-frontend/src/Parser.cpp \
     libs/kinet-sema/src/TypeChecker.cpp libs/kinet-ir/src/Compiler.cpp \
-    libs/kinet-vm/src/Vm.cpp apps/kinet-cli/src/main.cpp -o build/kn && ./build/kn
+    libs/kinet-vm/src/Vm.cpp apps/kinet-cli/src/main.cpp -o build/kn
+  ```
+- Compile & run full test suite (`tests/main.cpp` -> `build/kn_tests`, currently 177/177 passing):
+  ```bash
+  g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic \
+    -Ilibs/kinet-core/include -Ilibs/kinet-frontend/include \
+    -Ilibs/kinet-sema/include -Ilibs/kinet-ir/include -Ilibs/kinet-vm/include \
+    -DKINET_STDLIB_DIR="$(pwd)/stdlib" \
+    libs/kinet-frontend/src/Lexer.cpp libs/kinet-frontend/src/Parser.cpp \
+    libs/kinet-sema/src/TypeChecker.cpp libs/kinet-ir/src/Compiler.cpp \
+    libs/kinet-vm/src/Vm.cpp tests/main.cpp -o build/kn_tests && ./build/kn_tests
   ```
 - Mandatory check after every task: all existing + new tests pass, `liveOwnedAfterRun == 0` (zero leaks), zero compiler warnings.
 

@@ -6,54 +6,42 @@ public lambda-contract Action {
 }
 
 *no-gc
-public lambda-contract IntPredicate {
+public lambda-contract Predicate<T> {
     embody test (bool) {
-        -arg value: int;
+        -arg value: T;
     }
 }
 
 *no-gc
-public lambda-contract StringPredicate {
-    embody test (bool) {
-        -arg value: string;
-    }
-}
-
-*no-gc
-public lambda-contract IntUnaryOp {
-    embody apply (int) {
-        -arg value: int;
-    }
-}
-
-*no-gc
-public lambda-contract IntBinaryOp {
-    embody apply (int) {
-        -arg left: int;
-        -arg right: int;
-    }
-}
-
-*no-gc
-public lambda-contract IntConsumer {
+public lambda-contract Consumer<T> {
     embody accept {
-        -arg value: int;
+        -arg value: T;
     }
 }
 
 *no-gc
-public lambda-contract StringConsumer {
-    embody accept {
-        -arg value: string;
+public lambda-contract Supplier<T> {
+    embody get (T);
+}
+
+*no-gc
+public lambda-contract UnaryOp<T> {
+    embody apply (T) {
+        -arg value: T;
     }
 }
 
 *no-gc
-public lambda-contract IntSupplier {
-    embody get (int);
+public lambda-contract BinaryOp<T> {
+    embody apply (T) {
+        -arg left: T;
+        -arg right: T;
+    }
 }
 
 *no-gc
-public lambda-contract StringSupplier {
-    embody get (string);
+public lambda-contract Function<T, R> {
+    embody apply (R) {
+        -arg value: T;
+    }
 }

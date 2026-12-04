@@ -395,8 +395,8 @@ void Compiler::buildClassLayouts(const std::vector<const frontend::Program*>& pr
             addFieldsOf(addFieldsOf, *sym, layout, meta);
         }
         meta.totalSlots = layout.totalSlots;
-        if (sym->namespaceName == "kinet.core" &&
-            (clsDecl->name == "AtomicInt" || clsDecl->name == "AtomicBool")) {
+        if ((sym->namespaceName == "kinet.core" && (clsDecl->name == "AtomicInt" || clsDecl->name == "AtomicBool")) ||
+            (sym->namespaceName == "kinet.io" && (clsDecl->name == "File" || clsDecl->name == "FileReader" || clsDecl->name == "FileWriter"))) {
             if (meta.totalSlots == 0) meta.totalSlots = 1;
             layout.totalSlots = meta.totalSlots;
         }
@@ -462,7 +462,7 @@ CompileResult Compiler::compile(const std::vector<const frontend::Program*>& pro
     std::vector<const frontend::Program*> allForLayouts = programs;
     std::vector<const frontend::Program*> markPrograms = programs;
     for (const auto& [fqn, sym] : sema_->classes) {
-        if (sym.program && sym.namespaceName == "kinet.core") {
+        if (sym.program && (sym.namespaceName == "kinet.core" || sym.namespaceName == "kinet.io")) {
             if (std::find(markPrograms.begin(), markPrograms.end(), sym.program) == markPrograms.end()) {
                 markPrograms.push_back(sym.program);
             }
@@ -1486,6 +1486,19 @@ void Compiler::compileDestroyWrapper(const sema::ClassSymbol& cls,
         emit(encodeABC(OpCode::Mov, cBase, 0), 0);
         emit(encodeABx(OpCode::HostCall, cBase, static_cast<uint16_t>(HostFuncId::ThreadFree)), 0);
         regTop_ = savedTop;
+    }
+    if (cls.namespaceName == "kinet.io" && cls.decl) {
+        std::optional<HostFuncId> ioFree;
+        if (cls.decl->name == "File") ioFree = HostFuncId::FileFree;
+        else if (cls.decl->name == "FileReader") ioFree = HostFuncId::FileReaderClose;
+        else if (cls.decl->name == "FileWriter") ioFree = HostFuncId::FileWriterClose;
+        if (ioFree) {
+            const uint8_t savedTop = regTop_;
+            const uint8_t cBase = allocRegs(1);
+            emit(encodeABC(OpCode::Mov, cBase, 0), 0);
+            emit(encodeABx(OpCode::HostCall, cBase, static_cast<uint16_t>(*ioFree)), 0);
+            regTop_ = savedTop;
+        }
     }
 
     popScope(0);
@@ -4959,6 +4972,19 @@ uint8_t Compiler::compileNew(sema::TypeID clsType,
     }
 
     if (const sema::ClassSymbol* clsSym = sema_->findClassByType(clsType);
+        clsSym && clsSym->namespaceName == "kinet.io" && clsSym->decl->name == "File") {
+        const uint8_t initReg = allocRegs(1 + kStringSlots);
+        emit(encodeABC(OpCode::Mov, initReg, callBase), span.line);
+        if (args && !args->empty()) {
+            const uint8_t r = compileExpr(*(*args)[0].value, static_cast<uint8_t>(initReg + 1), sema::kStringType);
+            if (r != static_cast<uint8_t>(initReg + 1)) {
+                emit(encodeABC(OpCode::StrClone, static_cast<uint8_t>(initReg + 1), r), span.line);
+            }
+        }
+        emit(encodeABx(OpCode::HostCall, initReg, static_cast<uint16_t>(HostFuncId::FileNew)), span.line);
+    }
+
+    if (const sema::ClassSymbol* clsSym = sema_->findClassByType(clsType);
         clsSym && clsSym->namespaceName == "kinet.core" &&
         (clsSym->decl->name == "AtomicInt" || clsSym->decl->name == "AtomicBool")) {
         const uint8_t initReg = allocRegs(2);
@@ -5114,8 +5140,11 @@ uint8_t Compiler::compileCall(const frontend::CallExpr& expr,
 
     if (sig->ownerClass == "Console" && sig->name == "log" && !expr.args.empty()) {
         const uint8_t savedTop = regTop_;
-        const sema::TypeID aType = exprType(*expr.args[0].value);
+        sema::TypeID aType = exprType(*expr.args[0].value);
         const uint8_t aReg = compileExpr(*expr.args[0].value);
+        if (sema_->types.get(aType).kind == sema::TypeKind::Exceptional) {
+            aType = sema_->types.get(aType).inner;
+        }
 
         if (aType == sema::kStringType) {
             emit(encodeABC(OpCode::PrintStr, aReg), span.line);
@@ -6342,6 +6371,176 @@ std::optional<uint8_t> Compiler::tryCompileConcurrencyIntrinsic(const sema::Meth
                                                                 core::Span span) {
     const std::string_view cls = sig.ownerClass;
     const std::string_view fn = sig.name;
+
+    if (cls == "File") {
+        const uint8_t savedTop = regTop_;
+        auto ioExClsIdx = [&]() -> int64_t {
+            if (auto exTid = sema_->types.lookupByFqn("kinet.io.IOException")) {
+                if (const ClassLayout* exLay = findLayout(*exTid)) return static_cast<int64_t>(exLay->classIdx);
+            }
+            return 0xFFFF;
+        };
+        if (fn == "path") {
+            const uint8_t callBase = allocRegs(kStringSlots);
+            emit(encodeABC(OpCode::Mov, callBase, receiverReg.value_or(0)), span.line);
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::FilePath)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::MovN, dst, callBase, kStringSlots), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "exists") {
+            const uint8_t callBase = allocRegs(1);
+            emit(encodeABC(OpCode::Mov, callBase, receiverReg.value_or(0)), span.line);
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::FileExists)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::Mov, dst, callBase), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "size" || fn == "remove") {
+            const uint8_t callBase = allocRegs(2);
+            emit(encodeABC(OpCode::Mov, callBase, receiverReg.value_or(0)), span.line);
+            emitIntConst(static_cast<uint8_t>(callBase + 1), ioExClsIdx(), span.line);
+            const HostFuncId hid = (fn == "size") ? HostFuncId::FileSize : HostFuncId::FileRemove;
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(hid)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::MovN, dst, callBase, 2), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "readAll") {
+            const uint8_t callBase = allocRegs(kStringSlots + 1);
+            emit(encodeABC(OpCode::Mov, callBase, receiverReg.value_or(0)), span.line);
+            emitIntConst(static_cast<uint8_t>(callBase + 1), ioExClsIdx(), span.line);
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::FileReadAll)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::MovN, dst, callBase, static_cast<uint8_t>(kStringSlots + 1)), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "write" || fn == "append") {
+            const uint8_t callBase = allocRegs(2 + kStringSlots);
+            emit(encodeABC(OpCode::Mov, callBase, receiverReg.value_or(0)), span.line);
+            emitIntConst(static_cast<uint8_t>(callBase + 1), ioExClsIdx(), span.line);
+            if (args && !args->empty()) {
+                const uint8_t r = compileExpr(*(*args)[0].value, static_cast<uint8_t>(callBase + 2), sema::kStringType);
+                if (r != static_cast<uint8_t>(callBase + 2)) {
+                    emit(encodeABC(OpCode::StrClone, static_cast<uint8_t>(callBase + 2), r), span.line);
+                }
+            }
+            const HostFuncId hid = (fn == "write") ? HostFuncId::FileWrite : HostFuncId::FileAppend;
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(hid)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::MovN, dst, callBase, 2), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "openReader") {
+            uint16_t rClsIdx = 0xFFFFu;
+            if (auto rTid = sema_->types.lookupByFqn("kinet.io.FileReader")) {
+                if (const ClassLayout* rLay = findLayout(*rTid)) rClsIdx = rLay->classIdx;
+            }
+            const uint8_t callBase = allocRegs(3);
+            emit(encodeABC(OpCode::Mov, callBase, receiverReg.value_or(0)), span.line);
+            emitIntConst(static_cast<uint8_t>(callBase + 1), ioExClsIdx(), span.line);
+            emitIntConst(static_cast<uint8_t>(callBase + 2), static_cast<int64_t>(rClsIdx), span.line);
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::FileOpenReader)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::MovN, dst, callBase, 2), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "openWriter") {
+            uint16_t wClsIdx = 0xFFFFu;
+            if (auto wTid = sema_->types.lookupByFqn("kinet.io.FileWriter")) {
+                if (const ClassLayout* wLay = findLayout(*wTid)) wClsIdx = wLay->classIdx;
+            }
+            const uint8_t callBase = allocRegs(4);
+            emit(encodeABC(OpCode::Mov, callBase, receiverReg.value_or(0)), span.line);
+            emitIntConst(static_cast<uint8_t>(callBase + 1), ioExClsIdx(), span.line);
+            emitIntConst(static_cast<uint8_t>(callBase + 2), static_cast<int64_t>(wClsIdx), span.line);
+            if (args && !args->empty()) {
+                const uint8_t r = compileExpr(*(*args)[0].value, static_cast<uint8_t>(callBase + 3), sema::kBoolType);
+                if (r != static_cast<uint8_t>(callBase + 3)) emit(encodeABC(OpCode::Mov, static_cast<uint8_t>(callBase + 3), r), span.line);
+            } else {
+                emit(encodeABC(OpCode::LoadBool, static_cast<uint8_t>(callBase + 3), 0), span.line);
+            }
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::FileOpenWriter)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::MovN, dst, callBase, 2), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+    }
+
+    if (cls == "FileReader") {
+        const uint8_t savedTop = regTop_;
+        auto ioExClsIdx = [&]() -> int64_t {
+            if (auto exTid = sema_->types.lookupByFqn("kinet.io.IOException")) {
+                if (const ClassLayout* exLay = findLayout(*exTid)) return static_cast<int64_t>(exLay->classIdx);
+            }
+            return 0xFFFF;
+        };
+        if (fn == "close") {
+            const uint8_t callBase = allocRegs(1);
+            emit(encodeABC(OpCode::Mov, callBase, receiverReg.value_or(0)), span.line);
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::FileReaderClose)), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "readAll") {
+            const uint8_t callBase = allocRegs(kStringSlots + 1);
+            emit(encodeABC(OpCode::Mov, callBase, receiverReg.value_or(0)), span.line);
+            emitIntConst(static_cast<uint8_t>(callBase + 1), ioExClsIdx(), span.line);
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::FileReaderReadAll)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::MovN, dst, callBase, static_cast<uint8_t>(kStringSlots + 1)), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "read") {
+            const uint8_t callBase = allocRegs(kStringSlots + 1);
+            emit(encodeABC(OpCode::Mov, callBase, receiverReg.value_or(0)), span.line);
+            emitIntConst(static_cast<uint8_t>(callBase + 1), ioExClsIdx(), span.line);
+            if (args && !args->empty()) {
+                const uint8_t r = compileExpr(*(*args)[0].value, static_cast<uint8_t>(callBase + 2), sema::kIntType);
+                if (r != static_cast<uint8_t>(callBase + 2)) emit(encodeABC(OpCode::Mov, static_cast<uint8_t>(callBase + 2), r), span.line);
+            } else {
+                emitIntConst(static_cast<uint8_t>(callBase + 2), 4096, span.line);
+            }
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::FileReaderRead)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::MovN, dst, callBase, static_cast<uint8_t>(kStringSlots + 1)), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+    }
+
+    if (cls == "FileWriter") {
+        const uint8_t savedTop = regTop_;
+        auto ioExClsIdx = [&]() -> int64_t {
+            if (auto exTid = sema_->types.lookupByFqn("kinet.io.IOException")) {
+                if (const ClassLayout* exLay = findLayout(*exTid)) return static_cast<int64_t>(exLay->classIdx);
+            }
+            return 0xFFFF;
+        };
+        if (fn == "flush" || fn == "close") {
+            const uint8_t callBase = allocRegs(1);
+            emit(encodeABC(OpCode::Mov, callBase, receiverReg.value_or(0)), span.line);
+            const HostFuncId hid = (fn == "flush") ? HostFuncId::FileWriterFlush : HostFuncId::FileWriterClose;
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(hid)), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "write" || fn == "append") {
+            const uint8_t callBase = allocRegs(2 + kStringSlots);
+            emit(encodeABC(OpCode::Mov, callBase, receiverReg.value_or(0)), span.line);
+            emitIntConst(static_cast<uint8_t>(callBase + 1), ioExClsIdx(), span.line);
+            if (args && !args->empty()) {
+                const uint8_t r = compileExpr(*(*args)[0].value, static_cast<uint8_t>(callBase + 2), sema::kStringType);
+                if (r != static_cast<uint8_t>(callBase + 2)) {
+                    emit(encodeABC(OpCode::StrClone, static_cast<uint8_t>(callBase + 2), r), span.line);
+                }
+            }
+            const HostFuncId hid = (fn == "write") ? HostFuncId::FileWriterWrite : HostFuncId::FileWriterAppend;
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(hid)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::MovN, dst, callBase, 2), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+    }
 
     if (cls == "AtomicInt") {
         const uint8_t savedTop = regTop_;

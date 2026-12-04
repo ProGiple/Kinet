@@ -12,6 +12,7 @@ target_sources(kinet-core INTERFACE
         ${CMAKE_CURRENT_SOURCE_DIR}/libs/kinet-core/include/kinet/core/Span.h
         ${CMAKE_CURRENT_SOURCE_DIR}/libs/kinet-core/include/kinet/core/Diagnostics.hpp
         ${CMAKE_CURRENT_SOURCE_DIR}/libs/kinet-core/include/kinet/core/PropsConfig.hpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/libs/kinet-core/include/kinet/core/StdlibLoader.hpp
 )
 target_include_directories(kinet-core INTERFACE
         ${CMAKE_CURRENT_SOURCE_DIR}/libs/kinet-core/include
@@ -22,6 +23,8 @@ add_library(kinet-frontend STATIC
         libs/kinet-frontend/include/kinet/frontend/Lexer.hpp
         libs/kinet-frontend/include/kinet/frontend/Ast.hpp
         libs/kinet-frontend/include/kinet/frontend/Parser.hpp
+        libs/kinet-frontend/include/kinet/frontend/CHeaderParser.hpp
+        libs/kinet-frontend/include/kinet/frontend/CppBridgeGen.hpp
         libs/kinet-frontend/src/Lexer.cpp
         libs/kinet-frontend/src/Parser.cpp
 )
@@ -70,10 +73,17 @@ add_executable(kn apps/kinet-cli/src/main.cpp)
 target_link_libraries(kn PRIVATE kinet-vm)
 target_compile_definitions(kn PRIVATE KINET_STDLIB_DIR="${CMAKE_CURRENT_SOURCE_DIR}/stdlib")
 
+enable_testing()
+add_executable(kn_tests tests/main.cpp)
+target_link_libraries(kn_tests PRIVATE kinet-vm)
+target_compile_definitions(kn_tests PRIVATE KINET_STDLIB_DIR="${CMAKE_CURRENT_SOURCE_DIR}/stdlib")
+add_test(NAME kinet_suite COMMAND kn_tests)
+
 if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(kinet-frontend PRIVATE -Wall -Wextra -Wpedantic)
     target_compile_options(kinet-sema PRIVATE -Wall -Wextra -Wpedantic)
     target_compile_options(kinet-ir PRIVATE -Wall -Wextra -Wpedantic)
     target_compile_options(kinet-vm PRIVATE -Wall -Wextra -Wpedantic)
     target_compile_options(kn PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(kn_tests PRIVATE -Wall -Wextra -Wpedantic)
 endif()

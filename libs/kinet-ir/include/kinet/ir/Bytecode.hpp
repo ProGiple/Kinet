@@ -541,7 +541,27 @@ enum class HostFuncId : uint16_t {
     RawPtrWrite = 513,
     RawPtrOffset = 514,
     RawPtrIsNull = 515,
-    RawPtrAddress = 516
+    RawPtrAddress = 516,
+
+    // Stage 6.3c kinet.io
+    FileNew = 520,
+    FileFree = 521,
+    FilePath = 522,
+    FileExists = 523,
+    FileSize = 524,
+    FileReadAll = 525,
+    FileWrite = 526,
+    FileAppend = 527,
+    FileRemove = 528,
+    FileOpenReader = 529,
+    FileOpenWriter = 530,
+    FileReaderRead = 531,
+    FileReaderReadAll = 532,
+    FileReaderClose = 533,
+    FileWriterWrite = 534,
+    FileWriterAppend = 535,
+    FileWriterFlush = 536,
+    FileWriterClose = 537
 };
 
 constexpr uint32_t encodeABC(OpCode op, uint8_t a, uint8_t b = 0, uint8_t c = 0) noexcept {

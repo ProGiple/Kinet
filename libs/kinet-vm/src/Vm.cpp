@@ -11,6 +11,8 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <deque>
+#include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <limits>
 #include <memory>
@@ -279,6 +281,10 @@ struct VirtualMachine::ConcurrencyRuntime {
     std::unordered_map<uint64_t, std::shared_ptr<ChannelBox>> channels{};
     std::unordered_map<uint64_t, std::shared_ptr<SharedBox>> shareds{};
     std::unordered_map<uint64_t, std::shared_ptr<IncomingBox>> incomings{};
+    std::unordered_map<uint64_t, std::string> filePaths{};
+    std::unordered_map<uint64_t, std::unique_ptr<std::ifstream>> fileReaders{};
+    std::unordered_map<uint64_t, std::unique_ptr<std::ofstream>> fileWriters{};
+    uint64_t nextIoId = 1;
     std::unordered_map<ObjectHeader*, std::shared_ptr<ThreadBox>> threads{};
 
     static void destroyBoxPayload(uint8_t elemKind,
@@ -305,6 +311,10 @@ struct VirtualMachine::ConcurrencyRuntime {
         shareds.clear();
         incomings.clear();
         threads.clear();
+        filePaths.clear();
+        fileReaders.clear();
+        fileWriters.clear();
+        nextIoId = 1;
         nextHandle = 1;
     }
 
@@ -2466,6 +2476,301 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
             if (!obj) { outError = "NullPointerException in AtomicBool"; return false; }
             std::atomic_ref<uint64_t>(heap_.objectSlots(obj)[0])
                 .store(baseRegs[1] != 0 ? 1u : 0u, std::memory_order_release);
+            return true;
+        }
+
+        // kinet.io (File, FileReader, FileWriter)
+        case HostFuncId::FileNew: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in File"; return false; }
+            StringFrame sf = StringFrame::loadFromSlots(baseRegs + 1);
+            std::string p(sf.view());
+            sf.destroy();
+            std::lock_guard<std::mutex> lk(rt_->regMutex);
+            const uint64_t id = rt_->nextIoId++;
+            rt_->filePaths.emplace(id, std::move(p));
+            heap_.objectSlots(obj)[0] = id;
+            return true;
+        }
+        case HostFuncId::FileFree: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (obj) {
+                const uint64_t id = heap_.objectSlots(obj)[0];
+                if (id != 0) {
+                    std::lock_guard<std::mutex> lk(rt_->regMutex);
+                    rt_->filePaths.erase(id);
+                    heap_.objectSlots(obj)[0] = 0;
+                }
+            }
+            return true;
+        }
+        case HostFuncId::FilePath: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in File.path"; return false; }
+            std::string p;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->filePaths.find(heap_.objectSlots(obj)[0]); it != rt_->filePaths.end()) p = it->second;
+            }
+            storeStr(p);
+            return true;
+        }
+        case HostFuncId::FileExists: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in File.exists"; return false; }
+            std::string p;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->filePaths.find(heap_.objectSlots(obj)[0]); it != rt_->filePaths.end()) p = it->second;
+            }
+            std::error_code ec;
+            storeBool(std::filesystem::exists(p, ec));
+            return true;
+        }
+        case HostFuncId::FileSize: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in File.size"; return false; }
+            const uint16_t exClsIdx = static_cast<uint16_t>(baseRegs[1]);
+            std::string p;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->filePaths.find(heap_.objectSlots(obj)[0]); it != rt_->filePaths.end()) p = it->second;
+            }
+            std::error_code ec;
+            const auto sz = std::filesystem::file_size(p, ec);
+            if (ec) {
+                baseRegs[0] = 0u;
+                ObjectHeader* exObj = (exClsIdx < module.classes.size())
+                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Safe, &module) : nullptr;
+                if (exObj) StringFrame::storeToSlots(heap_.objectSlots(exObj), StringFrame::makeFromView("File.size failed: " + p));
+                baseRegs[1] = fromObjPtr(exObj);
+            } else {
+                baseRegs[0] = fromI64(static_cast<int64_t>(sz));
+                baseRegs[1] = 0u;
+            }
+            return true;
+        }
+        case HostFuncId::FileRemove: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in File.remove"; return false; }
+            const uint16_t exClsIdx = static_cast<uint16_t>(baseRegs[1]);
+            std::string p;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->filePaths.find(heap_.objectSlots(obj)[0]); it != rt_->filePaths.end()) p = it->second;
+            }
+            std::error_code ec;
+            const bool removed = std::filesystem::remove(p, ec);
+            if (ec) {
+                baseRegs[0] = 0u;
+                ObjectHeader* exObj = (exClsIdx < module.classes.size())
+                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Safe, &module) : nullptr;
+                if (exObj) StringFrame::storeToSlots(heap_.objectSlots(exObj), StringFrame::makeFromView("File.remove failed: " + p));
+                baseRegs[1] = fromObjPtr(exObj);
+            } else {
+                baseRegs[0] = removed ? 1u : 0u;
+                baseRegs[1] = 0u;
+            }
+            return true;
+        }
+        case HostFuncId::FileReadAll: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in File.readAll"; return false; }
+            const uint16_t exClsIdx = static_cast<uint16_t>(baseRegs[1]);
+            std::string p;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->filePaths.find(heap_.objectSlots(obj)[0]); it != rt_->filePaths.end()) p = it->second;
+            }
+            std::ifstream ifs(p, std::ios::binary);
+            if (!ifs) {
+                std::memset(baseRegs, 0, ir::kStringSlots * sizeof(uint64_t));
+                ObjectHeader* exObj = (exClsIdx < module.classes.size())
+                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Safe, &module) : nullptr;
+                if (exObj) StringFrame::storeToSlots(heap_.objectSlots(exObj), StringFrame::makeFromView("Cannot open file for reading: " + p));
+                baseRegs[ir::kStringSlots] = fromObjPtr(exObj);
+            } else {
+                std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(content));
+                baseRegs[ir::kStringSlots] = 0u;
+            }
+            return true;
+        }
+        case HostFuncId::FileWrite:
+        case HostFuncId::FileAppend: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in File.write"; return false; }
+            const uint16_t exClsIdx = static_cast<uint16_t>(baseRegs[1]);
+            StringFrame dataSf = StringFrame::loadFromSlots(baseRegs + 2);
+            const std::string data(dataSf.view());
+            dataSf.destroy();
+            std::string p;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->filePaths.find(heap_.objectSlots(obj)[0]); it != rt_->filePaths.end()) p = it->second;
+            }
+            const auto mode = (static_cast<HostFuncId>(hostId) == HostFuncId::FileAppend)
+                ? (std::ios::binary | std::ios::app)
+                : (std::ios::binary | std::ios::trunc);
+            std::ofstream ofs(p, mode);
+            if (!ofs) {
+                baseRegs[0] = 0u;
+                ObjectHeader* exObj = (exClsIdx < module.classes.size())
+                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Safe, &module) : nullptr;
+                if (exObj) StringFrame::storeToSlots(heap_.objectSlots(exObj), StringFrame::makeFromView("Cannot open file for writing: " + p));
+                baseRegs[1] = fromObjPtr(exObj);
+            } else {
+                ofs.write(data.data(), static_cast<std::streamsize>(data.size()));
+                baseRegs[0] = ofs.good() ? 1u : 0u;
+                baseRegs[1] = 0u;
+            }
+            return true;
+        }
+        case HostFuncId::FileOpenReader: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in File.openReader"; return false; }
+            const uint16_t exClsIdx = static_cast<uint16_t>(baseRegs[1]);
+            const uint16_t rClsIdx = static_cast<uint16_t>(baseRegs[2]);
+            std::string p;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->filePaths.find(heap_.objectSlots(obj)[0]); it != rt_->filePaths.end()) p = it->second;
+            }
+            auto ifs = std::make_unique<std::ifstream>(p, std::ios::binary);
+            if (!ifs->is_open()) {
+                baseRegs[0] = 0u;
+                ObjectHeader* exObj = (exClsIdx < module.classes.size())
+                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Safe, &module) : nullptr;
+                if (exObj) StringFrame::storeToSlots(heap_.objectSlots(exObj), StringFrame::makeFromView("Cannot open FileReader: " + p));
+                baseRegs[1] = fromObjPtr(exObj);
+            } else {
+                ObjectHeader* rObj = (rClsIdx < module.classes.size())
+                    ? heap_.allocObject(rClsIdx, module.classes[rClsIdx].totalSlots, HeapColor::Owned, &module) : nullptr;
+                if (!rObj) { outError = "OutOfMemoryError in File.openReader"; return false; }
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                const uint64_t id = rt_->nextIoId++;
+                rt_->fileReaders.emplace(id, std::move(ifs));
+                heap_.objectSlots(rObj)[0] = id;
+                baseRegs[0] = fromObjPtr(rObj);
+                baseRegs[1] = 0u;
+            }
+            return true;
+        }
+        case HostFuncId::FileOpenWriter: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in File.openWriter"; return false; }
+            const uint16_t exClsIdx = static_cast<uint16_t>(baseRegs[1]);
+            const uint16_t wClsIdx = static_cast<uint16_t>(baseRegs[2]);
+            const bool isApp = (baseRegs[3] != 0);
+            std::string p;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->filePaths.find(heap_.objectSlots(obj)[0]); it != rt_->filePaths.end()) p = it->second;
+            }
+            auto ofs = std::make_unique<std::ofstream>(p, isApp ? (std::ios::binary | std::ios::app) : (std::ios::binary | std::ios::trunc));
+            if (!ofs->is_open()) {
+                baseRegs[0] = 0u;
+                ObjectHeader* exObj = (exClsIdx < module.classes.size())
+                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Safe, &module) : nullptr;
+                if (exObj) StringFrame::storeToSlots(heap_.objectSlots(exObj), StringFrame::makeFromView("Cannot open FileWriter: " + p));
+                baseRegs[1] = fromObjPtr(exObj);
+            } else {
+                ObjectHeader* wObj = (wClsIdx < module.classes.size())
+                    ? heap_.allocObject(wClsIdx, module.classes[wClsIdx].totalSlots, HeapColor::Owned, &module) : nullptr;
+                if (!wObj) { outError = "OutOfMemoryError in File.openWriter"; return false; }
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                const uint64_t id = rt_->nextIoId++;
+                rt_->fileWriters.emplace(id, std::move(ofs));
+                heap_.objectSlots(wObj)[0] = id;
+                baseRegs[0] = fromObjPtr(wObj);
+                baseRegs[1] = 0u;
+            }
+            return true;
+        }
+        case HostFuncId::FileReaderRead:
+        case HostFuncId::FileReaderReadAll: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in FileReader"; return false; }
+            const uint16_t exClsIdx = static_cast<uint16_t>(baseRegs[1]);
+            const size_t maxBytes = (static_cast<HostFuncId>(hostId) == HostFuncId::FileReaderRead)
+                ? static_cast<size_t>(std::max<int64_t>(0, asI64(baseRegs[2]))) : 0u;
+            std::lock_guard<std::mutex> lk(rt_->regMutex);
+            auto it = rt_->fileReaders.find(heap_.objectSlots(obj)[0]);
+            if (it == rt_->fileReaders.end() || !it->second || !it->second->is_open()) {
+                std::memset(baseRegs, 0, ir::kStringSlots * sizeof(uint64_t));
+                ObjectHeader* exObj = (exClsIdx < module.classes.size())
+                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Safe, &module) : nullptr;
+                if (exObj) StringFrame::storeToSlots(heap_.objectSlots(exObj), StringFrame::makeFromView("FileReader is closed"));
+                baseRegs[ir::kStringSlots] = fromObjPtr(exObj);
+            } else {
+                std::string content;
+                if (static_cast<HostFuncId>(hostId) == HostFuncId::FileReaderReadAll) {
+                    content.assign(std::istreambuf_iterator<char>(*it->second), std::istreambuf_iterator<char>());
+                } else {
+                    content.resize(maxBytes);
+                    it->second->read(content.data(), static_cast<std::streamsize>(maxBytes));
+                    content.resize(static_cast<size_t>(it->second->gcount()));
+                }
+                StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(content));
+                baseRegs[ir::kStringSlots] = 0u;
+            }
+            return true;
+        }
+        case HostFuncId::FileReaderClose: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (obj) {
+                const uint64_t id = heap_.objectSlots(obj)[0];
+                if (id != 0) {
+                    std::lock_guard<std::mutex> lk(rt_->regMutex);
+                    rt_->fileReaders.erase(id);
+                    heap_.objectSlots(obj)[0] = 0;
+                }
+            }
+            return true;
+        }
+        case HostFuncId::FileWriterWrite:
+        case HostFuncId::FileWriterAppend: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in FileWriter"; return false; }
+            const uint16_t exClsIdx = static_cast<uint16_t>(baseRegs[1]);
+            StringFrame dataSf = StringFrame::loadFromSlots(baseRegs + 2);
+            const std::string data(dataSf.view());
+            dataSf.destroy();
+            std::lock_guard<std::mutex> lk(rt_->regMutex);
+            auto it = rt_->fileWriters.find(heap_.objectSlots(obj)[0]);
+            if (it == rt_->fileWriters.end() || !it->second || !it->second->is_open()) {
+                baseRegs[0] = 0u;
+                ObjectHeader* exObj = (exClsIdx < module.classes.size())
+                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Safe, &module) : nullptr;
+                if (exObj) StringFrame::storeToSlots(heap_.objectSlots(exObj), StringFrame::makeFromView("FileWriter is closed"));
+                baseRegs[1] = fromObjPtr(exObj);
+            } else {
+                it->second->write(data.data(), static_cast<std::streamsize>(data.size()));
+                baseRegs[0] = it->second->good() ? 1u : 0u;
+                baseRegs[1] = 0u;
+            }
+            return true;
+        }
+        case HostFuncId::FileWriterFlush: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (obj) {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->fileWriters.find(heap_.objectSlots(obj)[0]); it != rt_->fileWriters.end() && it->second) {
+                    it->second->flush();
+                }
+            }
+            return true;
+        }
+        case HostFuncId::FileWriterClose: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (obj) {
+                const uint64_t id = heap_.objectSlots(obj)[0];
+                if (id != 0) {
+                    std::lock_guard<std::mutex> lk(rt_->regMutex);
+                    rt_->fileWriters.erase(id);
+                    heap_.objectSlots(obj)[0] = 0;
+                }
+            }
             return true;
         }
         case HostFuncId::AtomicBoolGet: {
