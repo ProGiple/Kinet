@@ -132,7 +132,7 @@ function parseKnSource(source, filePath) {
         }
     }
 
-    const typeRe = /^\s*(?:(public|private|protected|package-protected|project-protected|api-protected|internal)\s+)?(?:(sealed)\s+)?(?:(scoped|safe|manual)\s+)?(class|frame|contract|lambda-contract|enum|mark-processor|mark)\s+([A-Za-z_][A-Za-z0-9_]*)(?:<([^>]+)>)?\s*\{/;
+    const typeRe = /^\s*(?:(public|private|protected|package-protected|project-protected|api-protected|internal)\s+)?(?:(sealed)\s+)?(?:(scoped|safe|manual)\s+)?(class|frame|contract|lambda-contract|enum|mark-processor|mark)\s+([A-Za-z_][A-Za-z0-9_]*)(?:<([^>]+)>)?(?:\s*=[^;{]+)?\s*\{/;
     const fieldRe = /^\s*(?:(public|private|protected|package-protected|project-protected|api-protected|internal)\s+)?(?:(class-manage|lock|scoped|safe|manual)\s+)*field\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([^=;]+?)(?:\s*=.*)?;/;
     const methodHeadRe = /^\s*(?:(public|private|protected|package-protected|project-protected|api-protected|internal|override)\s+)?(?:(class-manage|async|lazy)\s+)*([A-Za-z_][A-Za-z0-9_-]*)(?:\s*\(([^)]*)\))?\s*\{/;
     const argRe = /^\s*(?:link\s+|provided\s+)?-arg\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([^=;]+?)(?:\s*=.*)?;/;
