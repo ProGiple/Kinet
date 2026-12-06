@@ -143,7 +143,24 @@ function parseKnSource(source, filePath) {
     let typeBraceDepth = 0;
     let methodBraceDepth = 0;
     let pendingNoGc = false;
+    let pendingMarks = new Set();
     let pendingDocLines = [];
+
+    const capitalizeField = (s) => s ? (s[0].toUpperCase() + s.slice(1)) : '';
+    const addSynthMethod = (clsSym, name, returnType, params, isClassManage, lineNum) => {
+        if (!clsSym.methods.some(m => m.name === name && m.params.length === params.length)) {
+            clsSym.methods.push({
+                name,
+                returnType,
+                access: 'public',
+                phase: '',
+                isClassManage,
+                params,
+                line: lineNum,
+                endLine: lineNum
+            });
+        }
+    };
 
     for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
@@ -163,6 +180,12 @@ function parseKnSource(source, filePath) {
 
         if (trimmed === '*no-gc') {
             pendingNoGc = true;
+            pendingMarks.add('no-gc');
+            continue;
+        }
+        if (/^\*[a-z][a-z0-9-]*/.test(trimmed)) {
+            const mk = trimmed.slice(1).split(/[\s(<-]/)[0];
+            pendingMarks.add(mk);
             continue;
         }
 
@@ -179,6 +202,7 @@ function parseKnSource(source, filePath) {
                     access: tm[1] || 'private',
                     color: tm[3] || (pendingNoGc ? 'scoped' : ''),
                     isNoGc: pendingNoGc,
+                    marks: new Set(pendingMarks),
                     doc: pendingDocLines.join('\n'),
                     namespace: ns,
                     fqn: ns ? `${ns}.${tm[5]}` : tm[5],
@@ -192,18 +216,34 @@ function parseKnSource(source, filePath) {
                 typeBraceDepth = braceDepth + 1;
             }
             pendingNoGc = false;
+            pendingMarks.clear();
             pendingDocLines = [];
         } else if (braceDepth === typeBraceDepth) {
             const fm = fieldRe.exec(line);
             if (fm) {
+                const fName = fm[3];
+                const fType = fm[4].trim();
+                const fLock = /\block\b/.test(line);
+                const fStatic = /\bclass-manage\b/.test(line);
                 currentType.fields.push({
-                    name: fm[3],
-                    type: fm[4].trim(),
+                    name: fName,
+                    type: fType,
                     access: fm[1] || 'private',
-                    isLock: /\block\b/.test(line),
-                    isClassManage: /\bclass-manage\b/.test(line),
+                    isLock: fLock,
+                    isClassManage: fStatic,
                     line: i + 1
                 });
+                const hasGetter = currentType.marks.has('data') || currentType.marks.has('getter') ||
+                                  pendingMarks.has('data') || pendingMarks.has('getter');
+                const hasSetter = !fLock && (currentType.marks.has('data') || currentType.marks.has('setter') ||
+                                  pendingMarks.has('data') || pendingMarks.has('setter'));
+                if (hasGetter) {
+                    addSynthMethod(currentType, 'get' + capitalizeField(fName), fType, [], fStatic, i + 1);
+                }
+                if (hasSetter) {
+                    addSynthMethod(currentType, 'set' + capitalizeField(fName), 'none', [{ name: 'value', type: fType, isLock: false, line: i + 1 }], fStatic, i + 1);
+                }
+                pendingMarks.clear();
             } else {
                 let phaseGuard = '';
                 let cleanLine = line;
@@ -227,6 +267,7 @@ function parseKnSource(source, filePath) {
                     currentType.methods.push(currentMethod);
                     methodBraceDepth = braceDepth + 1;
                 }
+                pendingMarks.clear();
             }
         } else if (currentMethod && braceDepth === methodBraceDepth) {
             const am = argRe.exec(line);
@@ -578,20 +619,49 @@ function resolveCompilerAndStdlib() {
     const root = folders.length > 0 ? folders[0].uri.fsPath : '';
 
     let compiler = (cfg.get('compilerPath') || '').trim();
-    if (!compiler && root) {
-        const candidates = [
-            path.join(root, 'build', 'release', 'kn'),
-            path.join(root, 'build', 'kn'),
-            path.join(root, 'cmake-build-debug', 'kn')
-        ];
+    const knExe = process.platform === 'win32' ? 'kn.exe' : 'kn';
+    const homeKn = path.join(os.homedir(), '.kinet', 'bin', knExe);
+    const localBinKn = path.join(os.homedir(), '.local', 'bin', knExe);
+    if (!compiler) {
+        const candidates = [];
+        if (root) {
+            candidates.push(
+                path.join(root, 'build', 'release', knExe),
+                path.join(root, 'build', knExe),
+                path.join(root, 'cmake-build-debug', knExe)
+            );
+        }
+        candidates.push(homeKn, localBinKn);
         compiler = candidates.find(p => fs.existsSync(p)) || 'kn';
     }
-    if (!compiler) compiler = 'kn';
 
     let stdlib = (cfg.get('stdlibPath') || '').trim();
     if (!stdlib && root) {
         const cand = path.join(root, 'stdlib');
         if (fs.existsSync(cand)) stdlib = cand;
+    }
+    if (!stdlib) {
+        const homeStdlib = path.join(os.homedir(), '.kinet', 'stdlib');
+        if (fs.existsSync(homeStdlib)) stdlib = homeStdlib;
+    }
+    if (!stdlib) {
+        try {
+            let binPath = compiler;
+            if (!path.isAbsolute(binPath)) {
+                const pathDirs = (process.env.PATH || '').split(path.delimiter);
+                for (const d of pathDirs) {
+                    const full = path.join(d, binPath);
+                    if (fs.existsSync(full)) { binPath = full; break; }
+                }
+            }
+            if (fs.existsSync(binPath)) {
+                const realBin = fs.realpathSync(binPath);
+                const repoStdlib = path.resolve(path.dirname(realBin), '..', '..', 'stdlib');
+                const shareStdlib = path.resolve(path.dirname(realBin), '..', 'share', 'kinet', 'stdlib');
+                if (fs.existsSync(repoStdlib)) stdlib = repoStdlib;
+                else if (fs.existsSync(shareStdlib)) stdlib = shareStdlib;
+            }
+        } catch (_) {}
     }
 
     return { compiler, stdlib, root };
@@ -767,7 +837,70 @@ function activate(context) {
         else doExec();
     }
 
+    async function installKinetToolchain() {
+        const cfg = vscode.workspace.getConfiguration('kinet');
+        const extInstallScript = path.resolve(context.extensionPath, '..', '..', 'scripts', 'install.sh');
+        const extInstallPs1 = path.resolve(context.extensionPath, '..', '..', 'scripts', 'install.ps1');
+        const hasLocalScript = process.platform === 'win32'
+            ? fs.existsSync(extInstallPs1)
+            : fs.existsSync(extInstallScript);
+
+        let term = vscode.window.terminals.find(t => t.name === 'Kinet Setup');
+        if (!term) term = vscode.window.createTerminal({ name: 'Kinet Setup' });
+        term.show(true);
+
+        if (hasLocalScript) {
+            if (process.platform === 'win32') {
+                term.sendText(`powershell -ExecutionPolicy Bypass -File "${extInstallPs1}"`);
+            } else {
+                term.sendText(`bash "${extInstallScript}"`);
+            }
+            vscode.window.showInformationMessage('Installing Kinet toolchain into ~/.kinet...');
+            return;
+        }
+
+        let repo = (cfg.get('releaseRepo') || '').trim();
+        if (!repo) {
+            repo = (await vscode.window.showInputBox({
+                prompt: 'Enter the Kinet GitHub repository (owner/repo) to download the toolchain from',
+                placeHolder: 'owner/kinet',
+                ignoreFocusOut: true
+            }) || '').trim();
+            if (!repo) return;
+            await cfg.update('releaseRepo', repo, vscode.ConfigurationTarget.Global);
+        }
+
+        if (process.platform === 'win32') {
+            term.sendText(`$s = Join-Path $env:TEMP "kinet_install.ps1"; Invoke-WebRequest -Uri "https://raw.githubusercontent.com/${repo}/main/scripts/install.ps1" -OutFile $s; powershell -ExecutionPolicy Bypass -File $s -Repo "${repo}"`);
+        } else {
+            term.sendText(`curl -fsSL "https://raw.githubusercontent.com/${repo}/main/scripts/install.sh" | bash -s -- --repo "${repo}"`);
+        }
+        vscode.window.showInformationMessage(`Downloading and installing Kinet from github.com/${repo}...`);
+    }
+
+    function isCompilerAvailable() {
+        const { compiler } = resolveCompilerAndStdlib();
+        if (path.isAbsolute(compiler)) return fs.existsSync(compiler);
+        const pathDirs = (process.env.PATH || '').split(path.delimiter);
+        return pathDirs.some(d => fs.existsSync(path.join(d, compiler)));
+    }
+
+    let promptedMissingCompiler = false;
+    function maybePromptMissingToolchain(doc) {
+        if (promptedMissingCompiler || !isKinetDoc(doc) || isCompilerAvailable()) return;
+        promptedMissingCompiler = true;
+        vscode.window.showWarningMessage(
+            'Kinet compiler (kn) was not found. Install the Kinet toolchain into ~/.kinet?',
+            'Install Kinet Toolchain'
+        ).then(choice => {
+            if (choice === 'Install Kinet Toolchain') {
+                installKinetToolchain();
+            }
+        });
+    }
+
     context.subscriptions.push(
+        vscode.commands.registerCommand('kinet.installToolchain', installKinetToolchain),
         vscode.commands.registerCommand('kinet.run', () => {
             const f = vscode.window.activeTextEditor?.document.uri.fsPath;
             if (f) runInTerminal(['run', f]);
@@ -1198,7 +1331,10 @@ function activate(context) {
         defProvider,
         vscode.window.onDidChangeActiveTextEditor(ed => {
             updateStatusBar();
-            if (ed) runCheckOnDocument(ed.document, true);
+            if (ed) {
+                maybePromptMissingToolchain(ed.document);
+                runCheckOnDocument(ed.document, true);
+            }
         }),
         vscode.workspace.onDidSaveTextDocument(doc => {
             if (isKinetDoc(doc)) {
@@ -1215,6 +1351,7 @@ function activate(context) {
 
     rebuildIndex();
     if (vscode.window.activeTextEditor) {
+        maybePromptMissingToolchain(vscode.window.activeTextEditor.document);
         runCheckOnDocument(vscode.window.activeTextEditor.document, true);
     }
 

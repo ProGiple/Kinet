@@ -114,6 +114,10 @@
       {
         "command": "kinet.enableIconTheme",
         "title": "Kinet: Enable Kinet File Icons Theme"
+      },
+      {
+        "command": "kinet.installToolchain",
+        "title": "Kinet: Install / Update Kinet Toolchain (kn + stdlib)"
       }
     ],
     "menus": {
@@ -124,6 +128,16 @@
           "group": "navigation"
         }
       ]
+    },
+    "configurationDefaults": {
+      "[kinet]": {
+        "editor.acceptSuggestionOnEnter": "off",
+        "editor.tabCompletion": "on"
+      },
+      "[kinet-props]": {
+        "editor.acceptSuggestionOnEnter": "off",
+        "editor.tabCompletion": "on"
+      }
     },
     "configuration": {
       "title": "Kinet",
@@ -151,6 +165,11 @@
           ],
           "default": "explicit",
           "description": "Import style inserted on auto-import completion (`import pkg.Type;` vs `import pkg.*;`)."
+        },
+        "kinet.releaseRepo": {
+          "type": "string",
+          "default": "",
+          "description": "Optional GitHub owner/repo (e.g. 'myorg/kinet') used by 'Kinet: Install / Update Kinet Toolchain' when outside a local Kinet repository."
         }
       }
     },
