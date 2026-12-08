@@ -1,8 +1,22 @@
 namespace kinet.core;
 
+/// Standard console I/O utility for writing lines or formatted text to stdout and reading typed tokens from stdin.
+/// Backed by native VM host calls; `log` appends a newline while `print` writes without a trailing newline.
+*native
 *no-gc
 public class Console {
-    class-manage lock log {
+    public class-manage lock log {
         lock -arg value: any;
     }
+
+    public class-manage lock print {
+        lock -arg value: any;
+    }
+
+    public class-manage read (string) { return ""; }
+    public class-manage readLine (string) { return ""; }
+    public class-manage readInt (int) { return 0; }
+    public class-manage readLong (long) { return 0L; }
+    public class-manage readDouble (double) { return 0.0; }
+    public class-manage readBool (bool) { return false; }
 }

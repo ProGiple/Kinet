@@ -62,6 +62,20 @@ enum class HandleKind : uint8_t {
     PendingClass
 };
 
+struct PendingMarkArg {
+    std::string name{};
+    sema::TypeID type = sema::kIntType;
+    int64_t intVal = 0;
+    double floatVal = 0.0;
+    std::string strVal{};
+};
+
+struct PendingMarkSpec {
+    sema::TypeID markType = sema::kErrorType;
+    std::string kebabName{};
+    std::vector<PendingMarkArg> args{};
+};
+
 struct ArgData {
     sema::TypeID type = sema::kIntType;
     std::string explicitName{};
@@ -74,6 +88,7 @@ struct ArgData {
     sema::ParamMode mode = sema::ParamMode::Safe;
     bool hasExplicitMode = false;
     std::vector<sema::TypeID> markTypes{};
+    std::vector<PendingMarkSpec> markSpecs{};
 };
 
 struct MethodBuilderData {
@@ -96,6 +111,7 @@ struct MethodBuilderData {
     std::vector<uint64_t> ensureTpls{};
     std::vector<std::pair<frontend::DeferKind, uint64_t>> defers{};
     std::vector<sema::TypeID> markTypes{};
+    std::vector<PendingMarkSpec> markSpecs{};
     std::optional<uint64_t> bodyTplHandle{};
 };
 
@@ -113,6 +129,7 @@ struct FieldBuilderData {
     std::string chainField{};
     std::optional<uint64_t> initTplHandle{};
     std::vector<sema::TypeID> markTypes{};
+    std::vector<PendingMarkSpec> markSpecs{};
 };
 
 struct CtorBuilderData {
@@ -154,6 +171,7 @@ struct ClassBuilderData {
     std::vector<sema::TypeID> parents{};
     std::vector<sema::TypeID> contracts{};
     std::vector<sema::TypeID> markTypes{};
+    std::vector<PendingMarkSpec> markSpecs{};
     std::vector<std::string> enumEntries{};
     std::vector<uint64_t> fieldHandles{};
     std::vector<uint64_t> methodHandles{};
@@ -169,6 +187,7 @@ struct PendingMethodData {
     std::vector<std::pair<frontend::DeferKind, uint64_t>> defers{};
     std::vector<CtorBuilderData::BaseConstruct> baseConstructs{};
     std::optional<uint64_t> bodyTplHandle{};
+    std::vector<PendingMarkSpec> markSpecs{};
     bool isRegistered = false;
 };
 
@@ -177,6 +196,7 @@ struct PendingFieldData {
     sema::FieldSig sig{};
     std::unique_ptr<frontend::FieldDecl> decl{};
     std::optional<uint64_t> initTplHandle{};
+    std::vector<PendingMarkSpec> markSpecs{};
     bool isRegistered = false;
 };
 
@@ -238,8 +258,8 @@ struct ProcessorState {
     std::vector<TemplateInstance> templates{};
 
     ProcessorState() {
-        handles.emplace_back();   // index 0 reserved as null
-        templates.emplace_back(); // index 0 reserved
+        handles.emplace_back();
+        templates.emplace_back();
     }
 
     uint64_t allocHandle(TargetHandle th) {
@@ -399,7 +419,7 @@ inline std::optional<TemplateInstance> resolveTemplate(ProcessorState& st,
     return std::nullopt;
 }
 
-inline frontend::TypeRef cloneTypeRef(const frontend::TypeRef& src, sema::SemaContext* /*semaCtx*/) {
+inline frontend::TypeRef cloneTypeRef(const frontend::TypeRef& src, sema::SemaContext*  ) {
     return src;
 }
 
@@ -465,7 +485,6 @@ inline frontend::ExprPtr tryFoldTemplateExpr(const frontend::Expr* src,
         }
         return nullptr;
     }
-    // Check `(h.select <- method)` or `h.select`
     const frontend::MemberExpr* mem = std::get_if<frontend::MemberExpr>(&src->node);
     if (const auto* call = std::get_if<frontend::CallExpr>(&src->node)) {
         mem = std::get_if<frontend::MemberExpr>(&call->callee->node);
@@ -479,7 +498,6 @@ inline frontend::ExprPtr tryFoldTemplateExpr(const frontend::Expr* src,
             }
         }
     }
-    // Check `h.name`, `h.fqn`, `h.typeName` on captured handle/Class
     if (mem && (mem->member == "name" || mem->member == "fqn" || mem->member == "typeName")) {
         if (const auto* id = std::get_if<frontend::IdentExpr>(&mem->object->node)) {
             for (const auto& cap : tpl->captures) {
@@ -640,6 +658,10 @@ inline frontend::ExprPtr cloneExpr(const frontend::Expr* src,
             std::vector<frontend::ExprPtr> elems;
             for (const auto& el : node.elements) elems.push_back(cloneExpr(el.get(), tpl, semaCtx, st));
             return frontend::makeExpr(src->span, frontend::ArrayLiteralExpr{.elements = std::move(elems)});
+        } else if constexpr (std::is_same_v<T, frontend::TupleExpr>) {
+            std::vector<frontend::ExprPtr> elems;
+            for (const auto& el : node.elements) elems.push_back(cloneExpr(el.get(), tpl, semaCtx, st));
+            return frontend::makeExpr(src->span, frontend::TupleExpr{.elements = std::move(elems)});
         } else if constexpr (std::is_same_v<T, frontend::BuiltinOpExpr>) {
             std::optional<frontend::TypeRef> tr;
             if (node.targetType) tr = cloneTypeRef(*node.targetType, semaCtx);
@@ -1037,6 +1059,93 @@ inline ObjectHeader* materializeMarkObject(const frontend::Mark& mark,
     return obj;
 }
 
+inline PendingMarkSpec extractPendingMarkFromObj(uint64_t objRaw,
+                                                 const sema::SemaContext* semaCtx,
+                                                 const ir::BytecodeModule& mod,
+                                                 VmHeap& heap) {
+    PendingMarkSpec spec;
+    if (!semaCtx || objRaw == 0) return spec;
+    auto* obj = reinterpret_cast<ObjectHeader*>(static_cast<uintptr_t>(objRaw));
+    if (!obj || obj->classIdx >= mod.classes.size()) return spec;
+    const auto& rtCls = mod.classes[obj->classIdx];
+    spec.markType = rtCls.typeId;
+    const sema::ClassSymbol* clsSym = semaCtx->findClassByType(rtCls.typeId);
+    if (!clsSym || !clsSym->decl) return spec;
+    spec.kebabName = sema::pascalToKebab(clsSym->decl->name);
+
+    const uint64_t* slots = heap.objectSlots(obj);
+    uint16_t slotOff = 0;
+    for (const auto& fd : clsSym->decl->fields) {
+        auto fit = clsSym->fields.find(fd.name);
+        const sema::TypeID ft = (fit != clsSym->fields.end()) ? fit->second.type : sema::kIntType;
+        const uint16_t w = (ft == sema::kStringType) ? ir::kStringSlots : 1;
+        PendingMarkArg arg;
+        arg.name = std::string(fd.name);
+        arg.type = ft;
+        if (ft == sema::kStringType) {
+            arg.strVal = std::string(StringFrame::loadFromSlots(slots + slotOff).view());
+        } else if (ft == sema::kFloatType || ft == sema::kDoubleType) {
+            double d = 0.0;
+            std::memcpy(&d, slots + slotOff, sizeof(double));
+            arg.floatVal = d;
+        } else {
+            arg.intVal = static_cast<int64_t>(slots[slotOff]);
+        }
+        spec.args.push_back(std::move(arg));
+        slotOff = static_cast<uint16_t>(slotOff + w);
+    }
+    return spec;
+}
+
+inline frontend::Mark* synthesizeFrontendMark(sema::SemaContext& semaCtx,
+                                              const PendingMarkSpec& spec,
+                                              core::Span span) {
+    auto ownedMark = std::make_unique<frontend::Mark>();
+    ownedMark->span = span;
+    ownedMark->name = semaCtx.internString(spec.kebabName);
+
+    for (const auto& a : spec.args) {
+        frontend::LiteralExpr lit;
+        if (a.type == sema::kStringType) {
+            lit.kind = frontend::TokenKind::StringLiteral;
+            lit.value = semaCtx.internString("\"" + a.strVal + "\"");
+        } else if (a.type == sema::kBoolType) {
+            lit.kind = (a.intVal != 0) ? frontend::TokenKind::KwTrue : frontend::TokenKind::KwFalse;
+            lit.value = (a.intVal != 0) ? "true" : "false";
+        } else if (a.type == sema::kFloatType || a.type == sema::kDoubleType) {
+            lit.kind = frontend::TokenKind::FloatLiteral;
+            lit.value = semaCtx.internString(std::to_string(a.floatVal));
+        } else {
+            lit.kind = frontend::TokenKind::IntLiteral;
+            lit.value = semaCtx.internString(std::to_string(a.intVal));
+        }
+        auto exprPtr = frontend::makeExpr(span, std::move(lit));
+        frontend::CallArg callArg;
+        callArg.name = semaCtx.internString(a.name);
+        callArg.value = std::move(exprPtr);
+        ownedMark->args.push_back(std::move(callArg));
+    }
+
+    frontend::Mark* ptr = ownedMark.get();
+    semaCtx.ownedMarks.push_back(std::move(ownedMark));
+    return ptr;
+}
+
+inline void applyDynamicPendingMark(sema::SemaContext* semaCtx,
+                                    const PendingMarkSpec& spec,
+                                    core::Span span,
+                                    sema::MarkTarget target,
+                                    sema::ClassSymbol* cls,
+                                    sema::FieldSig* field,
+                                    sema::MethodSig* method,
+                                    sema::ParamSig* param) {
+    if (!semaCtx || spec.kebabName.empty()) return;
+    frontend::Mark* synMark = synthesizeFrontendMark(*semaCtx, spec, span);
+    if (semaCtx->applyDynamicMark) {
+        semaCtx->applyDynamicMark(*synMark, target, cls, field, method, param);
+    }
+}
+
 inline bool handleCompileTargetHostCall(sema::SemaContext* semaCtx,
                                         const ir::BytecodeModule& procMod,
                                         ProcessorState& st,
@@ -1121,7 +1230,6 @@ inline bool handleCompileTargetHostCall(sema::SemaContext* semaCtx,
         return sema::pascalToKebab(semaCtx->types.get(static_cast<sema::TypeID>(clsHandle)).name);
     };
 
-    // Static factories (`Types.*`, `CompileArgument.builder`, `CompileArgument.of`)
     switch (static_cast<HostFuncId>(hostId)) {
         case HostFuncId::TypesTuple: {
             if (!semaCtx) { baseRegs[0] = 0; return true; }
@@ -1168,7 +1276,6 @@ inline bool handleCompileTargetHostCall(sema::SemaContext* semaCtx,
         default: break;
     }
 
-    // Handle `Class` (TypeID, tag == 0) passed directly as `TypeMeta` / `Class`
     if ((selfRaw & kTagMask) == 0 && selfRaw != 0) {
         const sema::TypeID tid = static_cast<sema::TypeID>(selfRaw);
         const sema::ClassSymbol* clsSym = semaCtx ? semaCtx->findClassByType(tid) : nullptr;
@@ -1293,7 +1400,6 @@ inline bool handleCompileTargetHostCall(sema::SemaContext* semaCtx,
         return false;
     }
 
-    // Builders & CompileArgument handles
     if (thPtr->handleKind == HandleKind::ArgBuilder && thPtr->argData) {
         auto& ad = *thPtr->argData;
         switch (static_cast<HostFuncId>(hostId)) {
@@ -1309,7 +1415,29 @@ inline bool handleCompileTargetHostCall(sema::SemaContext* semaCtx,
                 ad.hasExplicitMode = true;
                 baseRegs[0] = selfRaw;
                 return true;
-            case HostFuncId::ArgBuilderAddMark:         ad.markTypes.push_back(static_cast<sema::TypeID>(argRegs[0])); baseRegs[0] = selfRaw; return true;
+            case HostFuncId::ArgBuilderAddMark: {
+                const sema::TypeID mt = static_cast<sema::TypeID>(argRegs[0]);
+                ad.markTypes.push_back(mt);
+                if (semaCtx) {
+                    if (auto* mCls = semaCtx->findClassByType(mt); mCls && mCls->decl) {
+                        PendingMarkSpec spec;
+                        spec.markType = mt;
+                        spec.kebabName = sema::pascalToKebab(mCls->decl->name);
+                        ad.markSpecs.push_back(std::move(spec));
+                    }
+                }
+                baseRegs[0] = selfRaw;
+                return true;
+            }
+            case HostFuncId::ArgBuilderAddMarkObj: {
+                PendingMarkSpec spec = extractPendingMarkFromObj(argRegs[0], semaCtx, procMod, heap);
+                if (!spec.kebabName.empty()) {
+                    ad.markTypes.push_back(spec.markType);
+                    ad.markSpecs.push_back(std::move(spec));
+                }
+                baseRegs[0] = selfRaw;
+                return true;
+            }
             case HostFuncId::ArgBuilderBuild: {
                 TargetHandle argH;
                 argH.handleKind = HandleKind::Argument;
@@ -1376,7 +1504,29 @@ inline bool handleCompileTargetHostCall(sema::SemaContext* semaCtx,
             case HostFuncId::MethodBuilderAddRequire: mb->requireTpls.push_back(argRegs[0]); baseRegs[0] = selfRaw; return true;
             case HostFuncId::MethodBuilderAddEnsure:  mb->ensureTpls.push_back(argRegs[0]); baseRegs[0] = selfRaw; return true;
             case HostFuncId::MethodBuilderAddDefer:   mb->defers.emplace_back(static_cast<frontend::DeferKind>(readEnumOrd(argRegs[0], heap)), argRegs[1]); baseRegs[0] = selfRaw; return true;
-            case HostFuncId::MethodBuilderAddMark:    mb->markTypes.push_back(static_cast<sema::TypeID>(argRegs[0])); baseRegs[0] = selfRaw; return true;
+            case HostFuncId::MethodBuilderAddMark: {
+                const sema::TypeID mt = static_cast<sema::TypeID>(argRegs[0]);
+                mb->markTypes.push_back(mt);
+                if (semaCtx) {
+                    if (auto* mCls = semaCtx->findClassByType(mt); mCls && mCls->decl) {
+                        PendingMarkSpec spec;
+                        spec.markType = mt;
+                        spec.kebabName = sema::pascalToKebab(mCls->decl->name);
+                        mb->markSpecs.push_back(std::move(spec));
+                    }
+                }
+                baseRegs[0] = selfRaw;
+                return true;
+            }
+            case HostFuncId::MethodBuilderAddMarkObj: {
+                PendingMarkSpec spec = extractPendingMarkFromObj(argRegs[0], semaCtx, procMod, heap);
+                if (!spec.kebabName.empty()) {
+                    mb->markTypes.push_back(spec.markType);
+                    mb->markSpecs.push_back(std::move(spec));
+                }
+                baseRegs[0] = selfRaw;
+                return true;
+            }
             case HostFuncId::MethodBuilderBody:       mb->bodyTplHandle = argRegs[0]; baseRegs[0] = selfRaw; return true;
             case HostFuncId::MethodBuilderBuild: {
                 if (!semaCtx) { baseRegs[0] = 0; return true; }
@@ -1419,6 +1569,7 @@ inline bool handleCompileTargetHostCall(sema::SemaContext* semaCtx,
                     pm->sig.returnType = sema::kNoneType;
                     pm->sig.inferReturnType = true;
                 }
+                pm->markSpecs = mb->markSpecs;
                 for (const sema::TypeID mt : mb->markTypes) {
                     if (auto* mCls = semaCtx->findClassByType(mt); mCls && mCls->decl) {
                         pm->sig.appliedMarks.push_back(sema::pascalToKebab(mCls->decl->name));
@@ -1461,7 +1612,29 @@ inline bool handleCompileTargetHostCall(sema::SemaContext* semaCtx,
                 baseRegs[0] = selfRaw;
                 return true;
             }
-            case HostFuncId::FieldBuilderAddMark: fb->markTypes.push_back(static_cast<sema::TypeID>(argRegs[0])); baseRegs[0] = selfRaw; return true;
+            case HostFuncId::FieldBuilderAddMark: {
+                const sema::TypeID mt = static_cast<sema::TypeID>(argRegs[0]);
+                fb->markTypes.push_back(mt);
+                if (semaCtx) {
+                    if (auto* mCls = semaCtx->findClassByType(mt); mCls && mCls->decl) {
+                        PendingMarkSpec spec;
+                        spec.markType = mt;
+                        spec.kebabName = sema::pascalToKebab(mCls->decl->name);
+                        fb->markSpecs.push_back(std::move(spec));
+                    }
+                }
+                baseRegs[0] = selfRaw;
+                return true;
+            }
+            case HostFuncId::FieldBuilderAddMarkObj: {
+                PendingMarkSpec spec = extractPendingMarkFromObj(argRegs[0], semaCtx, procMod, heap);
+                if (!spec.kebabName.empty()) {
+                    fb->markTypes.push_back(spec.markType);
+                    fb->markSpecs.push_back(std::move(spec));
+                }
+                baseRegs[0] = selfRaw;
+                return true;
+            }
             case HostFuncId::FieldBuilderBuild: {
                 if (!semaCtx) { baseRegs[0] = 0; return true; }
                 auto pf = std::make_shared<PendingFieldData>();
@@ -1487,6 +1660,7 @@ inline bool handleCompileTargetHostCall(sema::SemaContext* semaCtx,
                     pf->sig.chainTargetBase = semaCtx->internString(fb->chainBase);
                     pf->sig.chainTargetField = semaCtx->internString(fb->chainField);
                 }
+                pf->markSpecs = fb->markSpecs;
                 for (const sema::TypeID mt : fb->markTypes) {
                     if (auto* mCls = semaCtx->findClassByType(mt); mCls && mCls->decl) {
                         pf->sig.appliedMarks.push_back(sema::pascalToKebab(mCls->decl->name));
@@ -1625,7 +1799,29 @@ inline bool handleCompileTargetHostCall(sema::SemaContext* semaCtx,
             case HostFuncId::ClassBuilderSetPacked:      cb->isPacked = (argRegs[0] != 0); baseRegs[0] = selfRaw; return true;
             case HostFuncId::ClassBuilderAddParent:      cb->parents.push_back(static_cast<sema::TypeID>(argRegs[0])); baseRegs[0] = selfRaw; return true;
             case HostFuncId::ClassBuilderAddContract:    cb->contracts.push_back(static_cast<sema::TypeID>(argRegs[0])); baseRegs[0] = selfRaw; return true;
-            case HostFuncId::ClassBuilderAddMark:        cb->markTypes.push_back(static_cast<sema::TypeID>(argRegs[0])); baseRegs[0] = selfRaw; return true;
+            case HostFuncId::ClassBuilderAddMark: {
+                const sema::TypeID mt = static_cast<sema::TypeID>(argRegs[0]);
+                cb->markTypes.push_back(mt);
+                if (semaCtx) {
+                    if (auto* mCls = semaCtx->findClassByType(mt); mCls && mCls->decl) {
+                        PendingMarkSpec spec;
+                        spec.markType = mt;
+                        spec.kebabName = sema::pascalToKebab(mCls->decl->name);
+                        cb->markSpecs.push_back(std::move(spec));
+                    }
+                }
+                baseRegs[0] = selfRaw;
+                return true;
+            }
+            case HostFuncId::ClassBuilderAddMarkObj: {
+                PendingMarkSpec spec = extractPendingMarkFromObj(argRegs[0], semaCtx, procMod, heap);
+                if (!spec.kebabName.empty()) {
+                    cb->markTypes.push_back(spec.markType);
+                    cb->markSpecs.push_back(std::move(spec));
+                }
+                baseRegs[0] = selfRaw;
+                return true;
+            }
             case HostFuncId::ClassBuilderAddEnumEntry:   cb->enumEntries.emplace_back(StringFrame::loadFromSlots(argRegs).view()); baseRegs[0] = selfRaw; return true;
             case HostFuncId::ClassBuilderAddField:       cb->fieldHandles.push_back(argRegs[0]); baseRegs[0] = selfRaw; return true;
             case HostFuncId::ClassBuilderAddMethod:      cb->methodHandles.push_back(argRegs[0]); baseRegs[0] = selfRaw; return true;
@@ -1653,8 +1849,9 @@ inline bool handleCompileTargetHostCall(sema::SemaContext* semaCtx,
             }
         }
         const std::string_view fname = pf.sig.name;
+        const auto pfMarkSpecs = std::move(pf.markSpecs);
         semaCtx->ownedFieldDecls.push_back(std::move(pf.decl));
-        cls->fields.emplace(fname, std::move(pf.sig));
+        auto [fit, finserted] = cls->fields.emplace(fname, std::move(pf.sig));
         cls->fieldOrder.push_back(fname);
         pf.isRegistered = true;
         h.handleKind = HandleKind::Target;
@@ -1662,6 +1859,9 @@ inline bool handleCompileTargetHostCall(sema::SemaContext* semaCtx,
         h.classSym = cls;
         h.fieldName = fname;
         h.fieldSym = nullptr;
+        for (const auto& ms : pfMarkSpecs) {
+            applyDynamicPendingMark(semaCtx, ms, diagSpan, sema::MarkTarget::Field, cls, &fit->second, nullptr, nullptr);
+        }
     };
 
     auto registerPendingMethod = [&](TargetHandle& h) {
@@ -1717,6 +1917,8 @@ inline bool handleCompileTargetHostCall(sema::SemaContext* semaCtx,
             }
         }
 
+        const auto pmMarkSpecs = std::move(pm.markSpecs);
+        const auto pmArgHandles = pm.argHandles;
         semaCtx->ownedMethodDecls.push_back(std::move(pm.decl));
         const size_t newIdx = cls->methods.size();
         cls->addGeneratedMethod(std::move(pm.sig));
@@ -1725,6 +1927,16 @@ inline bool handleCompileTargetHostCall(sema::SemaContext* semaCtx,
         h.kind = sema::MarkTarget::Method;
         h.classSym = cls;
         h.methodIdx = newIdx;
+        for (const auto& ms : pmMarkSpecs) {
+            applyDynamicPendingMark(semaCtx, ms, diagSpan, sema::MarkTarget::Method, cls, nullptr, &cls->methods[newIdx], nullptr);
+        }
+        for (size_t pi = 0; pi < pmArgHandles.size() && pi < cls->methods[newIdx].params.size(); ++pi) {
+            if (TargetHandle* aTh = st.getHandle(pmArgHandles[pi]); aTh && aTh->argData) {
+                for (const auto& pms : aTh->argData->markSpecs) {
+                    applyDynamicPendingMark(semaCtx, pms, diagSpan, sema::MarkTarget::Param, cls, nullptr, &cls->methods[newIdx], &cls->methods[newIdx].params[pi]);
+                }
+            }
+        }
     };
 
     auto registerPendingClass = [&](TargetHandle& h) {
@@ -1818,6 +2030,9 @@ inline bool handleCompileTargetHostCall(sema::SemaContext* semaCtx,
                : (sp.isContract ? sema::MarkTarget::Contract
                : (sp.isEnum ? sema::MarkTarget::Enum : sema::MarkTarget::Class));
         h.classSym = clsPtr;
+        for (const auto& ms : sp.markSpecs) {
+            applyDynamicPendingMark(semaCtx, ms, diagSpan, h.kind, clsPtr, nullptr, nullptr, nullptr);
+        }
     };
 
     if (thPtr->handleKind == HandleKind::PendingField) {
@@ -1848,7 +2063,6 @@ inline bool handleCompileTargetHostCall(sema::SemaContext* semaCtx,
     sema::ParamSig* pSym = th.resolveParam();
 
     switch (static_cast<HostFuncId>(hostId)) {
-        // Common ReflectTarget / CompileTarget
         case HostFuncId::TargetKind:
             storeStr(sema::markTargetName(th.kind));
             return true;
@@ -1953,7 +2167,6 @@ inline bool handleCompileTargetHostCall(sema::SemaContext* semaCtx,
             return true;
         }
 
-        // CompileProject (compileFinish)
         case HostFuncId::ProjectClassCount: {
             int64_t cnt = 0;
             if (semaCtx) {
@@ -2042,7 +2255,6 @@ inline bool handleCompileTargetHostCall(sema::SemaContext* semaCtx,
             return true;
         }
 
-        // Runtime `as` type checks
         case HostFuncId::TargetIsClass:               storeBool(isClassLikeTarget(th.kind)); return true;
         case HostFuncId::TargetIsField:               storeBool(th.kind == sema::MarkTarget::Field); return true;
         case HostFuncId::TargetIsMethod:              storeBool(th.kind == sema::MarkTarget::Method); return true;
@@ -2055,7 +2267,6 @@ inline bool handleCompileTargetHostCall(sema::SemaContext* semaCtx,
         case HostFuncId::TargetIsCheckRequireCapable: storeBool(matchesExpectedTargetClass("CheckRequireCompileTarget", th.kind)); return true;
         case HostFuncId::TargetIsAsyncThreadCapable:  storeBool(matchesExpectedTargetClass("AsyncThreadCompileTarget", th.kind)); return true;
 
-        // Polymorphic capability contracts
         case HostFuncId::ContractIsLock:
             if (th.localSym)      storeBool(th.localSym->isLock);
             else if (pSym)        storeBool(pSym->isLock);
@@ -2118,7 +2329,6 @@ inline bool handleCompileTargetHostCall(sema::SemaContext* semaCtx,
             return true;
         }
 
-        // CompileClass
         case HostFuncId::ClassAsClass:
             baseRegs[0] = th.classSym ? static_cast<uint64_t>(th.classSym->typeId) : 0u;
             return true;
@@ -2246,10 +2456,38 @@ inline bool handleCompileTargetHostCall(sema::SemaContext* semaCtx,
         case HostFuncId::ClassSetAccess:       if (th.classSym) th.classSym->accessModifier = accessToString(readEnumOrd(argRegs[0], heap)); return true;
         case HostFuncId::ClassSetMemoryColor:  if (th.classSym) th.classSym->classMemoryColor = ordToMemoryColor(readEnumOrd(argRegs[0], heap)); return true;
         case HostFuncId::ClassAddMarkClass:
-            if (th.classSym) th.classSym->appliedMarks.push_back(resolveMarkNameFromClass(argRegs[0]));
+            if (th.classSym) {
+                const std::string mk = resolveMarkNameFromClass(argRegs[0]);
+                th.classSym->appliedMarks.push_back(mk);
+                PendingMarkSpec spec{.markType = static_cast<sema::TypeID>(argRegs[0]), .kebabName = mk};
+                const sema::MarkTarget ct = th.classSym->isFrame ? sema::MarkTarget::Frame
+                                          : (th.classSym->isContract ? sema::MarkTarget::Contract
+                                          : (th.classSym->isEnum ? sema::MarkTarget::Enum : sema::MarkTarget::Class));
+                applyDynamicPendingMark(semaCtx, spec, diagSpan, ct, th.classSym, nullptr, nullptr, nullptr);
+            }
             return true;
         case HostFuncId::ClassAddMarkStr:
-            if (th.classSym) th.classSym->appliedMarks.push_back(sema::pascalToKebab(StringFrame::loadFromSlots(argRegs).view()));
+            if (th.classSym) {
+                const std::string mk = sema::pascalToKebab(StringFrame::loadFromSlots(argRegs).view());
+                th.classSym->appliedMarks.push_back(mk);
+                PendingMarkSpec spec{.kebabName = mk};
+                const sema::MarkTarget ct = th.classSym->isFrame ? sema::MarkTarget::Frame
+                                          : (th.classSym->isContract ? sema::MarkTarget::Contract
+                                          : (th.classSym->isEnum ? sema::MarkTarget::Enum : sema::MarkTarget::Class));
+                applyDynamicPendingMark(semaCtx, spec, diagSpan, ct, th.classSym, nullptr, nullptr, nullptr);
+            }
+            return true;
+        case HostFuncId::ClassAddMarkObj:
+            if (th.classSym) {
+                PendingMarkSpec spec = extractPendingMarkFromObj(argRegs[0], semaCtx, procMod, heap);
+                if (!spec.kebabName.empty()) {
+                    th.classSym->appliedMarks.push_back(spec.kebabName);
+                    const sema::MarkTarget ct = th.classSym->isFrame ? sema::MarkTarget::Frame
+                                              : (th.classSym->isContract ? sema::MarkTarget::Contract
+                                              : (th.classSym->isEnum ? sema::MarkTarget::Enum : sema::MarkTarget::Class));
+                    applyDynamicPendingMark(semaCtx, spec, diagSpan, ct, th.classSym, nullptr, nullptr, nullptr);
+                }
+            }
             return true;
         case HostFuncId::ClassRemoveField: {
             if (th.classSym) {
@@ -2337,7 +2575,6 @@ inline bool handleCompileTargetHostCall(sema::SemaContext* semaCtx,
             baseRegs[0] = selfRaw;
             return true;
 
-        // CompileField
         case HostFuncId::FieldOwnerClassObj:
             baseRegs[0] = th.classSym ? static_cast<uint64_t>(th.classSym->typeId) : 0u;
             return true;
@@ -2386,7 +2623,21 @@ inline bool handleCompileTargetHostCall(sema::SemaContext* semaCtx,
             return true;
         }
         case HostFuncId::FieldAddMarkClass:
-            if (fSym) fSym->appliedMarks.push_back(resolveMarkNameFromClass(argRegs[0]));
+            if (fSym) {
+                const std::string mk = resolveMarkNameFromClass(argRegs[0]);
+                fSym->appliedMarks.push_back(mk);
+                PendingMarkSpec spec{.markType = static_cast<sema::TypeID>(argRegs[0]), .kebabName = mk};
+                applyDynamicPendingMark(semaCtx, spec, diagSpan, sema::MarkTarget::Field, th.classSym, fSym, nullptr, nullptr);
+            }
+            return true;
+        case HostFuncId::FieldAddMarkObj:
+            if (fSym) {
+                PendingMarkSpec spec = extractPendingMarkFromObj(argRegs[0], semaCtx, procMod, heap);
+                if (!spec.kebabName.empty()) {
+                    fSym->appliedMarks.push_back(spec.kebabName);
+                    applyDynamicPendingMark(semaCtx, spec, diagSpan, sema::MarkTarget::Field, th.classSym, fSym, nullptr, nullptr);
+                }
+            }
             return true;
         case HostFuncId::FieldSelect:
         case HostFuncId::FieldSelectZero:
@@ -2394,7 +2645,6 @@ inline bool handleCompileTargetHostCall(sema::SemaContext* semaCtx,
             baseRegs[0] = (static_cast<HostFuncId>(hostId) == HostFuncId::FieldRegister) ? selfRaw : 0u;
             return true;
 
-        // CompileMethod
         case HostFuncId::MethodOwnerClassObj:
             baseRegs[0] = th.classSym ? static_cast<uint64_t>(th.classSym->typeId) : 0u;
             return true;
@@ -2534,7 +2784,6 @@ inline bool handleCompileTargetHostCall(sema::SemaContext* semaCtx,
             baseRegs[0] = selfRaw;
             return true;
 
-        // CompileParam
         case HostFuncId::ParamOwnerMethod: storeStr(mSym ? mSym->name : std::string_view{}); return true;
         case HostFuncId::ParamTypeObj:     baseRegs[0] = pSym ? static_cast<uint64_t>(pSym->type) : 0u; return true;
         case HostFuncId::ParamTypeName:    storeStr(pSym ? typeNameOf(pSym->type) : std::string_view{}); return true;
@@ -2549,7 +2798,6 @@ inline bool handleCompileTargetHostCall(sema::SemaContext* semaCtx,
         case HostFuncId::ParamSelect:
         case HostFuncId::ParamSelectZero:  baseRegs[0] = 0u; return true;
 
-        // CompileVar
         case HostFuncId::VarTypeObj:         baseRegs[0] = th.localSym ? static_cast<uint64_t>(th.localSym->type) : 0u; return true;
         case HostFuncId::VarTypeName:        storeStr(th.localSym ? typeNameOf(th.localSym->type) : std::string_view{}); return true;
         case HostFuncId::VarIsLock:          storeBool(th.localSym && th.localSym->isLock); return true;
@@ -2558,7 +2806,6 @@ inline bool handleCompileTargetHostCall(sema::SemaContext* semaCtx,
         case HostFuncId::VarSetLock:         if (th.localSym) th.localSym->isLock = (argRegs[0] != 0); return true;
         case HostFuncId::VarSetCheckRequired:if (th.localSym) th.localSym->isCheckRequired = (argRegs[0] != 0); return true;
 
-        // CompileStmt
         case HostFuncId::StmtIsLoop:      storeBool(th.kind == sema::MarkTarget::Loop); return true;
         case HostFuncId::StmtIsFullSplit: storeBool(semaCtx && th.stmt && semaCtx->fullSplitStmts.contains(th.stmt)); return true;
         case HostFuncId::StmtSetFullSplit:
@@ -2574,7 +2821,7 @@ inline bool handleCompileTargetHostCall(sema::SemaContext* semaCtx,
     }
 }
 
-} // namespace detail
+}
 
 inline void attachNativeMarkProcessors(sema::TypeChecker& checker) {
     checker.setProcessorBinder([](const std::vector<const frontend::Program*>& programs,
@@ -2591,7 +2838,6 @@ inline void attachNativeMarkProcessors(sema::TypeChecker& checker) {
         if (!VirtualMachine::validateModule(*mod, validErr)) {
             return;
         }
-        auto sharedVm = std::make_shared<VirtualMachine>();
 
         for (const frontend::Program* prog : programs) {
             if (!prog) continue;
@@ -2602,18 +2848,18 @@ inline void attachNativeMarkProcessors(sema::TypeChecker& checker) {
                 if (!sym) continue;
 
                 for (const auto& sig : sym->methods) {
-                    // 1. Project-wide `compileFinish { -arg project: CompileProject; }`
                     if (sig.name == "compileFinish" && sig.params.size() == 1) {
                         const std::string funcName = std::string(clsDecl->name) + "::" + std::string(sig.name);
                         if (!mod->findFunction(funcName)) continue;
 
-                        marks.addFinishProcessor([mod, sharedVm, funcName](sema::FinishProcessorContext& fctx) {
+                        marks.addFinishProcessor([mod, funcName](sema::FinishProcessorContext& fctx) {
                             detail::ProcessorState st;
                             const uint64_t rootH = st.allocHandle(detail::TargetHandle{.kind = sema::MarkTarget::Project});
+                            VirtualMachine execVm;
 
-                            sharedVm->setHostHandler([&fctx, &st, sharedVm, mod](uint16_t hostId, uint64_t* baseRegs, VmHeap& heap, std::string& outErr) -> bool {
+                            execVm.setHostHandler([&fctx, &st, &execVm, mod](uint16_t hostId, uint64_t* baseRegs, VmHeap& heap, std::string& outErr) -> bool {
                                 return detail::handleCompileTargetHostCall(
-                                    fctx.sema, *mod, st, sharedVm->globals(), 1, 0, core::Span{},
+                                    fctx.sema, *mod, st, execVm.globals(), 1, 0, core::Span{},
                                     fctx.reportError, fctx.reportWarning, hostId, baseRegs, heap, outErr);
                             });
 
@@ -2622,8 +2868,7 @@ inline void attachNativeMarkProcessors(sema::TypeChecker& checker) {
                             cfg.initRegs = [rootH](VmHeap&, const ir::BytecodeModule&, uint64_t* regs) {
                                 regs[1] = rootH;
                             };
-                            const VmResult res = sharedVm->execute(*mod, funcName, cfg);
-                            sharedVm->setHostHandler({});
+                            const VmResult res = execVm.execute(*mod, funcName, cfg);
                             if (!res.ok && fctx.reportError) {
                                 fctx.reportError("mark-processor '" + funcName + "' failed: " + res.error, core::Span{});
                             }
@@ -2631,7 +2876,6 @@ inline void attachNativeMarkProcessors(sema::TypeChecker& checker) {
                         continue;
                     }
 
-                    // 2. Per-target `compileExecute`
                     if (sig.name != "compileExecute" || sig.params.empty()) continue;
 
                     const sema::TypeInfo& firstParam = sema.types.get(sig.params[0].type);
@@ -2658,12 +2902,13 @@ inline void attachNativeMarkProcessors(sema::TypeChecker& checker) {
                     const std::string funcName = std::string(clsDecl->name) + "::" + std::string(sig.name);
                     if (!mod->findFunction(funcName)) continue;
 
-                    auto callback = [mod, sharedVm, funcName, expectedTargetCls, markClassName, isBatch](sema::MarkProcessorContext& mctx) {
+                    auto callback = [mod, funcName, expectedTargetCls, markClassName, isBatch](sema::MarkProcessorContext& mctx) {
                         if (!detail::matchesExpectedTargetClass(expectedTargetCls, mctx.target)) {
                             return;
                         }
 
                         detail::ProcessorState st;
+                        VirtualMachine execVm;
                         const size_t mIdx = detail::findMethodIndex(mctx.classSym, mctx.methodSym);
                         const size_t pIdx = detail::findParamIndex(mctx.methodSym, mctx.paramSym);
                         const uint64_t rootH = st.allocHandle(detail::TargetHandle{
@@ -2677,9 +2922,9 @@ inline void attachNativeMarkProcessors(sema::TypeChecker& checker) {
                             .stmt = mctx.stmt
                         });
 
-                        sharedVm->setHostHandler([&mctx, &st, sharedVm, mod](uint16_t hostId, uint64_t* baseRegs, VmHeap& heap, std::string& outErr) -> bool {
+                        execVm.setHostHandler([&mctx, &st, &execVm, mod](uint16_t hostId, uint64_t* baseRegs, VmHeap& heap, std::string& outErr) -> bool {
                             return detail::handleCompileTargetHostCall(
-                                mctx.sema, *mod, st, sharedVm->globals(), mctx.markCount, mctx.markIndex, mctx.mark.span,
+                                mctx.sema, *mod, st, execVm.globals(), mctx.markCount, mctx.markIndex, mctx.mark.span,
                                 mctx.reportError, mctx.reportWarning, hostId, baseRegs, heap, outErr);
                         });
 
@@ -2703,8 +2948,7 @@ inline void attachNativeMarkProcessors(sema::TypeChecker& checker) {
                             }
                             regs[2] = rootH;
                         };
-                        const VmResult res = sharedVm->execute(*mod, funcName, cfg);
-                        sharedVm->setHostHandler({});
+                        const VmResult res = execVm.execute(*mod, funcName, cfg);
                         if (!res.ok && mctx.reportError) {
                             mctx.reportError("mark-processor '" + funcName + "' failed: " + res.error,
                                              mctx.mark.span);
@@ -2722,4 +2966,4 @@ inline void attachNativeMarkProcessors(sema::TypeChecker& checker) {
     });
 }
 
-} // namespace kinet::vm
+}

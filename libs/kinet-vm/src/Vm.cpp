@@ -1,4 +1,7 @@
 #include "kinet/vm/Vm.hpp"
+#include "kinet/vm/HttpEngine.hpp"
+#include "kinet/vm/SqliteEngine.hpp"
+#include "kinet/vm/MysqlEngine.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -9,14 +12,19 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
+#if !defined(_WIN32)
 #include <dlfcn.h>
+#endif
 #include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <iostream>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <random>
+#include <sstream>
 #include <thread>
 #include <unordered_map>
 
@@ -137,6 +145,18 @@ bool validateBytecodeModule(const ir::BytecodeModule& mod, std::string& outErr) 
         }
     }
     for (const auto& fn : mod.functions) {
+        for (const uint8_t r : fn.refRegSlots) {
+            if (r >= fn.maxRegs) {
+                outErr = "refRegSlot out of bounds in '" + fn.name + "'";
+                return false;
+            }
+        }
+        for (const auto& u : fn.unionRegSlots) {
+            if (static_cast<uint16_t>(u.tagReg) + 1u >= fn.maxRegs) {
+                outErr = "unionRegSlot out of bounds in '" + fn.name + "'";
+                return false;
+            }
+        }
         const size_t codeLen = fn.code.size();
         for (size_t ip = 0; ip < codeLen; ++ip) {
             const uint32_t inst = fn.code[ip];
@@ -145,20 +165,38 @@ bool validateBytecodeModule(const ir::BytecodeModule& mod, std::string& outErr) 
                 outErr = "Invalid opcode in function '" + fn.name + "'";
                 return false;
             }
+            const uint8_t a = decodeA(inst);
+            const uint8_t b = decodeB(inst);
+            const uint8_t c = decodeC(inst);
+            auto checkReg = [&](uint16_t reg) -> bool {
+                if (reg >= fn.maxRegs) {
+                    outErr = "Register index out of bounds in '" + fn.name + "'";
+                    return false;
+                }
+                return true;
+            };
             switch (op) {
+                case OpCode::LoadI16:
+                case OpCode::LoadBool:
+                case OpCode::LoadNull:
+                    if (!checkReg(a)) return false;
+                    break;
                 case OpCode::LoadKI64:
+                    if (!checkReg(a)) return false;
                     if (decodeBx(inst) >= mod.constants.ints.size()) {
                         outErr = "Int constant index out of bounds in '" + fn.name + "'";
                         return false;
                     }
                     break;
                 case OpCode::LoadKF64:
+                    if (!checkReg(a)) return false;
                     if (decodeBx(inst) >= mod.constants.floats.size()) {
                         outErr = "Float constant index out of bounds in '" + fn.name + "'";
                         return false;
                     }
                     break;
                 case OpCode::LoadKStr:
+                    if (!checkReg(static_cast<uint16_t>(a) + kStringSlots - 1u)) return false;
                     if (decodeBx(inst) >= mod.constants.strings.size()) {
                         outErr = "String constant index out of bounds in '" + fn.name + "'";
                         return false;
@@ -167,18 +205,21 @@ bool validateBytecodeModule(const ir::BytecodeModule& mod, std::string& outErr) 
                 case OpCode::NewObjSafe:
                 case OpCode::NewObjOwned:
                 case OpCode::NewObjArena:
+                    if (!checkReg(a)) return false;
                     if (decodeBx(inst) >= mod.classes.size()) {
                         outErr = "Class index out of bounds in '" + fn.name + "'";
                         return false;
                     }
                     break;
                 case OpCode::Call:
+                    if (!checkReg(a)) return false;
                     if (decodeBx(inst) >= mod.functions.size()) {
                         outErr = "Call function index out of bounds in '" + fn.name + "'";
                         return false;
                     }
                     break;
                 case OpCode::CallExtern:
+                    if (!checkReg(a)) return false;
                     if (decodeBx(inst) >= mod.externFuncs.size()) {
                         outErr = "CallExtern index out of bounds in '" + fn.name + "'";
                         return false;
@@ -186,6 +227,7 @@ bool validateBytecodeModule(const ir::BytecodeModule& mod, std::string& outErr) 
                     break;
                 case OpCode::LoadGlobal:
                 case OpCode::SetGlobal:
+                    if (!checkReg(a)) return false;
                     if (decodeBx(inst) >= mod.globalSlots) {
                         outErr = "Global slot out of bounds in '" + fn.name + "'";
                         return false;
@@ -194,6 +236,7 @@ bool validateBytecodeModule(const ir::BytecodeModule& mod, std::string& outErr) 
                 case OpCode::Jmp:
                 case OpCode::JmpIfFalse:
                 case OpCode::JmpIfTrue: {
+                    if (op != OpCode::Jmp && !checkReg(a)) return false;
                     const ptrdiff_t target = static_cast<ptrdiff_t>(ip + 1) + decodeSBx(inst);
                     if (target < 0 || static_cast<size_t>(target) >= codeLen) {
                         outErr = "Jump target out of bounds in '" + fn.name + "'";
@@ -201,6 +244,40 @@ bool validateBytecodeModule(const ir::BytecodeModule& mod, std::string& outErr) 
                     }
                     break;
                 }
+                case OpCode::MovN:
+                    if (c > 0 && (!checkReg(static_cast<uint16_t>(a) + c - 1u) || !checkReg(static_cast<uint16_t>(b) + c - 1u))) return false;
+                    break;
+                case OpCode::StrClone:
+                case OpCode::StrEq:
+                case OpCode::StrConcat:
+                case OpCode::GetFieldStr:
+                case OpCode::SetFieldStr:
+                    if (!checkReg(static_cast<uint16_t>(a) + (op == OpCode::SetFieldStr ? 0u : kStringSlots - 1u))) return false;
+                    if ((op == OpCode::StrClone || op == OpCode::StrEq || op == OpCode::StrConcat || op == OpCode::SetFieldStr) &&
+                        !checkReg(static_cast<uint16_t>(b) + (op == OpCode::GetFieldStr ? 0u : kStringSlots - 1u))) return false;
+                    if (op == OpCode::StrConcat && !checkReg(static_cast<uint16_t>(c) + kStringSlots - 1u)) return false;
+                    break;
+                case OpCode::AddI64: case OpCode::SubI64: case OpCode::MulI64:
+                case OpCode::DivI64: case OpCode::ModI64: case OpCode::PowI64:
+                case OpCode::BandI64: case OpCode::BorI64: case OpCode::ShlI64: case OpCode::ShrI64:
+                case OpCode::AddF64: case OpCode::SubF64: case OpCode::MulF64: case OpCode::DivF64:
+                case OpCode::CmpEqI64: case OpCode::CmpNeI64: case OpCode::CmpLtI64:
+                case OpCode::CmpLeI64: case OpCode::CmpGtI64: case OpCode::CmpGeI64:
+                case OpCode::CmpEqF64: case OpCode::CmpLtF64: case OpCode::CmpLeF64:
+                case OpCode::ArrGet: case OpCode::ArrSet:
+                    if (!checkReg(a) || !checkReg(b) || !checkReg(c)) return false;
+                    break;
+                case OpCode::Mov: case OpCode::NegI64: case OpCode::NegF64:
+                case OpCode::NotBool: case OpCode::I64ToF64: case OpCode::F64ToI64:
+                case OpCode::GetField: case OpCode::SetField:
+                case OpCode::ArrLen:
+                case OpCode::AddI64Imm: case OpCode::SubI64Imm:
+                case OpCode::CmpLtI64Imm: case OpCode::CmpLeI64Imm:
+                    if (!checkReg(a) || !checkReg(b)) return false;
+                    break;
+                case OpCode::Ret:
+                    if (b > 0 && !checkReg(static_cast<uint16_t>(a) + b - 1u)) return false;
+                    break;
                 default:
                     break;
             }
@@ -210,12 +287,16 @@ bool validateBytecodeModule(const ir::BytecodeModule& mod, std::string& outErr) 
                 outErr = "Exception handler IP out of bounds in '" + fn.name + "'";
                 return false;
             }
+            if (!eh.isUnwind && eh.errReg >= fn.maxRegs) {
+                outErr = "Exception handler errReg out of bounds in '" + fn.name + "'";
+                return false;
+            }
         }
     }
     return true;
 }
 
-} // namespace
+}
 
 struct VirtualMachine::ConcurrencyRuntime {
     struct OnceLockEntry {
@@ -224,7 +305,7 @@ struct VirtualMachine::ConcurrencyRuntime {
     };
 
     struct ChannelBox {
-        uint8_t elemKind = 0; // 0=plain, 1=string, 2=ownedObj
+        uint8_t elemKind = 0;
         uint8_t elemSlots = 1;
         std::mutex mtx{};
         std::condition_variable cv{};
@@ -285,7 +366,92 @@ struct VirtualMachine::ConcurrencyRuntime {
     std::unordered_map<uint64_t, std::unique_ptr<std::ifstream>> fileReaders{};
     std::unordered_map<uint64_t, std::unique_ptr<std::ofstream>> fileWriters{};
     uint64_t nextIoId = 1;
+    struct HttpResponseBox {
+        int statusCode = 200;
+        std::vector<std::pair<std::string, std::string>> headers{};
+        std::string body{};
+    };
+
+    struct HttpContextBox {
+        const http::HttpRequestView* req = nullptr;
+        http::HttpResponseData* resp = nullptr;
+    };
+
+    struct HttpRouteEntry {
+        struct ParamBind {
+            enum class Kind { Context, Path, Body };
+            Kind kind = Kind::Context;
+            std::string name{};
+            bool isInt = false;
+        };
+        std::string method{};
+        std::string pattern{};
+        bool isController = false;
+        ObjectHeader* handlerOrController = nullptr;
+        uint16_t handleVslot = 0;
+        uint16_t fnIdx = 0;
+        std::vector<ParamBind> binds{};
+        bool returnsString = false;
+    };
+
+    struct HttpServerBox {
+        http::HttpServerState engine{};
+        std::mutex routesMutex{};
+        std::vector<HttpRouteEntry> routes{};
+    };
+
+    struct ScannerBox {
+        std::unique_ptr<std::istream> ownedStream{};
+        std::istream* stream = nullptr;
+        bool closed = false;
+    };
+
+    std::unordered_map<uint64_t, std::unique_ptr<std::ofstream>> printWriters{};
+    std::unordered_map<uint64_t, std::shared_ptr<ScannerBox>> scanners{};
+    std::unordered_map<uint64_t, std::shared_ptr<std::mutex>> mutexes{};
+    std::unordered_map<uint64_t, std::shared_ptr<http::HttpClientState>> httpClients{};
+    std::unordered_map<uint64_t, std::shared_ptr<HttpResponseBox>> httpResponses{};
+    std::unordered_map<uint64_t, std::shared_ptr<HttpServerBox>> httpServers{};
+    std::unordered_map<uint64_t, std::shared_ptr<HttpContextBox>> httpContexts{};
+    struct DbConnBox {
+        bool isMysql = false;
+        std::shared_ptr<db::SqliteDbState> sqlite{};
+        std::shared_ptr<db::MysqlDbState> mysql{};
+        bool isOpen() const noexcept {
+            return isMysql ? (mysql && !mysql->closed && mysql->handle) : (sqlite && !sqlite->closed && sqlite->handle);
+        }
+        void close() {
+            if (mysql) mysql->close();
+            if (sqlite) sqlite->close();
+        }
+    };
+    struct DbStmtBox {
+        bool isMysql = false;
+        std::shared_ptr<db::SqliteStmtState> sqlite{};
+        std::shared_ptr<db::MysqlStmtState> mysql{};
+    };
+    struct DbResultBox {
+        bool isMysql = false;
+        std::shared_ptr<db::SqliteStmtState> sqlite{};
+        std::shared_ptr<db::MysqlResultState> mysql{};
+    };
+    struct DbTxBox {
+        bool isMysql = false;
+        std::shared_ptr<db::SqliteTxState> sqlite{};
+        std::shared_ptr<db::MysqlTxState> mysql{};
+    };
+
+    std::unordered_map<uint64_t, std::shared_ptr<DbConnBox>> dbConns{};
+    std::unordered_map<uint64_t, std::shared_ptr<DbStmtBox>> dbStmts{};
+    std::unordered_map<uint64_t, std::shared_ptr<DbResultBox>> dbResults{};
+    std::unordered_map<uint64_t, std::shared_ptr<DbTxBox>> dbTxs{};
     std::unordered_map<ObjectHeader*, std::shared_ptr<ThreadBox>> threads{};
+
+    ~ConcurrencyRuntime() {
+        for (auto& [id, sb] : httpServers) {
+            if (sb) sb->engine.stop();
+        }
+    }
 
     static void destroyBoxPayload(uint8_t elemKind,
                                   uint8_t elemSlots,
@@ -314,6 +480,20 @@ struct VirtualMachine::ConcurrencyRuntime {
         filePaths.clear();
         fileReaders.clear();
         fileWriters.clear();
+        printWriters.clear();
+        scanners.clear();
+        mutexes.clear();
+        for (auto& [id, sb] : httpServers) {
+            if (sb) sb->engine.stop();
+        }
+        httpServers.clear();
+        httpClients.clear();
+        httpResponses.clear();
+        httpContexts.clear();
+        dbResults.clear();
+        dbStmts.clear();
+        dbTxs.clear();
+        dbConns.clear();
         nextIoId = 1;
         nextHandle = 1;
     }
@@ -393,30 +573,71 @@ bool VirtualMachine::validateModule(const ir::BytecodeModule& module, std::strin
 void VirtualMachine::scanGcRoots(const ir::BytecodeModule& module,
                                  const ExecContext& ctx,
                                  const std::function<void(ObjectHeader*)>& markRoot) noexcept {
-    if (ctx.activeException) markRoot(ctx.activeException);
     for (const uint16_t gSlot : module.globalRefSlots) {
         if (gSlot < globals_.size()) {
             if (ObjectHeader* obj = asObjPtr(globals_[gSlot])) markRoot(obj);
         }
     }
-    for (size_t fi = 0; fi < ctx.frameCount; ++fi) {
-        const auto& f = ctx.frames[fi];
-        if (!f.fn) continue;
-        const uint64_t* baseRegs = ctx.stack.data() + f.base;
-        for (const uint8_t slot : f.fn->refRegSlots) {
-            if (ObjectHeader* obj = asObjPtr(baseRegs[slot])) {
-                markRoot(obj);
-            }
-        }
-        for (const auto& us : f.fn->unionRegSlots) {
-            const uint32_t tag = static_cast<uint32_t>(baseRegs[us.tagReg]);
-            if (std::find(us.refTags.begin(), us.refTags.end(), tag) != us.refTags.end()) {
-                if (ObjectHeader* obj = asObjPtr(baseRegs[us.tagReg + 1])) {
-                    markRoot(obj);
-                }
+    if (rt_) {
+        std::lock_guard<std::mutex> lk(rt_->regMutex);
+        for (const auto& [id, sb] : rt_->httpServers) {
+            if (!sb) continue;
+            std::lock_guard<std::mutex> rlk(sb->routesMutex);
+            for (const auto& r : sb->routes) {
+                if (r.handlerOrController) markRoot(r.handlerOrController);
             }
         }
     }
+    auto scanContext = [&](const ExecContext& ec) {
+        if (ec.activeException) markRoot(ec.activeException);
+        const size_t fc = std::min(ec.frameCount, ec.frames.size());
+        for (size_t fi = 0; fi < fc; ++fi) {
+            const auto& f = ec.frames[fi];
+            if (!f.fn) continue;
+            if (f.base + f.fn->maxRegs > ec.stack.size()) continue;
+            const uint64_t* baseRegs = ec.stack.data() + f.base;
+            for (const uint8_t slot : f.fn->refRegSlots) {
+                if (ObjectHeader* obj = asObjPtr(baseRegs[slot])) {
+                    markRoot(obj);
+                }
+            }
+            for (const auto& us : f.fn->unionRegSlots) {
+                const uint32_t tag = static_cast<uint32_t>(baseRegs[us.tagReg]);
+                if (std::find(us.refTags.begin(), us.refTags.end(), tag) != us.refTags.end()) {
+                    if (ObjectHeader* obj = asObjPtr(baseRegs[us.tagReg + 1])) {
+                        markRoot(obj);
+                    }
+                }
+            }
+        }
+    };
+    bool scannedCallingCtx = false;
+    {
+        std::lock_guard<std::mutex> lk(activeCtxMutex_);
+        for (const ExecContext* ac : activeCtxs_) {
+            if (!ac) continue;
+            if (ac == &ctx) scannedCallingCtx = true;
+            scanContext(*ac);
+        }
+    }
+    if (!scannedCallingCtx) scanContext(ctx);
+}
+
+static bool populateEntryProgramArgs(VmHeap& heap,
+                                     const ir::FunctionChunk& entry,
+                                     const std::vector<std::string>& args,
+                                     uint64_t* regs) {
+    if (entry.entryArgSlot < 0) return true;
+    ArrayHeader* arr = heap.allocArray(
+        static_cast<uint64_t>(args.size()), ir::kStringSlots,
+        true, HeapColor::Safe, false, nullptr);
+    if (!arr) return false;
+    uint64_t* data = heap.arrayData(arr);
+    for (size_t i = 0; i < args.size(); ++i) {
+        StringFrame::storeToSlots(data + i * ir::kStringSlots, StringFrame::makeFromView(args[i]));
+    }
+    regs[static_cast<uint8_t>(entry.entryArgSlot)] = fromObjPtr(&arr->header);
+    return true;
 }
 
 VmResult VirtualMachine::execute(const ir::BytecodeModule& module,
@@ -455,13 +676,18 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
     dynReflectTypes_.clear();
     globals_.assign(module.globalSlots, 0u);
     activeOutput_ = &result.output;
+    activeConfig_ = &config;
+    activeInput_ = config.stdinStream ? config.stdinStream : &std::cin;
 
     mainCtx_.frameCount = 0;
     mainCtx_.arena.releaseAll(nullptr);
     mainCtx_.activeException = nullptr;
+    mainCtx_.throwLine = 0;
+    mainCtx_.throwFnName.clear();
     mainCtx_.isWorker = false;
     mainCtx_.ok = true;
     mainCtx_.error.clear();
+    mainCtx_.errorHint.clear();
     mainCtx_.returnSlots.clear();
     mainCtx_.stackTrace.clear();
     mainCtx_.opCount = 0;
@@ -483,16 +709,39 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
         mainCtx_.bootstrapNext = 1;
     } else {
         std::fill_n(mainCtx_.stack.begin(), entry->maxRegs + 4, 0u);
+        if (!populateEntryProgramArgs(heap_, *entry, config.programArgs, mainCtx_.stack.data())) {
+            result.ok = false;
+            result.error = "OutOfMemoryError";
+            return result;
+        }
         if (config.initRegs) config.initRegs(heap_, module, mainCtx_.stack.data());
         mainCtx_.frames[mainCtx_.frameCount++] = CallFrame{.fn = entry, .base = 0, .ip = 0, .arenaBaseDepth = 0};
     }
 
-    const bool ok = runLoop<DebugTrace>(module, mainCtx_, &config, &result.output);
+    const bool ok = [&]() {
+        struct ActiveCtxGuard {
+            VirtualMachine& vm;
+            const ExecContext* c;
+            ActiveCtxGuard(VirtualMachine& v, const ExecContext* ctx) : vm(v), c(ctx) {
+                std::lock_guard<std::mutex> lk(vm.activeCtxMutex_);
+                vm.activeCtxs_.push_back(c);
+            }
+            ~ActiveCtxGuard() {
+                std::lock_guard<std::mutex> lk(vm.activeCtxMutex_);
+                auto it = std::find(vm.activeCtxs_.begin(), vm.activeCtxs_.end(), c);
+                if (it != vm.activeCtxs_.end()) vm.activeCtxs_.erase(it);
+            }
+        } guard(*this, &mainCtx_);
+        return runLoop<DebugTrace>(module, mainCtx_, &config, &result.output);
+    }();
     activeOutput_ = nullptr;
+    activeConfig_ = nullptr;
+    activeInput_ = nullptr;
     rt_->shutdownAll(heap_, module);
 
     result.ok = ok;
     result.error = std::move(mainCtx_.error);
+    result.hint = std::move(mainCtx_.errorHint);
     result.returnSlots = std::move(mainCtx_.returnSlots);
     result.stackTrace = std::move(mainCtx_.stackTrace);
     result.instructionsExecuted = mainCtx_.opCount;
@@ -565,6 +814,16 @@ bool VirtualMachine::runLoop(const ir::BytecodeModule& module,
         ctx.stackTrace = std::move(savedTrace);
         ctx.ok = false;
         ctx.error = "Runtime error in " + throwFnName + " (line " + std::to_string(throwLine) + "): " + std::move(msg);
+        ctx.errorHint.clear();
+        if (unhandledEx && unhandledEx->classIdx < module.classes.size()) {
+            const auto& meta = module.classes[unhandledEx->classIdx];
+            if (meta.stringFieldOffsets.size() >= 2) {
+                const StringFrame hSf = StringFrame::loadFromSlots(heap_.objectSlots(unhandledEx) + meta.stringFieldOffsets[1]);
+                if (!hSf.view().empty()) {
+                    ctx.errorHint.assign(hSf.view());
+                }
+            }
+        }
         ctx.thrownExceptionObj = unhandledEx;
         ctx.arena.releaseAll(&module);
         return false;
@@ -584,6 +843,9 @@ bool VirtualMachine::runLoop(const ir::BytecodeModule& module,
                     if (!h.isUnwind) {
                         regs[h.errReg] = fromObjPtr(ctx.activeException);
                         ctx.activeException = nullptr;
+                        ctx.throwLine = 0;
+                        ctx.throwFnName.clear();
+                        ctx.stackTrace.clear();
                     }
                     frame->ip = h.handlerIp;
                     ip = code + h.handlerIp;
@@ -596,13 +858,31 @@ bool VirtualMachine::runLoop(const ir::BytecodeModule& module,
         return false;
     };
 
-    auto appendOutput = [&](std::string_view sv) {
-        if (!outOutput) return;
+    bool pendingInlineOutput = false;
+    auto appendOutput = [&](std::string_view sv, bool newline = true) {
+        auto pushOut = [&]() {
+            if (!outOutput) return;
+            if (pendingInlineOutput && !outOutput->empty()) {
+                outOutput->back().append(sv);
+            } else {
+                outOutput->emplace_back(sv);
+            }
+            pendingInlineOutput = !newline;
+        };
+        auto emitLive = [&]() {
+            if (config && config->stdoutStream) {
+                if (newline) (*config->stdoutStream) << sv << '\n';
+                else (*config->stdoutStream) << sv;
+                config->stdoutStream->flush();
+            }
+        };
         if (heap_.isMultithreaded()) {
             std::lock_guard<std::mutex> lk(outputMutex_);
-            outOutput->emplace_back(sv);
+            pushOut();
+            emitLive();
         } else {
-            outOutput->emplace_back(sv);
+            pushOut();
+            emitLive();
         }
     };
 
@@ -635,13 +915,14 @@ bool VirtualMachine::runLoop(const ir::BytecodeModule& module,
         &&OP_THROW, &&OP_RETHROW, &&OP_TRAP_EXCEPTIONAL,
         &&OP_GET_BITS, &&OP_SET_BITS,
         &&OP_PHASE_GET, &&OP_PHASE_SET, &&OP_PHASE_CAS,
-        &&OP_CALL_DYN, &&OP_CALL_EXTERN
+        &&OP_CALL_DYN, &&OP_CALL_EXTERN,
+        &&OP_ADD_I64_IMM, &&OP_SUB_I64_IMM, &&OP_CMP_LT_I64_IMM, &&OP_CMP_LE_I64_IMM
     };
 
 #define DISPATCH() do { \
         inst = *ip++; \
-        ++ctx.opCount; \
         if constexpr (DebugTrace) { \
+            ++ctx.opCount; \
             if (config && config->traceOut) { \
                 const size_t curIp = static_cast<size_t>((ip - 1) - code); \
                 (*config->traceOut) << "  [VM] " << frame->fn->name << "@" << std::setw(4) << std::setfill('0') << curIp \
@@ -796,22 +1077,29 @@ bool VirtualMachine::runLoop(const ir::BytecodeModule& module,
     CASE_OP(GET_FIELD) {
         ObjectHeader* obj = asObjPtr(regs[decodeB(inst)]);
         if (!obj) return fail("NullPointerException on field read");
-        regs[decodeA(inst)] = heap_.objectSlots(obj)[decodeC(inst)];
+        const uint8_t off = decodeC(inst);
+        if (obj->classIdx >= module.classes.size() || off >= module.classes[obj->classIdx].totalSlots) {
+            return fail("Field offset out of bounds");
+        }
+        regs[decodeA(inst)] = heap_.objectSlots(obj)[off];
         DISPATCH();
     }
 
     CASE_OP(SET_FIELD) {
         ObjectHeader* obj = asObjPtr(regs[decodeA(inst)]);
         if (!obj) return fail("NullPointerException on field write");
-        uint64_t* slot = &heap_.objectSlots(obj)[decodeC(inst)];
+        const uint8_t off = decodeC(inst);
+        if (obj->classIdx >= module.classes.size() || off >= module.classes[obj->classIdx].totalSlots) {
+            return fail("Field offset out of bounds");
+        }
+        uint64_t* slot = &heap_.objectSlots(obj)[off];
         const uint64_t newVal = regs[decodeB(inst)];
         if (heap_.isMarking()) [[unlikely]] {
-            if (obj->color == static_cast<uint8_t>(HeapColor::Safe) && obj->classIdx < module.classes.size()) {
-                const uint8_t fOff = decodeC(inst);
+            if (obj->color == static_cast<uint8_t>(HeapColor::Safe)) {
                 const auto& meta = module.classes[obj->classIdx];
-                const bool isRef = (fOff < 64u)
-                    ? ((meta.refFieldMask & (uint64_t(1) << fOff)) != 0)
-                    : (std::find(meta.refFieldOffsets.begin(), meta.refFieldOffsets.end(), fOff) != meta.refFieldOffsets.end());
+                const bool isRef = (off < 64u)
+                    ? ((meta.refFieldMask & (uint64_t(1) << off)) != 0)
+                    : (std::find(meta.refFieldOffsets.begin(), meta.refFieldOffsets.end(), off) != meta.refFieldOffsets.end());
                 if (isRef) heap_.writeBarrier(obj, asObjPtr(newVal), asObjPtr(*slot));
             }
         }
@@ -822,7 +1110,12 @@ bool VirtualMachine::runLoop(const ir::BytecodeModule& module,
     CASE_OP(GET_FIELD_STR) {
         ObjectHeader* obj = asObjPtr(regs[decodeB(inst)]);
         if (!obj) return fail("NullPointerException on string field read");
-        const StringFrame src = StringFrame::loadFromSlots(heap_.objectSlots(obj) + decodeC(inst));
+        const uint8_t off = decodeC(inst);
+        if (obj->classIdx >= module.classes.size() ||
+            static_cast<uint32_t>(off) + ir::kStringSlots > module.classes[obj->classIdx].totalSlots) {
+            return fail("String field offset out of bounds");
+        }
+        const StringFrame src = StringFrame::loadFromSlots(heap_.objectSlots(obj) + off);
         StringFrame::storeToSlots(regs + decodeA(inst), src.clone());
         DISPATCH();
     }
@@ -830,7 +1123,12 @@ bool VirtualMachine::runLoop(const ir::BytecodeModule& module,
     CASE_OP(SET_FIELD_STR) {
         ObjectHeader* obj = asObjPtr(regs[decodeA(inst)]);
         if (!obj) return fail("NullPointerException on string field write");
-        uint64_t* dstSlots = heap_.objectSlots(obj) + decodeC(inst);
+        const uint8_t off = decodeC(inst);
+        if (obj->classIdx >= module.classes.size() ||
+            static_cast<uint32_t>(off) + ir::kStringSlots > module.classes[obj->classIdx].totalSlots) {
+            return fail("String field offset out of bounds");
+        }
+        uint64_t* dstSlots = heap_.objectSlots(obj) + off;
         const StringFrame newVal = StringFrame::loadFromSlots(regs + decodeB(inst));
         const StringFrame cloned = newVal.clone();
         StringFrame oldVal = StringFrame::loadFromSlots(dstSlots);
@@ -1063,23 +1361,53 @@ bool VirtualMachine::runLoop(const ir::BytecodeModule& module,
         regs[decodeA(inst)] = (regs[decodeB(inst)] == 0) ? 1u : 0u;
         DISPATCH();
 
-    CASE_OP(JMP)
-        ip += decodeSBx(inst);
+    CASE_OP(JMP) {
+        const int16_t off = decodeSBx(inst);
+        if constexpr (!DebugTrace) {
+            if (off < 0) ctx.opCount += static_cast<uint64_t>(1 - off);
+        }
+        ip += off;
         DISPATCH();
+    }
 
     CASE_OP(JMP_IF_FALSE)
         if (regs[decodeA(inst)] == 0) {
-            ip += decodeSBx(inst);
+            const int16_t off = decodeSBx(inst);
+            if constexpr (!DebugTrace) {
+                if (off < 0) ctx.opCount += static_cast<uint64_t>(1 - off);
+            }
+            ip += off;
         }
         DISPATCH();
 
     CASE_OP(JMP_IF_TRUE)
         if (regs[decodeA(inst)] != 0) {
-            ip += decodeSBx(inst);
+            const int16_t off = decodeSBx(inst);
+            if constexpr (!DebugTrace) {
+                if (off < 0) ctx.opCount += static_cast<uint64_t>(1 - off);
+            }
+            ip += off;
         }
         DISPATCH();
 
+    CASE_OP(ADD_I64_IMM)
+        regs[decodeA(inst)] = fromI64(asI64(regs[decodeB(inst)]) + static_cast<int8_t>(decodeC(inst)));
+        DISPATCH();
+
+    CASE_OP(SUB_I64_IMM)
+        regs[decodeA(inst)] = fromI64(asI64(regs[decodeB(inst)]) - static_cast<int8_t>(decodeC(inst)));
+        DISPATCH();
+
+    CASE_OP(CMP_LT_I64_IMM)
+        regs[decodeA(inst)] = (asI64(regs[decodeB(inst)]) < static_cast<int8_t>(decodeC(inst))) ? 1u : 0u;
+        DISPATCH();
+
+    CASE_OP(CMP_LE_I64_IMM)
+        regs[decodeA(inst)] = (asI64(regs[decodeB(inst)]) <= static_cast<int8_t>(decodeC(inst))) ? 1u : 0u;
+        DISPATCH();
+
     CASE_OP(CALL) {
+        if constexpr (!DebugTrace) ++ctx.opCount;
         if (ctx.frameCount >= kMaxCallDepth) return fail("StackOverflowError");
         const FunctionChunk* callee = &module.functions[decodeBx(inst)];
         const uint32_t newBase = frame->base + decodeA(inst);
@@ -1114,6 +1442,12 @@ bool VirtualMachine::runLoop(const ir::BytecodeModule& module,
                 }
                 ctx.runningInit = false;
                 std::fill_n(ctx.stack.begin(), ctx.entryFn->maxRegs + 4, 0u);
+                {
+                    const std::vector<std::string> emptyArgs;
+                    if (!populateEntryProgramArgs(heap_, *ctx.entryFn, config ? config->programArgs : emptyArgs, ctx.stack.data())) {
+                        return fail("OutOfMemoryError");
+                    }
+                }
                 if (config && config->initRegs) config->initRegs(heap_, module, ctx.stack.data());
                 ctx.frames[0] = CallFrame{.fn = ctx.entryFn, .base = 0, .ip = 0, .arenaBaseDepth = 0};
                 frame = &ctx.frames[0];
@@ -1141,23 +1475,25 @@ bool VirtualMachine::runLoop(const ir::BytecodeModule& module,
     CASE_OP(PRINT_I64) {
         char buf[32];
         const auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), asI64(regs[decodeA(inst)]));
-        appendOutput(ec == std::errc{} ? std::string_view(buf, static_cast<size_t>(ptr - buf)) : "0");
+        appendOutput(ec == std::errc{} ? std::string_view(buf, static_cast<size_t>(ptr - buf)) : "0",
+                     decodeB(inst) == 0);
         DISPATCH();
     }
 
     CASE_OP(PRINT_F64) {
         char buf[48];
-        appendOutput(formatDoubleBuf(asF64(regs[decodeA(inst)]), buf, sizeof(buf)));
+        appendOutput(formatDoubleBuf(asF64(regs[decodeA(inst)]), buf, sizeof(buf)),
+                     decodeB(inst) == 0);
         DISPATCH();
     }
 
     CASE_OP(PRINT_BOOL)
-        appendOutput((regs[decodeA(inst)] != 0) ? "true" : "false");
+        appendOutput((regs[decodeA(inst)] != 0) ? "true" : "false", decodeB(inst) == 0);
         DISPATCH();
 
     CASE_OP(PRINT_STR) {
         const StringFrame s = StringFrame::loadFromSlots(regs + decodeA(inst));
-        appendOutput(s.view());
+        appendOutput(s.view(), decodeB(inst) == 0);
         DISPATCH();
     }
 
@@ -1217,6 +1553,11 @@ bool VirtualMachine::runLoop(const ir::BytecodeModule& module,
                     const std::string throwFnName = frame->fn->name;
                     const size_t throwLIdx = (frame->ip > 0) ? (frame->ip - 1) : 0;
                     const uint32_t throwLine = (throwLIdx < frame->fn->lines.size()) ? frame->fn->lines[throwLIdx] : 0;
+                    if (ctx.throwLine == 0) {
+                        ctx.throwLine = throwLine;
+                        ctx.throwFnName = throwFnName;
+                        ctx.stackTrace = savedTrace;
+                    }
                     if (!dispatchException(hostEx)) {
                         std::string exName = "UnhandledException";
                         if (hostEx->classIdx < module.classes.size()) {
@@ -1236,7 +1577,7 @@ bool VirtualMachine::runLoop(const ir::BytecodeModule& module,
         ObjectHeader* obj = asObjPtr(regs[decodeB(inst)]);
         const uint16_t targetCls = decodeC(inst);
         bool match = false;
-        if (obj && obj->kind == static_cast<uint8_t>(HeapKind::Object) && obj->classIdx < module.classes.size()) {
+        if (heap_.isLiveObjectPtr(obj) && obj->kind == static_cast<uint8_t>(HeapKind::Object) && obj->classIdx < module.classes.size()) {
             if (obj->classIdx == targetCls) {
                 match = true;
             } else {
@@ -1363,7 +1704,7 @@ bool VirtualMachine::runLoop(const ir::BytecodeModule& module,
         syncIp();
         const uint8_t exReg = decodeA(inst);
         ObjectHeader* exObj = asObjPtr(regs[exReg]);
-        regs[exReg] = 0; // transfer ownership to exception dispatch so thrower's unwind won't free it
+        regs[exReg] = 0;
         std::vector<std::string> savedTrace;
         savedTrace.reserve(ctx.frameCount);
         for (size_t fi = ctx.frameCount; fi > 0; --fi) {
@@ -1375,6 +1716,11 @@ bool VirtualMachine::runLoop(const ir::BytecodeModule& module,
         const std::string throwFnName = frame->fn->name;
         const size_t throwLIdx = (frame->ip > 0) ? (frame->ip - 1) : 0;
         const uint32_t throwLine = (throwLIdx < frame->fn->lines.size()) ? frame->fn->lines[throwLIdx] : 0;
+        if (ctx.throwLine == 0) {
+            ctx.throwLine = throwLine;
+            ctx.throwFnName = throwFnName;
+            ctx.stackTrace = savedTrace;
+        }
         if (!dispatchException(exObj)) {
             std::string exName = "UnhandledException";
             if (exObj && exObj->classIdx < module.classes.size()) {
@@ -1403,6 +1749,10 @@ bool VirtualMachine::runLoop(const ir::BytecodeModule& module,
             if (ctx.activeException && ctx.activeException->classIdx < module.classes.size()) {
                 exName = module.classes[ctx.activeException->classIdx].name;
             }
+            if (ctx.throwLine != 0 && !ctx.stackTrace.empty()) {
+                return failUnhandled("Unhandled exception: " + exName, std::move(ctx.stackTrace),
+                                     std::move(ctx.throwFnName), ctx.throwLine, ctx.activeException);
+            }
             return failUnhandled("Unhandled exception: " + exName, std::move(savedTrace), throwFnName, throwLine, ctx.activeException);
         }
     }
@@ -1423,6 +1773,11 @@ bool VirtualMachine::runLoop(const ir::BytecodeModule& module,
             const std::string throwFnName = frame->fn->name;
             const size_t throwLIdx = (frame->ip > 0) ? (frame->ip - 1) : 0;
             const uint32_t throwLine = (throwLIdx < frame->fn->lines.size()) ? frame->fn->lines[throwLIdx] : 0;
+            if (ctx.throwLine == 0) {
+                ctx.throwLine = throwLine;
+                ctx.throwFnName = throwFnName;
+                ctx.stackTrace = savedTrace;
+            }
             if (!dispatchException(exObj)) {
                 std::string exName = "ObjectIsExceptionOccuredException";
                 if (exObj->classIdx < module.classes.size()) {
@@ -1542,7 +1897,7 @@ bool VirtualMachine::runLoop(const ir::BytecodeModule& module,
 
         uint64_t* base = regs + decodeA(inst);
         uint64_t iArgs[6]{};
-        double fArgs[4]{};
+        double fArgs[8]{};
         size_t nInt = 0;
         size_t nFp = 0;
         std::vector<std::string> tempStrs;
@@ -1550,50 +1905,54 @@ bool VirtualMachine::runLoop(const ir::BytecodeModule& module,
         size_t slot = 0;
         for (const uint8_t ptRaw : ef.paramTypes) {
             const auto pt = static_cast<ir::FfiType>(ptRaw);
-            if (pt == ir::FfiType::F32 || pt == ir::FfiType::F64) {
-                if (nFp < 4) fArgs[nFp++] = asF64(base[slot]);
+            if (pt == ir::FfiType::F32) {
+                if (nFp >= 8) return fail("CallExtern supports at most 8 floating-point arguments");
+                const float f32 = static_cast<float>(asF64(base[slot]));
+                uint64_t bits = 0;
+                std::memcpy(&bits, &f32, sizeof(float));
+                double packed = 0.0;
+                std::memcpy(&packed, &bits, sizeof(double));
+                fArgs[nFp++] = packed;
+                ++slot;
+            } else if (pt == ir::FfiType::F64) {
+                if (nFp >= 8) return fail("CallExtern supports at most 8 floating-point arguments");
+                fArgs[nFp++] = asF64(base[slot]);
                 ++slot;
             } else if (pt == ir::FfiType::CStr) {
+                if (nInt >= 6) return fail("CallExtern supports at most 6 integer/pointer arguments");
                 StringFrame sf = StringFrame::loadFromSlots(base + slot);
                 tempStrs.emplace_back(sf.view());
                 sf.destroy();
-                if (nInt < 6) iArgs[nInt++] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(tempStrs.back().c_str()));
+                iArgs[nInt++] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(tempStrs.back().c_str()));
                 slot += ir::kStringSlots;
             } else {
-                if (nInt < 6) iArgs[nInt++] = base[slot];
+                if (nInt >= 6) return fail("CallExtern supports at most 6 integer/pointer arguments");
+                iArgs[nInt++] = base[slot];
                 ++slot;
             }
         }
 
-        auto callIntRet = [&]() -> uint64_t {
-            if (nFp == 0) {
-                switch (nInt) {
-                    case 0: return reinterpret_cast<uint64_t(*)()>(sym)();
-                    case 1: return reinterpret_cast<uint64_t(*)(uint64_t)>(sym)(iArgs[0]);
-                    case 2: return reinterpret_cast<uint64_t(*)(uint64_t, uint64_t)>(sym)(iArgs[0], iArgs[1]);
-                    case 3: return reinterpret_cast<uint64_t(*)(uint64_t, uint64_t, uint64_t)>(sym)(iArgs[0], iArgs[1], iArgs[2]);
-                    case 4: return reinterpret_cast<uint64_t(*)(uint64_t, uint64_t, uint64_t, uint64_t)>(sym)(iArgs[0], iArgs[1], iArgs[2], iArgs[3]);
-                    case 5: return reinterpret_cast<uint64_t(*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)>(sym)(iArgs[0], iArgs[1], iArgs[2], iArgs[3], iArgs[4]);
-                    default: return reinterpret_cast<uint64_t(*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)>(sym)(iArgs[0], iArgs[1], iArgs[2], iArgs[3], iArgs[4], iArgs[5]);
-                }
-            }
-            if (nInt == 1 && nFp == 1) {
-                return reinterpret_cast<uint64_t(*)(uint64_t, double)>(sym)(iArgs[0], fArgs[0]);
-            }
-            return reinterpret_cast<uint64_t(*)(double, double, double, double)>(sym)(fArgs[0], fArgs[1], fArgs[2], fArgs[3]);
-        };
+        using SysVIntFn = uint64_t(*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                                      double, double, double, double, double, double, double, double);
+        using SysVF32Fn = float(*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                                   double, double, double, double, double, double, double, double);
+        using SysVF64Fn = double(*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                                    double, double, double, double, double, double, double, double);
 
+        auto callIntRet = [&]() -> uint64_t {
+            return reinterpret_cast<SysVIntFn>(sym)(
+                iArgs[0], iArgs[1], iArgs[2], iArgs[3], iArgs[4], iArgs[5],
+                fArgs[0], fArgs[1], fArgs[2], fArgs[3], fArgs[4], fArgs[5], fArgs[6], fArgs[7]);
+        };
+        auto callFloatRet = [&]() -> float {
+            return reinterpret_cast<SysVF32Fn>(sym)(
+                iArgs[0], iArgs[1], iArgs[2], iArgs[3], iArgs[4], iArgs[5],
+                fArgs[0], fArgs[1], fArgs[2], fArgs[3], fArgs[4], fArgs[5], fArgs[6], fArgs[7]);
+        };
         auto callDoubleRet = [&]() -> double {
-            if (nInt == 0) {
-                switch (nFp) {
-                    case 0: return reinterpret_cast<double(*)()>(sym)();
-                    case 1: return reinterpret_cast<double(*)(double)>(sym)(fArgs[0]);
-                    case 2: return reinterpret_cast<double(*)(double, double)>(sym)(fArgs[0], fArgs[1]);
-                    case 3: return reinterpret_cast<double(*)(double, double, double)>(sym)(fArgs[0], fArgs[1], fArgs[2]);
-                    default: return reinterpret_cast<double(*)(double, double, double, double)>(sym)(fArgs[0], fArgs[1], fArgs[2], fArgs[3]);
-                }
-            }
-            return reinterpret_cast<double(*)(uint64_t, double)>(sym)(iArgs[0], fArgs[0]);
+            return reinterpret_cast<SysVF64Fn>(sym)(
+                iArgs[0], iArgs[1], iArgs[2], iArgs[3], iArgs[4], iArgs[5],
+                fArgs[0], fArgs[1], fArgs[2], fArgs[3], fArgs[4], fArgs[5], fArgs[6], fArgs[7]);
         };
 
         const auto rt = static_cast<ir::FfiType>(ef.retType);
@@ -1611,6 +1970,8 @@ bool VirtualMachine::runLoop(const ir::BytecodeModule& module,
                 base[0] = callIntRet();
                 break;
             case ir::FfiType::F32:
+                base[0] = fromF64(static_cast<double>(callFloatRet()));
+                break;
             case ir::FfiType::F64:
                 base[0] = fromF64(callDoubleRet());
                 break;
@@ -1797,7 +2158,6 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
     const auto* rp = getParam(selfH);
 
     switch (static_cast<HostFuncId>(hostId)) {
-        // ReflectTarget common
         case HostFuncId::TargetGetName:
             if (rt) storeStr(rt->name);
             else if (rf) storeStr(rf->name);
@@ -1896,7 +2256,6 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
             return storeU64Arr(objs, true);
         }
 
-        // TypeMeta / Class
         case HostFuncId::ClassFqn:
             storeStr(rt ? std::string_view(rt->fqn) : std::string_view{});
             return true;
@@ -2025,7 +2384,6 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
         case HostFuncId::TypeSizeOf:       storeInt(rt ? rt->sizeOfBytes : 0); return true;
         case HostFuncId::ClassAsClass:     baseRegs[0] = selfH; return true;
 
-        // Class combinators & introspection
         case HostFuncId::ClassNullable: {
             if (!rt) { baseRegs[0] = 0u; return true; }
             if (rt->kind == 1) { baseRegs[0] = selfH; return true; }
@@ -2326,7 +2684,6 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
             return true;
         }
 
-        // FieldMeta / RuntimeField
         case HostFuncId::FieldOwnerClassObj:
             baseRegs[0] = rf ? static_cast<uint64_t>(rf->ownerTypeIdx) : 0u;
             return true;
@@ -2348,7 +2705,6 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
         case HostFuncId::FieldIsChain:        storeBool(rf && rf->isChain); return true;
         case HostFuncId::FieldHasInitializer: storeBool(rf && rf->hasInitializer); return true;
 
-        // MethodMeta / RuntimeMethod
         case HostFuncId::MethodOwnerClassObj:
             baseRegs[0] = rm ? static_cast<uint64_t>(rm->ownerTypeIdx) : 0u;
             return true;
@@ -2383,7 +2739,6 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
         case HostFuncId::MethodIsConstructor: storeBool(rm && rm->isConstructor); return true;
         case HostFuncId::MethodIsDestructor:  storeBool(rm && rm->isDestructor); return true;
 
-        // ParamMeta / RuntimeParam
         case HostFuncId::ParamTypeObj:
             baseRegs[0] = rp ? static_cast<uint64_t>(rp->typeIdx) : 0u;
             return true;
@@ -2398,7 +2753,6 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
         case HostFuncId::ParamIsProvided: storeBool(rp && rp->isProvided); return true;
         case HostFuncId::ParamHasDefault: storeBool(rp && rp->hasDefault); return true;
 
-        // ==================== Stage 6.2 Concurrency ====================
         case HostFuncId::OnceLockEnter: {
             const uint16_t slot = static_cast<uint16_t>(baseRegs[0]);
             std::unique_lock<std::mutex> lk(rt_->onceMutex);
@@ -2419,7 +2773,6 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
             return true;
         }
 
-        // AtomicInt
         case HostFuncId::AtomicIntNew: {
             ObjectHeader* obj = asObjPtr(baseRegs[0]);
             if (!obj) { outError = "NullPointerException in AtomicInt"; return false; }
@@ -2470,7 +2823,6 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
             return true;
         }
 
-        // AtomicBool
         case HostFuncId::AtomicBoolNew: {
             ObjectHeader* obj = asObjPtr(baseRegs[0]);
             if (!obj) { outError = "NullPointerException in AtomicBool"; return false; }
@@ -2479,7 +2831,6 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
             return true;
         }
 
-        // kinet.io (File, FileReader, FileWriter)
         case HostFuncId::FileNew: {
             ObjectHeader* obj = asObjPtr(baseRegs[0]);
             if (!obj) { outError = "NullPointerException in File"; return false; }
@@ -2541,7 +2892,8 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
             if (ec) {
                 baseRegs[0] = 0u;
                 ObjectHeader* exObj = (exClsIdx < module.classes.size())
-                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Safe, &module) : nullptr;
+                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots,
+                        (!ctx.arena.arenas.empty()) ? HeapColor::Arena : ((ctx.isWorker || (ctx.frameCount > 0 && ctx.frames[ctx.frameCount - 1].fn && ctx.frames[ctx.frameCount - 1].fn->isNoGc)) ? HeapColor::Owned : HeapColor::Safe), &module) : nullptr;
                 if (exObj) StringFrame::storeToSlots(heap_.objectSlots(exObj), StringFrame::makeFromView("File.size failed: " + p));
                 baseRegs[1] = fromObjPtr(exObj);
             } else {
@@ -2564,7 +2916,8 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
             if (ec) {
                 baseRegs[0] = 0u;
                 ObjectHeader* exObj = (exClsIdx < module.classes.size())
-                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Safe, &module) : nullptr;
+                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots,
+                        (!ctx.arena.arenas.empty()) ? HeapColor::Arena : ((ctx.isWorker || (ctx.frameCount > 0 && ctx.frames[ctx.frameCount - 1].fn && ctx.frames[ctx.frameCount - 1].fn->isNoGc)) ? HeapColor::Owned : HeapColor::Safe), &module) : nullptr;
                 if (exObj) StringFrame::storeToSlots(heap_.objectSlots(exObj), StringFrame::makeFromView("File.remove failed: " + p));
                 baseRegs[1] = fromObjPtr(exObj);
             } else {
@@ -2586,7 +2939,8 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
             if (!ifs) {
                 std::memset(baseRegs, 0, ir::kStringSlots * sizeof(uint64_t));
                 ObjectHeader* exObj = (exClsIdx < module.classes.size())
-                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Safe, &module) : nullptr;
+                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots,
+                        (!ctx.arena.arenas.empty()) ? HeapColor::Arena : ((ctx.isWorker || (ctx.frameCount > 0 && ctx.frames[ctx.frameCount - 1].fn && ctx.frames[ctx.frameCount - 1].fn->isNoGc)) ? HeapColor::Owned : HeapColor::Safe), &module) : nullptr;
                 if (exObj) StringFrame::storeToSlots(heap_.objectSlots(exObj), StringFrame::makeFromView("Cannot open file for reading: " + p));
                 baseRegs[ir::kStringSlots] = fromObjPtr(exObj);
             } else {
@@ -2616,7 +2970,8 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
             if (!ofs) {
                 baseRegs[0] = 0u;
                 ObjectHeader* exObj = (exClsIdx < module.classes.size())
-                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Safe, &module) : nullptr;
+                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots,
+                        (!ctx.arena.arenas.empty()) ? HeapColor::Arena : ((ctx.isWorker || (ctx.frameCount > 0 && ctx.frames[ctx.frameCount - 1].fn && ctx.frames[ctx.frameCount - 1].fn->isNoGc)) ? HeapColor::Owned : HeapColor::Safe), &module) : nullptr;
                 if (exObj) StringFrame::storeToSlots(heap_.objectSlots(exObj), StringFrame::makeFromView("Cannot open file for writing: " + p));
                 baseRegs[1] = fromObjPtr(exObj);
             } else {
@@ -2640,7 +2995,8 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
             if (!ifs->is_open()) {
                 baseRegs[0] = 0u;
                 ObjectHeader* exObj = (exClsIdx < module.classes.size())
-                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Safe, &module) : nullptr;
+                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots,
+                        (!ctx.arena.arenas.empty()) ? HeapColor::Arena : ((ctx.isWorker || (ctx.frameCount > 0 && ctx.frames[ctx.frameCount - 1].fn && ctx.frames[ctx.frameCount - 1].fn->isNoGc)) ? HeapColor::Owned : HeapColor::Safe), &module) : nullptr;
                 if (exObj) StringFrame::storeToSlots(heap_.objectSlots(exObj), StringFrame::makeFromView("Cannot open FileReader: " + p));
                 baseRegs[1] = fromObjPtr(exObj);
             } else {
@@ -2671,7 +3027,8 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
             if (!ofs->is_open()) {
                 baseRegs[0] = 0u;
                 ObjectHeader* exObj = (exClsIdx < module.classes.size())
-                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Safe, &module) : nullptr;
+                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots,
+                        (!ctx.arena.arenas.empty()) ? HeapColor::Arena : ((ctx.isWorker || (ctx.frameCount > 0 && ctx.frames[ctx.frameCount - 1].fn && ctx.frames[ctx.frameCount - 1].fn->isNoGc)) ? HeapColor::Owned : HeapColor::Safe), &module) : nullptr;
                 if (exObj) StringFrame::storeToSlots(heap_.objectSlots(exObj), StringFrame::makeFromView("Cannot open FileWriter: " + p));
                 baseRegs[1] = fromObjPtr(exObj);
             } else {
@@ -2699,7 +3056,8 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
             if (it == rt_->fileReaders.end() || !it->second || !it->second->is_open()) {
                 std::memset(baseRegs, 0, ir::kStringSlots * sizeof(uint64_t));
                 ObjectHeader* exObj = (exClsIdx < module.classes.size())
-                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Safe, &module) : nullptr;
+                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots,
+                        (!ctx.arena.arenas.empty()) ? HeapColor::Arena : ((ctx.isWorker || (ctx.frameCount > 0 && ctx.frames[ctx.frameCount - 1].fn && ctx.frames[ctx.frameCount - 1].fn->isNoGc)) ? HeapColor::Owned : HeapColor::Safe), &module) : nullptr;
                 if (exObj) StringFrame::storeToSlots(heap_.objectSlots(exObj), StringFrame::makeFromView("FileReader is closed"));
                 baseRegs[ir::kStringSlots] = fromObjPtr(exObj);
             } else {
@@ -2741,7 +3099,8 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
             if (it == rt_->fileWriters.end() || !it->second || !it->second->is_open()) {
                 baseRegs[0] = 0u;
                 ObjectHeader* exObj = (exClsIdx < module.classes.size())
-                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Safe, &module) : nullptr;
+                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots,
+                        (!ctx.arena.arenas.empty()) ? HeapColor::Arena : ((ctx.isWorker || (ctx.frameCount > 0 && ctx.frames[ctx.frameCount - 1].fn && ctx.frames[ctx.frameCount - 1].fn->isNoGc)) ? HeapColor::Owned : HeapColor::Safe), &module) : nullptr;
                 if (exObj) StringFrame::storeToSlots(heap_.objectSlots(exObj), StringFrame::makeFromView("FileWriter is closed"));
                 baseRegs[1] = fromObjPtr(exObj);
             } else {
@@ -2797,7 +3156,6 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
             return true;
         }
 
-        // Shared<T>
         case HostFuncId::SharedNew: {
             auto sb = std::make_shared<ConcurrencyRuntime::SharedBox>();
             sb->elemKind = static_cast<uint8_t>(baseRegs[0]);
@@ -2876,7 +3234,6 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
             return true;
         }
 
-        // Channel<T>
         case HostFuncId::ChannelNew: {
             auto cb = std::make_shared<ConcurrencyRuntime::ChannelBox>();
             cb->elemKind = static_cast<uint8_t>(baseRegs[0]);
@@ -2936,7 +3293,7 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
             if (outException && exClsIdx != 0xFFFFu && exClsIdx < module.classes.size()) {
                 ObjectHeader* exObj = heap_.allocObject(
                     exClsIdx, module.classes[exClsIdx].totalSlots,
-                    ctx.isWorker ? HeapColor::Owned : HeapColor::Safe, &module);
+                    (!ctx.arena.arenas.empty()) ? HeapColor::Arena : ((ctx.isWorker || (ctx.frameCount > 0 && ctx.frames[ctx.frameCount - 1].fn && ctx.frames[ctx.frameCount - 1].fn->isNoGc)) ? HeapColor::Owned : HeapColor::Safe), &module);
                 if (exObj && !module.classes[exClsIdx].stringFieldOffsets.empty()) {
                     const uint16_t msgOff = module.classes[exClsIdx].stringFieldOffsets[0];
                     StringFrame::storeToSlots(heap_.objectSlots(exObj) + msgOff,
@@ -3040,7 +3397,6 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
             return true;
         }
 
-        // Thread
         case HostFuncId::ThreadStart: {
             ObjectHeader* obj = asObjPtr(baseRegs[0]);
             const uint16_t runVslot = static_cast<uint16_t>(baseRegs[1]);
@@ -3073,7 +3429,16 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
                 wCtx.frames[wCtx.frameCount++] = CallFrame{
                     .fn = &module.functions[fnIdx], .base = 0, .ip = 0, .arenaBaseDepth = 0
                 };
-                (void)runLoop<false>(module, wCtx, nullptr, activeOutput_);
+                {
+                    std::lock_guard<std::mutex> lk(activeCtxMutex_);
+                    activeCtxs_.push_back(&wCtx);
+                }
+                (void)runLoop<false>(module, wCtx, activeConfig_, activeOutput_);
+                {
+                    std::lock_guard<std::mutex> lk(activeCtxMutex_);
+                    auto it = std::find(activeCtxs_.begin(), activeCtxs_.end(), &wCtx);
+                    if (it != activeCtxs_.end()) activeCtxs_.erase(it);
+                }
                 tb->workerEx = wCtx.thrownExceptionObj;
                 tb->workerError = std::move(wCtx.error);
                 tb->running.store(false, std::memory_order_release);
@@ -3114,7 +3479,16 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
                 wCtx.frames[wCtx.frameCount++] = CallFrame{
                     .fn = &module.functions[fnIdx], .base = 0, .ip = 0, .arenaBaseDepth = 0
                 };
-                (void)runLoop<false>(module, wCtx, nullptr, activeOutput_);
+                {
+                    std::lock_guard<std::mutex> lk(activeCtxMutex_);
+                    activeCtxs_.push_back(&wCtx);
+                }
+                (void)runLoop<false>(module, wCtx, activeConfig_, activeOutput_);
+                {
+                    std::lock_guard<std::mutex> lk(activeCtxMutex_);
+                    auto it = std::find(activeCtxs_.begin(), activeCtxs_.end(), &wCtx);
+                    if (it != activeCtxs_.end()) activeCtxs_.erase(it);
+                }
                 tb->workerEx = wCtx.thrownExceptionObj;
                 tb->workerError = std::move(wCtx.error);
                 tb->running.store(false, std::memory_order_release);
@@ -3185,7 +3559,6 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
             return true;
         }
 
-        // Tasks.scope & TaskScope.spawn
         case HostFuncId::TasksScopeRun: {
             ObjectHeader* actionObj = asObjPtr(baseRegs[1]);
             const uint16_t runVslot = static_cast<uint16_t>(baseRegs[2]);
@@ -3207,7 +3580,16 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
             sCtx.frames[sCtx.frameCount++] = CallFrame{
                 .fn = &module.functions[fnIdx], .base = 0, .ip = 0, .arenaBaseDepth = 0
             };
+            {
+                std::lock_guard<std::mutex> lk(activeCtxMutex_);
+                activeCtxs_.push_back(&sCtx);
+            }
             const bool scopeOk = runLoop<false>(module, sCtx, nullptr, activeOutput_);
+            {
+                std::lock_guard<std::mutex> lk(activeCtxMutex_);
+                auto it = std::find(activeCtxs_.begin(), activeCtxs_.end(), &sCtx);
+                if (it != activeCtxs_.end()) activeCtxs_.erase(it);
+            }
 
             for (auto& w : scopeBox.workers) {
                 if (w.joinable()) w.join();
@@ -3264,7 +3646,17 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
                 wCtx.frames[wCtx.frameCount++] = CallFrame{
                     .fn = &module.functions[fnIdx], .base = 0, .ip = 0, .arenaBaseDepth = 0
                 };
-                if (!runLoop<false>(module, wCtx, nullptr, activeOutput_)) {
+                {
+                    std::lock_guard<std::mutex> lk(activeCtxMutex_);
+                    activeCtxs_.push_back(&wCtx);
+                }
+                const bool wOk = runLoop<false>(module, wCtx, nullptr, activeOutput_);
+                {
+                    std::lock_guard<std::mutex> lk(activeCtxMutex_);
+                    auto it = std::find(activeCtxs_.begin(), activeCtxs_.end(), &wCtx);
+                    if (it != activeCtxs_.end()) activeCtxs_.erase(it);
+                }
+                if (!wOk) {
                     std::lock_guard<std::mutex> elk(scopeBox->mtx);
                     if (scopeBox->firstError.empty() && !scopeBox->firstEx) {
                         scopeBox->firstEx = wCtx.thrownExceptionObj;
@@ -3278,7 +3670,6 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
             return true;
         }
 
-        // async / Incoming<T> / wait
         case HostFuncId::AsyncSpawn: {
             const uint16_t fnOrSlot = static_cast<uint16_t>(baseRegs[0]);
             const bool isVirtual = (baseRegs[1] != 0);
@@ -3320,7 +3711,17 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
                 wCtx.frames[wCtx.frameCount++] = CallFrame{
                     .fn = &module.functions[fnIdx], .base = 0, .ip = 0, .arenaBaseDepth = 0
                 };
-                if (runLoop<false>(module, wCtx, nullptr, activeOutput_)) {
+                {
+                    std::lock_guard<std::mutex> lk(activeCtxMutex_);
+                    activeCtxs_.push_back(&wCtx);
+                }
+                const bool aOk = runLoop<false>(module, wCtx, nullptr, activeOutput_);
+                {
+                    std::lock_guard<std::mutex> lk(activeCtxMutex_);
+                    auto it = std::find(activeCtxs_.begin(), activeCtxs_.end(), &wCtx);
+                    if (it != activeCtxs_.end()) activeCtxs_.erase(it);
+                }
+                if (aOk) {
                     ib->resultSlots = std::move(wCtx.returnSlots);
                 } else {
                     ib->thrownEx = wCtx.thrownExceptionObj;
@@ -3415,10 +3816,2282 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
             return true;
         }
 
+        case HostFuncId::HttpClientNew: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in HttpClient"; return false; }
+            const int timeoutMs = static_cast<int>(asI64(baseRegs[1]));
+            auto cli = std::make_shared<http::HttpClientState>(timeoutMs);
+            std::lock_guard<std::mutex> lk(rt_->regMutex);
+            const uint64_t id = rt_->nextIoId++;
+            rt_->httpClients.emplace(id, std::move(cli));
+            heap_.objectSlots(obj)[0] = id;
+            return true;
+        }
+        case HostFuncId::HttpClientClose: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (obj) {
+                const uint64_t id = heap_.objectSlots(obj)[0];
+                if (id != 0) {
+                    std::shared_ptr<http::HttpClientState> cli;
+                    {
+                        std::lock_guard<std::mutex> lk(rt_->regMutex);
+                        if (auto it = rt_->httpClients.find(id); it != rt_->httpClients.end()) {
+                            cli = std::move(it->second);
+                            rt_->httpClients.erase(it);
+                        }
+                        heap_.objectSlots(obj)[0] = 0;
+                    }
+                    if (cli) cli->closeAll();
+                }
+            }
+            return true;
+        }
+        case HostFuncId::HttpClientRequest: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in HttpClient.request"; return false; }
+            const uint16_t exClsIdx = static_cast<uint16_t>(baseRegs[1]);
+            const uint16_t respClsIdx = static_cast<uint16_t>(baseRegs[2]);
+            StringFrame mSf = StringFrame::loadFromSlots(baseRegs + 3);
+            StringFrame uSf = StringFrame::loadFromSlots(baseRegs + 3 + ir::kStringSlots);
+            StringFrame bSf = StringFrame::loadFromSlots(baseRegs + 3 + 2 * ir::kStringSlots);
+            StringFrame ctSf = StringFrame::loadFromSlots(baseRegs + 3 + 3 * ir::kStringSlots);
+            const std::string method(mSf.view());
+            const std::string url(uSf.view());
+            const std::string body(bSf.view());
+            const std::string contentType(ctSf.view());
+            mSf.destroy();
+            uSf.destroy();
+            bSf.destroy();
+            ctSf.destroy();
+
+            std::shared_ptr<http::HttpClientState> cli;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                const uint64_t id = heap_.objectSlots(obj)[0];
+                if (auto it = rt_->httpClients.find(id); it != rt_->httpClients.end()) cli = it->second;
+            }
+            auto makeHttpEx = [&](std::string_view msg) {
+                ObjectHeader* exObj = (exClsIdx != 0xFFFFu && exClsIdx < module.classes.size())
+                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Owned, &module)
+                    : nullptr;
+                if (exObj) StringFrame::storeToSlots(heap_.objectSlots(exObj), StringFrame::makeFromView(msg));
+                baseRegs[0] = 0;
+                baseRegs[1] = fromObjPtr(exObj);
+            };
+            if (!cli) {
+                makeHttpEx("HttpClient is closed");
+                return true;
+            }
+            http::HttpResponseData respData;
+            std::string err;
+            if (!cli->performRequest(method, url, body, contentType, respData, err)) {
+                makeHttpEx(err);
+                return true;
+            }
+            if (respClsIdx == 0xFFFFu || respClsIdx >= module.classes.size()) {
+                outError = "Invalid HttpResponse class index";
+                return false;
+            }
+            ObjectHeader* rObj = heap_.allocObject(respClsIdx, module.classes[respClsIdx].totalSlots, HeapColor::Owned, &module);
+            if (!rObj) { outError = "OutOfMemoryError in HttpClient.request"; return false; }
+            auto rBox = std::make_shared<ConcurrencyRuntime::HttpResponseBox>();
+            rBox->statusCode = respData.statusCode;
+            rBox->headers = std::move(respData.headers);
+            rBox->body = std::move(respData.body);
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                const uint64_t rid = rt_->nextIoId++;
+                rt_->httpResponses.emplace(rid, std::move(rBox));
+                heap_.objectSlots(rObj)[0] = rid;
+            }
+            baseRegs[0] = fromObjPtr(rObj);
+            baseRegs[1] = 0;
+            return true;
+        }
+        case HostFuncId::HttpResponseFree: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (obj) {
+                const uint64_t id = heap_.objectSlots(obj)[0];
+                if (id != 0) {
+                    std::lock_guard<std::mutex> lk(rt_->regMutex);
+                    rt_->httpResponses.erase(id);
+                    heap_.objectSlots(obj)[0] = 0;
+                }
+            }
+            return true;
+        }
+        case HostFuncId::HttpResponseStatus: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in HttpResponse.status"; return false; }
+            std::shared_ptr<ConcurrencyRuntime::HttpResponseBox> rb;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->httpResponses.find(heap_.objectSlots(obj)[0]); it != rt_->httpResponses.end()) rb = it->second;
+            }
+            baseRegs[0] = fromI64(rb ? rb->statusCode : 0);
+            return true;
+        }
+        case HostFuncId::HttpResponseBody: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in HttpResponse.body"; return false; }
+            std::shared_ptr<ConcurrencyRuntime::HttpResponseBox> rb;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->httpResponses.find(heap_.objectSlots(obj)[0]); it != rt_->httpResponses.end()) rb = it->second;
+            }
+            StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(rb ? std::string_view(rb->body) : std::string_view{}));
+            return true;
+        }
+        case HostFuncId::HttpResponseHeader: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in HttpResponse.header"; return false; }
+            StringFrame nSf = StringFrame::loadFromSlots(baseRegs + 1);
+            const std::string name(nSf.view());
+            nSf.destroy();
+            std::shared_ptr<ConcurrencyRuntime::HttpResponseBox> rb;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->httpResponses.find(heap_.objectSlots(obj)[0]); it != rt_->httpResponses.end()) rb = it->second;
+            }
+            std::string_view found;
+            if (rb) {
+                for (const auto& [k, v] : rb->headers) {
+                    if (http::iequals(k, name)) {
+                        found = v;
+                        break;
+                    }
+                }
+            }
+            StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(found));
+            return true;
+        }
+        case HostFuncId::HttpServerNew: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in HttpServer"; return false; }
+            const int port = static_cast<int>(asI64(baseRegs[1]));
+            StringFrame hSf = StringFrame::loadFromSlots(baseRegs + 2);
+            const std::string host(hSf.view());
+            hSf.destroy();
+
+            auto sb = std::make_shared<ConcurrencyRuntime::HttpServerBox>();
+            std::string err;
+            if (!sb->engine.initSocket(host, port, err)) {
+                outError = err;
+                return false;
+            }
+            std::lock_guard<std::mutex> lk(rt_->regMutex);
+            const uint64_t id = rt_->nextIoId++;
+            rt_->httpServers.emplace(id, std::move(sb));
+            heap_.objectSlots(obj)[0] = id;
+            return true;
+        }
+        case HostFuncId::HttpServerPort: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in HttpServer.port"; return false; }
+            std::shared_ptr<ConcurrencyRuntime::HttpServerBox> sb;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->httpServers.find(heap_.objectSlots(obj)[0]); it != rt_->httpServers.end()) sb = it->second;
+            }
+            baseRegs[0] = fromI64(sb ? sb->engine.port() : 0);
+            return true;
+        }
+        case HostFuncId::HttpServerRoute: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            ObjectHeader* handlerObj = asObjPtr(baseRegs[1]);
+            const uint16_t handleVslot = static_cast<uint16_t>(baseRegs[2]);
+            StringFrame mSf = StringFrame::loadFromSlots(baseRegs + 3);
+            StringFrame pSf = StringFrame::loadFromSlots(baseRegs + 3 + ir::kStringSlots);
+            std::string method(mSf.view());
+            std::string pattern(pSf.view());
+            mSf.destroy();
+            pSf.destroy();
+            if (!obj || !handlerObj) { outError = "NullPointerException in HttpServer.route"; return false; }
+
+            std::shared_ptr<ConcurrencyRuntime::HttpServerBox> sb;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->httpServers.find(heap_.objectSlots(obj)[0]); it != rt_->httpServers.end()) sb = it->second;
+            }
+            if (!sb) { outError = "IllegalStateException in HttpServer.route"; return false; }
+            ConcurrencyRuntime::HttpRouteEntry entry;
+            entry.method = std::move(method);
+            entry.pattern = std::move(pattern);
+            entry.isController = false;
+            entry.handlerOrController = handlerObj;
+            entry.handleVslot = handleVslot;
+            std::lock_guard<std::mutex> rlk(sb->routesMutex);
+            sb->routes.push_back(std::move(entry));
+            return true;
+        }
+        case HostFuncId::HttpServerRegisterController: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            ObjectHeader* ctrlObj = asObjPtr(baseRegs[1]);
+            if (!obj || !ctrlObj) { outError = "NullPointerException in HttpServer.registerController"; return false; }
+            std::shared_ptr<ConcurrencyRuntime::HttpServerBox> sb;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->httpServers.find(heap_.objectSlots(obj)[0]); it != rt_->httpServers.end()) sb = it->second;
+            }
+            if (!sb) { outError = "IllegalStateException in HttpServer.registerController"; return false; }
+
+            const ir::ReflectTypeEntry* ctrlType = nullptr;
+            for (const auto& rt : module.reflectTypes) {
+                if (rt.classIdx == ctrlObj->classIdx) {
+                    ctrlType = &rt;
+                    break;
+                }
+            }
+            if (!ctrlType) {
+                outError = "Controller reflection metadata not found";
+                return false;
+            }
+            std::string basePath;
+            for (const auto& m : ctrlType->marks) {
+                if (m.kebabName == "controller" && !m.fields.empty() && m.fields[0].kind == 2) {
+                    basePath = m.fields[0].strVal;
+                    break;
+                }
+            }
+
+            auto joinPaths = [](std::string_view base, std::string_view sub) -> std::string {
+                std::string res;
+                while (!base.empty() && base.back() == '/') base.remove_suffix(1);
+                while (!sub.empty() && sub.front() == '/') sub.remove_prefix(1);
+                if (!base.empty()) {
+                    if (base.front() != '/') res.push_back('/');
+                    res.append(base);
+                }
+                if (!sub.empty()) {
+                    res.push_back('/');
+                    res.append(sub);
+                }
+                if (res.empty()) res = "/";
+                return res;
+            };
+
+            std::lock_guard<std::mutex> rlk(sb->routesMutex);
+            for (const uint32_t midx : ctrlType->methodIndices) {
+                if (midx >= module.reflectMethods.size()) continue;
+                const auto& rm = module.reflectMethods[midx];
+                std::string httpMethod;
+                std::string subPath;
+                for (const auto& m : rm.marks) {
+                    if (m.kebabName == "get") {
+                        httpMethod = "GET";
+                        subPath = (!m.fields.empty() && m.fields[0].kind == 2) ? m.fields[0].strVal : "/";
+                        break;
+                    }
+                    if (m.kebabName == "post") {
+                        httpMethod = "POST";
+                        subPath = (!m.fields.empty() && m.fields[0].kind == 2) ? m.fields[0].strVal : "/";
+                        break;
+                    }
+                }
+                if (httpMethod.empty()) continue;
+
+                std::string key = ctrlType->name + "::" + rm.name;
+                if (rm.unifier != "0") {
+                    key.push_back('^');
+                    key.append(rm.unifier);
+                }
+                auto fIt = module.funcIndex.find(key);
+                if (fIt == module.funcIndex.end()) continue;
+
+                ConcurrencyRuntime::HttpRouteEntry entry;
+                entry.method = std::move(httpMethod);
+                entry.pattern = joinPaths(basePath, subPath);
+                entry.isController = true;
+                entry.handlerOrController = ctrlObj;
+                entry.fnIdx = fIt->second;
+                entry.returnsString = (rm.returnTypeName == "string");
+
+                for (const uint32_t pidx : rm.paramIndices) {
+                    if (pidx >= module.reflectParams.size()) continue;
+                    const auto& rp = module.reflectParams[pidx];
+                    ConcurrencyRuntime::HttpRouteEntry::ParamBind bind;
+                    bool matchedMark = false;
+                    for (const auto& pm : rp.marks) {
+                        if (pm.kebabName == "path") {
+                            bind.kind = ConcurrencyRuntime::HttpRouteEntry::ParamBind::Kind::Path;
+                            bind.name = (!pm.fields.empty() && pm.fields[0].kind == 2 && !pm.fields[0].strVal.empty())
+                                ? pm.fields[0].strVal : rp.name;
+                            bind.isInt = (rp.typeName == "int");
+                            matchedMark = true;
+                            break;
+                        }
+                        if (pm.kebabName == "body") {
+                            bind.kind = ConcurrencyRuntime::HttpRouteEntry::ParamBind::Kind::Body;
+                            matchedMark = true;
+                            break;
+                        }
+                    }
+                    if (!matchedMark) {
+                        bind.kind = ConcurrencyRuntime::HttpRouteEntry::ParamBind::Kind::Context;
+                    }
+                    entry.binds.push_back(std::move(bind));
+                }
+                sb->routes.push_back(std::move(entry));
+            }
+            return true;
+        }
+        case HostFuncId::HttpServerStart: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            const uint16_t ctxClsIdx = static_cast<uint16_t>(baseRegs[1]);
+            if (!obj) { outError = "NullPointerException in HttpServer.start"; return false; }
+            std::shared_ptr<ConcurrencyRuntime::HttpServerBox> sb;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->httpServers.find(heap_.objectSlots(obj)[0]); it != rt_->httpServers.end()) sb = it->second;
+            }
+            if (!sb) { outError = "IllegalStateException in HttpServer.start"; return false; }
+
+            heap_.setMultithreaded(true);
+            auto wCtx = std::make_shared<ExecContext>();
+            wCtx->isWorker = true;
+            wCtx->stack.assign(kWorkerStackSlots, 0u);
+
+            std::string err;
+            const bool started = sb->engine.start(
+                [this, &module, sb, wCtx, ctxClsIdx](const http::HttpRequestView& req, http::HttpResponseData& resp) {
+                    const ConcurrencyRuntime::HttpRouteEntry* matched = nullptr;
+                    std::vector<std::pair<std::string_view, std::string_view>> params;
+                    {
+                        std::lock_guard<std::mutex> rlk(sb->routesMutex);
+                        for (const auto& r : sb->routes) {
+                            if (http::iequals(r.method, req.method) &&
+                                http::matchRoutePattern(r.pattern, req.path, params)) {
+                                matched = &r;
+                                break;
+                            }
+                        }
+                    }
+                    if (!matched) {
+                        resp.statusCode = 404;
+                        resp.body = "Not Found";
+                        return;
+                    }
+
+                    http::HttpRequestView reqWithParams = req;
+                    reqWithParams.pathParams = std::move(params);
+
+                    wCtx->frameCount = 0;
+                    wCtx->ok = true;
+                    wCtx->error.clear();
+                    wCtx->activeException = nullptr;
+                    wCtx->thrownExceptionObj = nullptr;
+                    wCtx->returnSlots.clear();
+                    heap_.enterArena(4096, &wCtx->arena);
+
+                    uint64_t ctxId = 0;
+                    ObjectHeader* ctxObj = nullptr;
+                    if (ctxClsIdx != 0xFFFFu && ctxClsIdx < module.classes.size()) {
+                        ctxObj = heap_.allocObject(
+                            ctxClsIdx, module.classes[ctxClsIdx].totalSlots,
+                            HeapColor::Arena, &module, &wCtx->arena);
+                        if (ctxObj) {
+                            auto cBox = std::make_shared<ConcurrencyRuntime::HttpContextBox>();
+                            cBox->req = &reqWithParams;
+                            cBox->resp = &resp;
+                            std::lock_guard<std::mutex> lk(rt_->regMutex);
+                            ctxId = rt_->nextIoId++;
+                            rt_->httpContexts.emplace(ctxId, std::move(cBox));
+                            heap_.objectSlots(ctxObj)[0] = ctxId;
+                        }
+                    }
+
+                    uint16_t fnIdx = 0xFFFFu;
+                    if (!matched->isController) {
+                        ObjectHeader* hObj = matched->handlerOrController;
+                        if (hObj && hObj->classIdx < module.classes.size()) {
+                            const auto& vt = module.classes[hObj->classIdx].vtable;
+                            if (matched->handleVslot < vt.size()) fnIdx = vt[matched->handleVslot];
+                        }
+                        if (fnIdx != 0xFFFFu && fnIdx < module.functions.size()) {
+                            wCtx->stack[0] = fromObjPtr(hObj);
+                            wCtx->stack[1] = fromObjPtr(ctxObj);
+                            wCtx->frames[0] = CallFrame{
+                                .fn = &module.functions[fnIdx], .base = 0, .ip = 0, .arenaBaseDepth = 1
+                            };
+                            wCtx->frameCount = 1;
+                            (void)runLoop<false>(module, *wCtx, nullptr, activeOutput_);
+                        }
+                    } else {
+                        fnIdx = matched->fnIdx;
+                        if (fnIdx < module.functions.size()) {
+                            wCtx->stack[0] = fromObjPtr(matched->handlerOrController);
+                            uint32_t regOff = 1;
+                            std::vector<uint32_t> strParamSlots;
+                            for (const auto& bind : matched->binds) {
+                                if (bind.kind == ConcurrencyRuntime::HttpRouteEntry::ParamBind::Kind::Context) {
+                                    wCtx->stack[regOff++] = fromObjPtr(ctxObj);
+                                } else if (bind.kind == ConcurrencyRuntime::HttpRouteEntry::ParamBind::Kind::Path) {
+                                    const std::string_view val = reqWithParams.getParam(bind.name);
+                                    if (bind.isInt) {
+                                        int64_t iv = 0;
+                                        std::from_chars(val.data(), val.data() + val.size(), iv);
+                                        wCtx->stack[regOff++] = fromI64(iv);
+                                    } else {
+                                        StringFrame::storeToSlots(&wCtx->stack[regOff], StringFrame::makeFromView(val));
+                                        strParamSlots.push_back(regOff);
+                                        regOff += ir::kStringSlots;
+                                    }
+                                } else if (bind.kind == ConcurrencyRuntime::HttpRouteEntry::ParamBind::Kind::Body) {
+                                    StringFrame::storeToSlots(&wCtx->stack[regOff], StringFrame::makeFromView(reqWithParams.body));
+                                    strParamSlots.push_back(regOff);
+                                    regOff += ir::kStringSlots;
+                                }
+                            }
+                            wCtx->frames[0] = CallFrame{
+                                .fn = &module.functions[fnIdx], .base = 0, .ip = 0, .arenaBaseDepth = 1
+                            };
+                            wCtx->frameCount = 1;
+                            {
+                                std::lock_guard<std::mutex> lk(activeCtxMutex_);
+                                activeCtxs_.push_back(wCtx.get());
+                            }
+                            const bool hOk = runLoop<false>(module, *wCtx, nullptr, activeOutput_);
+                            {
+                                std::lock_guard<std::mutex> lk(activeCtxMutex_);
+                                auto it = std::find(activeCtxs_.begin(), activeCtxs_.end(), wCtx.get());
+                                if (it != activeCtxs_.end()) activeCtxs_.erase(it);
+                            }
+                            if (hOk &&
+                                matched->returnsString && !resp.bodyExplicitlySet &&
+                                wCtx->returnSlots.size() >= ir::kStringSlots) {
+                                StringFrame retSf = StringFrame::loadFromSlots(wCtx->returnSlots.data());
+                                resp.body.assign(retSf.view());
+                                retSf.destroy();
+                            }
+                            for (const uint32_t sOff : strParamSlots) {
+                                StringFrame psf = StringFrame::loadFromSlots(&wCtx->stack[sOff]);
+                                psf.destroy();
+                            }
+                        }
+                    }
+
+                    if (!wCtx->ok) {
+                        resp.statusCode = 500;
+                        resp.body = wCtx->error.empty() ? "Internal Server Error" : wCtx->error;
+                    }
+                    if (ctxId != 0) {
+                        std::lock_guard<std::mutex> lk(rt_->regMutex);
+                        rt_->httpContexts.erase(ctxId);
+                    }
+                    heap_.exitArena(module, &wCtx->arena);
+                },
+                err);
+            if (!started) {
+                outError = err;
+                return false;
+            }
+            return true;
+        }
+        case HostFuncId::HttpServerStop: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (obj) {
+                const uint64_t id = heap_.objectSlots(obj)[0];
+                if (id != 0) {
+                    std::shared_ptr<ConcurrencyRuntime::HttpServerBox> sb;
+                    {
+                        std::lock_guard<std::mutex> lk(rt_->regMutex);
+                        if (auto it = rt_->httpServers.find(id); it != rt_->httpServers.end()) {
+                            sb = std::move(it->second);
+                            rt_->httpServers.erase(it);
+                        }
+                        heap_.objectSlots(obj)[0] = 0;
+                    }
+                    if (sb) sb->engine.stop();
+                }
+            }
+            return true;
+        }
+        case HostFuncId::HttpContextFree: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (obj) {
+                const uint64_t id = heap_.objectSlots(obj)[0];
+                if (id != 0) {
+                    std::lock_guard<std::mutex> lk(rt_->regMutex);
+                    rt_->httpContexts.erase(id);
+                    heap_.objectSlots(obj)[0] = 0;
+                }
+            }
+            return true;
+        }
+        case HostFuncId::HttpContextMethod:
+        case HostFuncId::HttpContextPath:
+        case HostFuncId::HttpContextBody: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in HttpContext"; return false; }
+            std::shared_ptr<ConcurrencyRuntime::HttpContextBox> cb;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->httpContexts.find(heap_.objectSlots(obj)[0]); it != rt_->httpContexts.end()) cb = it->second;
+            }
+            std::string_view sv;
+            if (cb && cb->req) {
+                const auto hid = static_cast<HostFuncId>(hostId);
+                sv = (hid == HostFuncId::HttpContextMethod) ? cb->req->method
+                   : (hid == HostFuncId::HttpContextPath)   ? cb->req->path
+                                                            : cb->req->body;
+            }
+            StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(sv));
+            return true;
+        }
+        case HostFuncId::HttpContextHeader:
+        case HostFuncId::HttpContextQuery:
+        case HostFuncId::HttpContextParam: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in HttpContext"; return false; }
+            StringFrame kSf = StringFrame::loadFromSlots(baseRegs + 1);
+            const std::string key(kSf.view());
+            kSf.destroy();
+            std::shared_ptr<ConcurrencyRuntime::HttpContextBox> cb;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->httpContexts.find(heap_.objectSlots(obj)[0]); it != rt_->httpContexts.end()) cb = it->second;
+            }
+            std::string_view sv;
+            if (cb && cb->req) {
+                const auto hid = static_cast<HostFuncId>(hostId);
+                sv = (hid == HostFuncId::HttpContextHeader) ? cb->req->getHeader(key)
+                   : (hid == HostFuncId::HttpContextQuery)  ? cb->req->getQuery(key)
+                                                            : cb->req->getParam(key);
+            }
+            StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(sv));
+            return true;
+        }
+        case HostFuncId::HttpContextStatus: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in HttpContext.status"; return false; }
+            const int code = static_cast<int>(asI64(baseRegs[1]));
+            std::shared_ptr<ConcurrencyRuntime::HttpContextBox> cb;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->httpContexts.find(heap_.objectSlots(obj)[0]); it != rt_->httpContexts.end()) cb = it->second;
+            }
+            if (cb && cb->resp) cb->resp->statusCode = code;
+            return true;
+        }
+        case HostFuncId::HttpContextSetHeader: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in HttpContext.setHeader"; return false; }
+            StringFrame kSf = StringFrame::loadFromSlots(baseRegs + 1);
+            StringFrame vSf = StringFrame::loadFromSlots(baseRegs + 1 + ir::kStringSlots);
+            const std::string key(kSf.view());
+            const std::string val(vSf.view());
+            kSf.destroy();
+            vSf.destroy();
+            std::shared_ptr<ConcurrencyRuntime::HttpContextBox> cb;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->httpContexts.find(heap_.objectSlots(obj)[0]); it != rt_->httpContexts.end()) cb = it->second;
+            }
+            if (cb && cb->resp) {
+                auto stripCrlf = [](std::string s) {
+                    s.erase(std::remove_if(s.begin(), s.end(), [](char c) { return c == '\r' || c == '\n'; }), s.end());
+                    return s;
+                };
+                cb->resp->setHeader(stripCrlf(key), stripCrlf(val));
+            }
+            return true;
+        }
+        case HostFuncId::HttpContextText:
+        case HostFuncId::HttpContextJson: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in HttpContext"; return false; }
+            StringFrame cSf = StringFrame::loadFromSlots(baseRegs + 1);
+            const std::string content(cSf.view());
+            cSf.destroy();
+            std::shared_ptr<ConcurrencyRuntime::HttpContextBox> cb;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->httpContexts.find(heap_.objectSlots(obj)[0]); it != rt_->httpContexts.end()) cb = it->second;
+            }
+            if (cb && cb->resp) {
+                cb->resp->body = content;
+                cb->resp->bodyExplicitlySet = true;
+                if (static_cast<HostFuncId>(hostId) == HostFuncId::HttpContextJson) {
+                    cb->resp->setHeader("Content-Type", "application/json; charset=utf-8");
+                }
+            }
+            return true;
+        }
+        case HostFuncId::HttpContextSend: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in HttpContext.send"; return false; }
+            const int code = static_cast<int>(asI64(baseRegs[1]));
+            StringFrame cSf = StringFrame::loadFromSlots(baseRegs + 2);
+            const std::string content(cSf.view());
+            cSf.destroy();
+            std::shared_ptr<ConcurrencyRuntime::HttpContextBox> cb;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->httpContexts.find(heap_.objectSlots(obj)[0]); it != rt_->httpContexts.end()) cb = it->second;
+            }
+            if (cb && cb->resp) {
+                cb->resp->statusCode = code;
+                cb->resp->body = content;
+                cb->resp->bodyExplicitlySet = true;
+            }
+            return true;
+        }
+
+        case HostFuncId::ConsoleRead: {
+            std::istream& in = activeInput_ ? *activeInput_ : std::cin;
+            std::string tok;
+            in >> tok;
+            StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(tok));
+            return true;
+        }
+        case HostFuncId::DbOpenMysql: {
+            const uint16_t exClsIdx = static_cast<uint16_t>(baseRegs[0]);
+            const uint16_t connClsIdx = static_cast<uint16_t>(baseRegs[1]);
+            const int port = static_cast<int>(static_cast<int64_t>(baseRegs[2]));
+            const std::string host(StringFrame::loadFromSlots(baseRegs + 3).view());
+            const std::string user(StringFrame::loadFromSlots(baseRegs + 3 + ir::kStringSlots).view());
+            const std::string pass(StringFrame::loadFromSlots(baseRegs + 3 + 2 * ir::kStringSlots).view());
+            const std::string dbName(StringFrame::loadFromSlots(baseRegs + 3 + 3 * ir::kStringSlots).view());
+            auto makeSqlEx = [&](std::string_view msg) {
+                ObjectHeader* exObj = (exClsIdx != 0xFFFFu && exClsIdx < module.classes.size())
+                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Owned, &module)
+                    : nullptr;
+                if (exObj) StringFrame::storeToSlots(heap_.objectSlots(exObj), StringFrame::makeFromView(msg));
+                baseRegs[0] = 0;
+                baseRegs[1] = fromObjPtr(exObj);
+            };
+            const auto& api = db::MysqlApi::instance();
+            if (!api.loaded) {
+                makeSqlEx(api.loadError.empty() ? "MySQL/MariaDB runtime library not available" : api.loadError);
+                return true;
+            }
+            db::MYSQL* raw = api.init(nullptr);
+            if (!raw) {
+                makeSqlEx("mysql_init failed");
+                return true;
+            }
+            if (!api.realConnect(raw, host.c_str(), user.c_str(), pass.c_str(),
+                                 dbName.empty() ? nullptr : dbName.c_str(),
+                                 static_cast<unsigned int>(port > 0 ? port : 3306), nullptr, 0)) {
+                const std::string err = api.error(raw);
+                api.close(raw);
+                makeSqlEx(err.empty() ? "MySQL connection failed" : err);
+                return true;
+            }
+            if (connClsIdx == 0xFFFFu || connClsIdx >= module.classes.size()) {
+                api.close(raw);
+                outError = "Invalid Connection class index";
+                return false;
+            }
+            ObjectHeader* cObj = heap_.allocObject(connClsIdx, module.classes[connClsIdx].totalSlots, HeapColor::Owned, &module);
+            if (!cObj) { api.close(raw); outError = "OutOfMemoryError in Database.openMysql"; return false; }
+            auto myState = std::make_shared<db::MysqlDbState>();
+            myState->handle = raw;
+            auto box = std::make_shared<ConcurrencyRuntime::DbConnBox>();
+            box->isMysql = true;
+            box->mysql = std::move(myState);
+            const uint16_t hSlot = module.classes[connClsIdx].totalSlots > 0
+                ? static_cast<uint16_t>(module.classes[connClsIdx].totalSlots - 1) : 0;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                const uint64_t id = rt_->nextIoId++;
+                rt_->dbConns.emplace(id, std::move(box));
+                heap_.objectSlots(cObj)[hSlot] = id;
+            }
+            baseRegs[0] = fromObjPtr(cObj);
+            baseRegs[1] = 0;
+            return true;
+        }
+        case HostFuncId::DbOpenSqlite:
+        case HostFuncId::DbOpenUrl: {
+            const uint16_t exClsIdx = static_cast<uint16_t>(baseRegs[0]);
+            const uint16_t connClsIdx = static_cast<uint16_t>(baseRegs[1]);
+            std::string path(StringFrame::loadFromSlots(baseRegs + 2).view());
+            auto makeSqlEx = [&](std::string_view msg) {
+                ObjectHeader* exObj = (exClsIdx != 0xFFFFu && exClsIdx < module.classes.size())
+                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Owned, &module)
+                    : nullptr;
+                if (exObj) StringFrame::storeToSlots(heap_.objectSlots(exObj), StringFrame::makeFromView(msg));
+                baseRegs[0] = 0;
+                baseRegs[1] = fromObjPtr(exObj);
+            };
+            db::MysqlConnParams myParams;
+            if (static_cast<HostFuncId>(hostId) == HostFuncId::DbOpenUrl && db::parseMysqlUrl(path, myParams)) {
+                const auto& api = db::MysqlApi::instance();
+                if (!api.loaded) {
+                    makeSqlEx(api.loadError.empty() ? "MySQL/MariaDB runtime library not available" : api.loadError);
+                    return true;
+                }
+                db::MYSQL* raw = api.init(nullptr);
+                if (!raw) { makeSqlEx("mysql_init failed"); return true; }
+                if (!api.realConnect(raw, myParams.host.c_str(), myParams.user.c_str(), myParams.password.c_str(),
+                                     myParams.database.empty() ? nullptr : myParams.database.c_str(),
+                                     static_cast<unsigned int>(myParams.port > 0 ? myParams.port : 3306), nullptr, 0)) {
+                    const std::string err = api.error(raw);
+                    api.close(raw);
+                    makeSqlEx(err.empty() ? "MySQL connection failed" : err);
+                    return true;
+                }
+                if (connClsIdx == 0xFFFFu || connClsIdx >= module.classes.size()) {
+                    api.close(raw);
+                    outError = "Invalid Connection class index";
+                    return false;
+                }
+                ObjectHeader* cObj = heap_.allocObject(connClsIdx, module.classes[connClsIdx].totalSlots, HeapColor::Owned, &module);
+                if (!cObj) { api.close(raw); outError = "OutOfMemoryError in Database.open"; return false; }
+                auto myState = std::make_shared<db::MysqlDbState>();
+                myState->handle = raw;
+                auto box = std::make_shared<ConcurrencyRuntime::DbConnBox>();
+                box->isMysql = true;
+                box->mysql = std::move(myState);
+                const uint16_t hSlot = module.classes[connClsIdx].totalSlots > 0
+                    ? static_cast<uint16_t>(module.classes[connClsIdx].totalSlots - 1) : 0;
+                {
+                    std::lock_guard<std::mutex> lk(rt_->regMutex);
+                    const uint64_t id = rt_->nextIoId++;
+                    rt_->dbConns.emplace(id, std::move(box));
+                    heap_.objectSlots(cObj)[hSlot] = id;
+                }
+                baseRegs[0] = fromObjPtr(cObj);
+                baseRegs[1] = 0;
+                return true;
+            }
+            if (static_cast<HostFuncId>(hostId) == HostFuncId::DbOpenUrl) {
+                if (path.starts_with("sqlite://")) {
+                    path = path.substr(9);
+                } else if (path.find("://") != std::string::npos) {
+                    makeSqlEx("Unsupported database URL scheme: " + path);
+                    return true;
+                }
+            }
+            const auto& api = db::SqliteApi::instance();
+            if (!api.loaded) {
+                makeSqlEx(api.loadError.empty() ? "SQLite runtime library not available" : api.loadError);
+                return true;
+            }
+            db::sqlite3* rawDb = nullptr;
+            const int rc = api.open(path.c_str(), &rawDb);
+            if (rc != db::kSqliteOk || !rawDb) {
+                const std::string err = rawDb ? api.errmsg(rawDb) : "Failed to open SQLite database";
+                if (rawDb) api.close(rawDb);
+                makeSqlEx(err);
+                return true;
+            }
+            if (connClsIdx == 0xFFFFu || connClsIdx >= module.classes.size()) {
+                api.close(rawDb);
+                outError = "Invalid Connection class index";
+                return false;
+            }
+            ObjectHeader* cObj = heap_.allocObject(connClsIdx, module.classes[connClsIdx].totalSlots, HeapColor::Owned, &module);
+            if (!cObj) { api.close(rawDb); outError = "OutOfMemoryError in Database.openSqlite"; return false; }
+            auto dbState = std::make_shared<db::SqliteDbState>();
+            dbState->handle = rawDb;
+            auto box = std::make_shared<ConcurrencyRuntime::DbConnBox>();
+            box->isMysql = false;
+            box->sqlite = std::move(dbState);
+            const uint16_t hSlot = module.classes[connClsIdx].totalSlots > 0
+                ? static_cast<uint16_t>(module.classes[connClsIdx].totalSlots - 1) : 0;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                const uint64_t id = rt_->nextIoId++;
+                rt_->dbConns.emplace(id, std::move(box));
+                heap_.objectSlots(cObj)[hSlot] = id;
+            }
+            baseRegs[0] = fromObjPtr(cObj);
+            baseRegs[1] = 0;
+            return true;
+        }
+        case HostFuncId::DbConnIsOpen:
+        case HostFuncId::DbConnLastInsertId:
+        case HostFuncId::DbConnChanges:
+        case HostFuncId::DbConnClose: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            const HostFuncId fid = static_cast<HostFuncId>(hostId);
+            if (!obj) {
+                if (fid == HostFuncId::DbConnClose) return true;
+                baseRegs[0] = 0;
+                return true;
+            }
+            const uint16_t hSlot = (obj->classIdx < module.classes.size() && module.classes[obj->classIdx].totalSlots > 0)
+                ? static_cast<uint16_t>(module.classes[obj->classIdx].totalSlots - 1) : 0;
+            const uint64_t id = heap_.objectSlots(obj)[hSlot];
+            std::shared_ptr<ConcurrencyRuntime::DbConnBox> box;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->dbConns.find(id); it != rt_->dbConns.end()) {
+                    box = it->second;
+                    if (fid == HostFuncId::DbConnClose) rt_->dbConns.erase(it);
+                }
+            }
+            if (fid == HostFuncId::DbConnClose) {
+                if (box) box->close();
+                heap_.objectSlots(obj)[hSlot] = 0;
+                if (hSlot > 0) heap_.objectSlots(obj)[0] = 1; // phase = Closed
+                return true;
+            }
+            if (fid == HostFuncId::DbConnIsOpen) {
+                baseRegs[0] = (box && box->isOpen()) ? 1u : 0u;
+                return true;
+            }
+            if (!box || !box->isOpen()) {
+                baseRegs[0] = 0;
+                return true;
+            }
+            if (box->isMysql) {
+                const auto& api = db::MysqlApi::instance();
+                if (fid == HostFuncId::DbConnLastInsertId) {
+                    baseRegs[0] = api.insertId(box->mysql->handle);
+                } else {
+                    baseRegs[0] = box->mysql->lastAffected;
+                }
+            } else {
+                const auto& api = db::SqliteApi::instance();
+                if (fid == HostFuncId::DbConnLastInsertId) {
+                    baseRegs[0] = static_cast<uint64_t>(api.lastInsertRowid(box->sqlite->handle));
+                } else {
+                    baseRegs[0] = static_cast<uint64_t>(static_cast<int64_t>(api.changes(box->sqlite->handle)));
+                }
+            }
+            return true;
+        }
+        case HostFuncId::DbConnExecute: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            const uint16_t exClsIdx = static_cast<uint16_t>(baseRegs[1]);
+            const std::string sql(StringFrame::loadFromSlots(baseRegs + 2).view());
+            auto makeSqlEx = [&](std::string_view msg) {
+                ObjectHeader* exObj = (exClsIdx != 0xFFFFu && exClsIdx < module.classes.size())
+                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Owned, &module)
+                    : nullptr;
+                if (exObj) StringFrame::storeToSlots(heap_.objectSlots(exObj), StringFrame::makeFromView(msg));
+                baseRegs[0] = 0;
+                baseRegs[1] = fromObjPtr(exObj);
+            };
+            std::shared_ptr<ConcurrencyRuntime::DbConnBox> box;
+            if (obj) {
+                const uint16_t hSlot = (obj->classIdx < module.classes.size() && module.classes[obj->classIdx].totalSlots > 0)
+                    ? static_cast<uint16_t>(module.classes[obj->classIdx].totalSlots - 1) : 0;
+                const uint64_t id = heap_.objectSlots(obj)[hSlot];
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->dbConns.find(id); it != rt_->dbConns.end()) box = it->second;
+            }
+            if (!box || !box->isOpen()) {
+                makeSqlEx("Database connection is closed");
+                return true;
+            }
+            if (box->isMysql) {
+                const auto& api = db::MysqlApi::instance();
+                if (api.realQuery(box->mysql->handle, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
+                    makeSqlEx(api.error(box->mysql->handle));
+                    return true;
+                }
+                if (db::MYSQL_RES* r = api.storeResult(box->mysql->handle)) {
+                    api.freeResult(r);
+                }
+                const uint64_t aff = api.affectedRows(box->mysql->handle);
+                box->mysql->lastAffected = (aff == static_cast<uint64_t>(-1)) ? 0 : aff;
+                baseRegs[0] = box->mysql->lastAffected;
+                baseRegs[1] = 0;
+                return true;
+            }
+            const auto& api = db::SqliteApi::instance();
+            char* errMsg = nullptr;
+            const int rc = api.exec(box->sqlite->handle, sql.c_str(), nullptr, nullptr, &errMsg);
+            if (rc != db::kSqliteOk) {
+                const std::string msg = errMsg ? errMsg : api.errmsg(box->sqlite->handle);
+                if (errMsg) api.freeFn(errMsg);
+                makeSqlEx(msg);
+                return true;
+            }
+            baseRegs[0] = static_cast<uint64_t>(static_cast<int64_t>(api.changes(box->sqlite->handle)));
+            baseRegs[1] = 0;
+            return true;
+        }
+        case HostFuncId::DbConnQuery:
+        case HostFuncId::DbConnPrepare: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            const uint16_t exClsIdx = static_cast<uint16_t>(baseRegs[1]);
+            const uint16_t outClsIdx = static_cast<uint16_t>(baseRegs[2]);
+            const std::string sql(StringFrame::loadFromSlots(baseRegs + 3).view());
+            auto makeSqlEx = [&](std::string_view msg) {
+                ObjectHeader* exObj = (exClsIdx != 0xFFFFu && exClsIdx < module.classes.size())
+                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Owned, &module)
+                    : nullptr;
+                if (exObj) StringFrame::storeToSlots(heap_.objectSlots(exObj), StringFrame::makeFromView(msg));
+                baseRegs[0] = 0;
+                baseRegs[1] = fromObjPtr(exObj);
+            };
+            std::shared_ptr<ConcurrencyRuntime::DbConnBox> box;
+            if (obj) {
+                const uint16_t hSlot = (obj->classIdx < module.classes.size() && module.classes[obj->classIdx].totalSlots > 0)
+                    ? static_cast<uint16_t>(module.classes[obj->classIdx].totalSlots - 1) : 0;
+                const uint64_t id = heap_.objectSlots(obj)[hSlot];
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->dbConns.find(id); it != rt_->dbConns.end()) box = it->second;
+            }
+            if (!box || !box->isOpen()) {
+                makeSqlEx("Database connection is closed");
+                return true;
+            }
+            if (outClsIdx == 0xFFFFu || outClsIdx >= module.classes.size()) {
+                outError = "Invalid SQL result/statement class index";
+                return false;
+            }
+            const uint16_t outSlot = module.classes[outClsIdx].totalSlots > 0
+                ? static_cast<uint16_t>(module.classes[outClsIdx].totalSlots - 1) : 0;
+
+            if (box->isMysql) {
+                if (static_cast<HostFuncId>(hostId) == HostFuncId::DbConnQuery) {
+                    const auto& api = db::MysqlApi::instance();
+                    if (api.realQuery(box->mysql->handle, sql.data(), static_cast<unsigned long>(sql.size())) != 0) {
+                        makeSqlEx(api.error(box->mysql->handle));
+                        return true;
+                    }
+                    db::MYSQL_RES* rawRes = api.storeResult(box->mysql->handle);
+                    if (!rawRes && api.error(box->mysql->handle)[0] != '\0') {
+                        makeSqlEx(api.error(box->mysql->handle));
+                        return true;
+                    }
+                    ObjectHeader* outObj = heap_.allocObject(outClsIdx, module.classes[outClsIdx].totalSlots, HeapColor::Owned, &module);
+                    if (!outObj) { if (rawRes) api.freeResult(rawRes); outError = "OutOfMemoryError in Connection.query"; return false; }
+                    auto resState = std::make_shared<db::MysqlResultState>();
+                    resState->db = box->mysql;
+                    resState->res = rawRes;
+                    auto rbox = std::make_shared<ConcurrencyRuntime::DbResultBox>();
+                    rbox->isMysql = true;
+                    rbox->mysql = std::move(resState);
+                    {
+                        std::lock_guard<std::mutex> lk(rt_->regMutex);
+                        const uint64_t id = rt_->nextIoId++;
+                        rt_->dbResults.emplace(id, std::move(rbox));
+                        heap_.objectSlots(outObj)[outSlot] = id;
+                    }
+                    baseRegs[0] = fromObjPtr(outObj);
+                    baseRegs[1] = 0;
+                    return true;
+                } else {
+                    ObjectHeader* outObj = heap_.allocObject(outClsIdx, module.classes[outClsIdx].totalSlots, HeapColor::Owned, &module);
+                    if (!outObj) { outError = "OutOfMemoryError in Connection.prepare"; return false; }
+                    auto stState = std::make_shared<db::MysqlStmtState>();
+                    stState->db = box->mysql;
+                    stState->sqlTemplate = sql;
+                    auto sbox = std::make_shared<ConcurrencyRuntime::DbStmtBox>();
+                    sbox->isMysql = true;
+                    sbox->mysql = std::move(stState);
+                    {
+                        std::lock_guard<std::mutex> lk(rt_->regMutex);
+                        const uint64_t id = rt_->nextIoId++;
+                        rt_->dbStmts.emplace(id, std::move(sbox));
+                        heap_.objectSlots(outObj)[outSlot] = id;
+                    }
+                    baseRegs[0] = fromObjPtr(outObj);
+                    baseRegs[1] = 0;
+                    return true;
+                }
+            }
+
+            const auto& api = db::SqliteApi::instance();
+            db::sqlite3_stmt* rawStmt = nullptr;
+            const int rc = api.prepareV2(box->sqlite->handle, sql.c_str(), static_cast<int>(sql.size()), &rawStmt, nullptr);
+            if (rc != db::kSqliteOk || !rawStmt) {
+                makeSqlEx(api.errmsg(box->sqlite->handle));
+                return true;
+            }
+            ObjectHeader* outObj = heap_.allocObject(outClsIdx, module.classes[outClsIdx].totalSlots, HeapColor::Owned, &module);
+            if (!outObj) { api.finalize(rawStmt); outError = "OutOfMemoryError in Connection"; return false; }
+            auto stState = std::make_shared<db::SqliteStmtState>();
+            stState->db = box->sqlite;
+            stState->stmt = rawStmt;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                const uint64_t id = rt_->nextIoId++;
+                if (static_cast<HostFuncId>(hostId) == HostFuncId::DbConnQuery) {
+                    auto rbox = std::make_shared<ConcurrencyRuntime::DbResultBox>();
+                    rbox->isMysql = false;
+                    rbox->sqlite = std::move(stState);
+                    rt_->dbResults.emplace(id, std::move(rbox));
+                } else {
+                    auto sbox = std::make_shared<ConcurrencyRuntime::DbStmtBox>();
+                    sbox->isMysql = false;
+                    sbox->sqlite = std::move(stState);
+                    rt_->dbStmts.emplace(id, std::move(sbox));
+                }
+                heap_.objectSlots(outObj)[outSlot] = id;
+            }
+            baseRegs[0] = fromObjPtr(outObj);
+            baseRegs[1] = 0;
+            return true;
+        }
+        case HostFuncId::DbConnBeginTx: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            const uint16_t exClsIdx = static_cast<uint16_t>(baseRegs[1]);
+            const uint16_t txClsIdx = static_cast<uint16_t>(baseRegs[2]);
+            auto makeSqlEx = [&](std::string_view msg) {
+                ObjectHeader* exObj = (exClsIdx != 0xFFFFu && exClsIdx < module.classes.size())
+                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Owned, &module)
+                    : nullptr;
+                if (exObj) StringFrame::storeToSlots(heap_.objectSlots(exObj), StringFrame::makeFromView(msg));
+                baseRegs[0] = 0;
+                baseRegs[1] = fromObjPtr(exObj);
+            };
+            std::shared_ptr<ConcurrencyRuntime::DbConnBox> box;
+            if (obj) {
+                const uint16_t hSlot = (obj->classIdx < module.classes.size() && module.classes[obj->classIdx].totalSlots > 0)
+                    ? static_cast<uint16_t>(module.classes[obj->classIdx].totalSlots - 1) : 0;
+                const uint64_t id = heap_.objectSlots(obj)[hSlot];
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->dbConns.find(id); it != rt_->dbConns.end()) box = it->second;
+            }
+            if (!box || !box->isOpen()) {
+                makeSqlEx("Database connection is closed");
+                return true;
+            }
+            if (txClsIdx == 0xFFFFu || txClsIdx >= module.classes.size()) {
+                outError = "Invalid Transaction class index";
+                return false;
+            }
+            const uint16_t txSlot = module.classes[txClsIdx].totalSlots > 0
+                ? static_cast<uint16_t>(module.classes[txClsIdx].totalSlots - 1) : 0;
+
+            if (box->isMysql) {
+                const auto& api = db::MysqlApi::instance();
+                if (api.autocommit(box->mysql->handle, 0) != 0) {
+                    makeSqlEx(api.error(box->mysql->handle));
+                    return true;
+                }
+                ObjectHeader* txObj = heap_.allocObject(txClsIdx, module.classes[txClsIdx].totalSlots, HeapColor::Owned, &module);
+                if (!txObj) { api.autocommit(box->mysql->handle, 1); outError = "OutOfMemoryError in beginTransaction"; return false; }
+                auto txState = std::make_shared<db::MysqlTxState>();
+                txState->db = box->mysql;
+                auto tbox = std::make_shared<ConcurrencyRuntime::DbTxBox>();
+                tbox->isMysql = true;
+                tbox->mysql = std::move(txState);
+                {
+                    std::lock_guard<std::mutex> lk(rt_->regMutex);
+                    const uint64_t id = rt_->nextIoId++;
+                    rt_->dbTxs.emplace(id, std::move(tbox));
+                    heap_.objectSlots(txObj)[txSlot] = id;
+                }
+                baseRegs[0] = fromObjPtr(txObj);
+                baseRegs[1] = 0;
+                return true;
+            }
+
+            const auto& api = db::SqliteApi::instance();
+            char* errMsg = nullptr;
+            const int rc = api.exec(box->sqlite->handle, "BEGIN TRANSACTION", nullptr, nullptr, &errMsg);
+            if (rc != db::kSqliteOk) {
+                const std::string msg = errMsg ? errMsg : api.errmsg(box->sqlite->handle);
+                if (errMsg) api.freeFn(errMsg);
+                makeSqlEx(msg);
+                return true;
+            }
+            ObjectHeader* txObj = heap_.allocObject(txClsIdx, module.classes[txClsIdx].totalSlots, HeapColor::Owned, &module);
+            if (!txObj) { outError = "OutOfMemoryError in beginTransaction"; return false; }
+            auto txState = std::make_shared<db::SqliteTxState>();
+            txState->db = box->sqlite;
+            auto tbox = std::make_shared<ConcurrencyRuntime::DbTxBox>();
+            tbox->isMysql = false;
+            tbox->sqlite = std::move(txState);
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                const uint64_t id = rt_->nextIoId++;
+                rt_->dbTxs.emplace(id, std::move(tbox));
+                heap_.objectSlots(txObj)[txSlot] = id;
+            }
+            baseRegs[0] = fromObjPtr(txObj);
+            baseRegs[1] = 0;
+            return true;
+        }
+        case HostFuncId::DbStmtBindInt:
+        case HostFuncId::DbStmtBindLong:
+        case HostFuncId::DbStmtBindDouble:
+        case HostFuncId::DbStmtBindBool:
+        case HostFuncId::DbStmtBindString:
+        case HostFuncId::DbStmtBindNull:
+        case HostFuncId::DbStmtClearBindings:
+        case HostFuncId::DbStmtReset:
+        case HostFuncId::DbStmtClose: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            const HostFuncId fid = static_cast<HostFuncId>(hostId);
+            if (!obj) return true;
+            const uint16_t hSlot = (obj->classIdx < module.classes.size() && module.classes[obj->classIdx].totalSlots > 0)
+                ? static_cast<uint16_t>(module.classes[obj->classIdx].totalSlots - 1) : 0;
+            const uint64_t id = heap_.objectSlots(obj)[hSlot];
+            std::shared_ptr<ConcurrencyRuntime::DbStmtBox> sbox;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->dbStmts.find(id); it != rt_->dbStmts.end()) {
+                    sbox = it->second;
+                    if (fid == HostFuncId::DbStmtClose) rt_->dbStmts.erase(it);
+                }
+            }
+            if (fid == HostFuncId::DbStmtClose) {
+                if (sbox) {
+                    if (sbox->sqlite) sbox->sqlite->close();
+                    if (sbox->mysql) sbox->mysql->close();
+                }
+                heap_.objectSlots(obj)[hSlot] = 0;
+                if (hSlot > 0) heap_.objectSlots(obj)[0] = 1;
+                return true;
+            }
+            if (!sbox) return true;
+            const int idx = static_cast<int>(static_cast<int64_t>(baseRegs[1]));
+            if (sbox->isMysql && sbox->mysql && !sbox->mysql->closed) {
+                db::MysqlBoundParam p;
+                if (fid == HostFuncId::DbStmtBindInt || fid == HostFuncId::DbStmtBindLong) {
+                    p.kind = db::MysqlBoundParam::Kind::Int;
+                    p.iVal = static_cast<int64_t>(baseRegs[2]);
+                    sbox->mysql->setParam(idx, std::move(p));
+                } else if (fid == HostFuncId::DbStmtBindDouble) {
+                    p.kind = db::MysqlBoundParam::Kind::Double;
+                    std::memcpy(&p.dVal, baseRegs + 2, sizeof(double));
+                    sbox->mysql->setParam(idx, std::move(p));
+                } else if (fid == HostFuncId::DbStmtBindBool) {
+                    p.kind = db::MysqlBoundParam::Kind::Bool;
+                    p.iVal = (baseRegs[2] != 0) ? 1 : 0;
+                    sbox->mysql->setParam(idx, std::move(p));
+                } else if (fid == HostFuncId::DbStmtBindString) {
+                    p.kind = db::MysqlBoundParam::Kind::String;
+                    p.sVal = std::string(StringFrame::loadFromSlots(baseRegs + 2).view());
+                    sbox->mysql->setParam(idx, std::move(p));
+                } else if (fid == HostFuncId::DbStmtBindNull) {
+                    p.kind = db::MysqlBoundParam::Kind::Null;
+                    sbox->mysql->setParam(idx, std::move(p));
+                } else if (fid == HostFuncId::DbStmtClearBindings || fid == HostFuncId::DbStmtReset) {
+                    sbox->mysql->params.clear();
+                }
+                return true;
+            }
+            const auto& api = db::SqliteApi::instance();
+            if (api.loaded && sbox->sqlite && !sbox->sqlite->closed && sbox->sqlite->stmt) {
+                if (fid == HostFuncId::DbStmtBindInt) {
+                    api.bindInt(sbox->sqlite->stmt, idx, static_cast<int>(static_cast<int64_t>(baseRegs[2])));
+                } else if (fid == HostFuncId::DbStmtBindLong) {
+                    api.bindInt64(sbox->sqlite->stmt, idx, static_cast<int64_t>(baseRegs[2]));
+                } else if (fid == HostFuncId::DbStmtBindDouble) {
+                    double d = 0.0;
+                    std::memcpy(&d, baseRegs + 2, sizeof(double));
+                    api.bindDouble(sbox->sqlite->stmt, idx, d);
+                } else if (fid == HostFuncId::DbStmtBindBool) {
+                    api.bindInt(sbox->sqlite->stmt, idx, baseRegs[2] != 0 ? 1 : 0);
+                } else if (fid == HostFuncId::DbStmtBindString) {
+                    const std::string_view sv = StringFrame::loadFromSlots(baseRegs + 2).view();
+                    api.bindText(sbox->sqlite->stmt, idx, sv.data(), static_cast<int>(sv.size()), reinterpret_cast<void (*)(void*)>(-1));
+                } else if (fid == HostFuncId::DbStmtBindNull) {
+                    api.bindNull(sbox->sqlite->stmt, idx);
+                } else if (fid == HostFuncId::DbStmtClearBindings) {
+                    api.clearBindings(sbox->sqlite->stmt);
+                } else if (fid == HostFuncId::DbStmtReset) {
+                    api.reset(sbox->sqlite->stmt);
+                    sbox->sqlite->hasRow = false;
+                }
+            }
+            return true;
+        }
+        case HostFuncId::DbStmtExecuteUpdate: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            const uint16_t exClsIdx = static_cast<uint16_t>(baseRegs[1]);
+            auto makeSqlEx = [&](std::string_view msg) {
+                ObjectHeader* exObj = (exClsIdx != 0xFFFFu && exClsIdx < module.classes.size())
+                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Owned, &module)
+                    : nullptr;
+                if (exObj) StringFrame::storeToSlots(heap_.objectSlots(exObj), StringFrame::makeFromView(msg));
+                baseRegs[0] = 0;
+                baseRegs[1] = fromObjPtr(exObj);
+            };
+            std::shared_ptr<ConcurrencyRuntime::DbStmtBox> sbox;
+            if (obj) {
+                const uint16_t hSlot = (obj->classIdx < module.classes.size() && module.classes[obj->classIdx].totalSlots > 0)
+                    ? static_cast<uint16_t>(module.classes[obj->classIdx].totalSlots - 1) : 0;
+                const uint64_t id = heap_.objectSlots(obj)[hSlot];
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->dbStmts.find(id); it != rt_->dbStmts.end()) sbox = it->second;
+            }
+            if (!sbox) {
+                makeSqlEx("PreparedStatement is closed");
+                return true;
+            }
+            if (sbox->isMysql) {
+                if (!sbox->mysql || sbox->mysql->closed || !sbox->mysql->db || sbox->mysql->db->closed || !sbox->mysql->db->handle) {
+                    makeSqlEx("PreparedStatement is closed");
+                    return true;
+                }
+                const auto& api = db::MysqlApi::instance();
+                const std::string finalSql = sbox->mysql->buildSql();
+                if (api.realQuery(sbox->mysql->db->handle, finalSql.data(), static_cast<unsigned long>(finalSql.size())) != 0) {
+                    makeSqlEx(api.error(sbox->mysql->db->handle));
+                    return true;
+                }
+                if (db::MYSQL_RES* r = api.storeResult(sbox->mysql->db->handle)) api.freeResult(r);
+                const uint64_t aff = api.affectedRows(sbox->mysql->db->handle);
+                sbox->mysql->db->lastAffected = (aff == static_cast<uint64_t>(-1)) ? 0 : aff;
+                baseRegs[0] = sbox->mysql->db->lastAffected;
+                baseRegs[1] = 0;
+                return true;
+            }
+            if (!sbox->sqlite || sbox->sqlite->closed || !sbox->sqlite->stmt || !sbox->sqlite->db || !sbox->sqlite->db->handle) {
+                makeSqlEx("PreparedStatement is closed");
+                return true;
+            }
+            const auto& api = db::SqliteApi::instance();
+            const int rc = api.step(sbox->sqlite->stmt);
+            if (rc != db::kSqliteDone && rc != db::kSqliteRow) {
+                const std::string msg = api.errmsg(sbox->sqlite->db->handle);
+                api.reset(sbox->sqlite->stmt);
+                makeSqlEx(msg);
+                return true;
+            }
+            const int ch = api.changes(sbox->sqlite->db->handle);
+            api.reset(sbox->sqlite->stmt);
+            baseRegs[0] = static_cast<uint64_t>(static_cast<int64_t>(ch));
+            baseRegs[1] = 0;
+            return true;
+        }
+        case HostFuncId::DbStmtExecuteQuery: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            const uint16_t exClsIdx = static_cast<uint16_t>(baseRegs[1]);
+            const uint16_t resClsIdx = static_cast<uint16_t>(baseRegs[2]);
+            auto makeSqlEx = [&](std::string_view msg) {
+                ObjectHeader* exObj = (exClsIdx != 0xFFFFu && exClsIdx < module.classes.size())
+                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Owned, &module)
+                    : nullptr;
+                if (exObj) StringFrame::storeToSlots(heap_.objectSlots(exObj), StringFrame::makeFromView(msg));
+                baseRegs[0] = 0;
+                baseRegs[1] = fromObjPtr(exObj);
+            };
+            std::shared_ptr<ConcurrencyRuntime::DbStmtBox> sbox;
+            if (obj) {
+                const uint16_t hSlot = (obj->classIdx < module.classes.size() && module.classes[obj->classIdx].totalSlots > 0)
+                    ? static_cast<uint16_t>(module.classes[obj->classIdx].totalSlots - 1) : 0;
+                const uint64_t id = heap_.objectSlots(obj)[hSlot];
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->dbStmts.find(id); it != rt_->dbStmts.end()) sbox = it->second;
+            }
+            if (!sbox) {
+                makeSqlEx("PreparedStatement is closed");
+                return true;
+            }
+            if (resClsIdx == 0xFFFFu || resClsIdx >= module.classes.size()) {
+                outError = "Invalid ResultSet class index";
+                return false;
+            }
+            const uint16_t outSlot = module.classes[resClsIdx].totalSlots > 0
+                ? static_cast<uint16_t>(module.classes[resClsIdx].totalSlots - 1) : 0;
+
+            if (sbox->isMysql) {
+                if (!sbox->mysql || sbox->mysql->closed || !sbox->mysql->db || sbox->mysql->db->closed || !sbox->mysql->db->handle) {
+                    makeSqlEx("PreparedStatement is closed");
+                    return true;
+                }
+                const auto& api = db::MysqlApi::instance();
+                const std::string finalSql = sbox->mysql->buildSql();
+                if (api.realQuery(sbox->mysql->db->handle, finalSql.data(), static_cast<unsigned long>(finalSql.size())) != 0) {
+                    makeSqlEx(api.error(sbox->mysql->db->handle));
+                    return true;
+                }
+                db::MYSQL_RES* rawRes = api.storeResult(sbox->mysql->db->handle);
+                ObjectHeader* rObj = heap_.allocObject(resClsIdx, module.classes[resClsIdx].totalSlots, HeapColor::Owned, &module);
+                if (!rObj) { if (rawRes) api.freeResult(rawRes); outError = "OutOfMemoryError in executeQuery"; return false; }
+                auto resState = std::make_shared<db::MysqlResultState>();
+                resState->db = sbox->mysql->db;
+                resState->res = rawRes;
+                auto rbox = std::make_shared<ConcurrencyRuntime::DbResultBox>();
+                rbox->isMysql = true;
+                rbox->mysql = std::move(resState);
+                {
+                    std::lock_guard<std::mutex> lk(rt_->regMutex);
+                    const uint64_t rid = rt_->nextIoId++;
+                    rt_->dbResults.emplace(rid, std::move(rbox));
+                    heap_.objectSlots(rObj)[outSlot] = rid;
+                }
+                baseRegs[0] = fromObjPtr(rObj);
+                baseRegs[1] = 0;
+                return true;
+            }
+
+            if (!sbox->sqlite || sbox->sqlite->closed || !sbox->sqlite->stmt) {
+                makeSqlEx("PreparedStatement is closed");
+                return true;
+            }
+            const auto& api = db::SqliteApi::instance();
+            api.reset(sbox->sqlite->stmt);
+            sbox->sqlite->hasRow = false;
+            ObjectHeader* rObj = heap_.allocObject(resClsIdx, module.classes[resClsIdx].totalSlots, HeapColor::Owned, &module);
+            if (!rObj) { outError = "OutOfMemoryError in executeQuery"; return false; }
+            auto rbox = std::make_shared<ConcurrencyRuntime::DbResultBox>();
+            rbox->isMysql = false;
+            rbox->sqlite = sbox->sqlite;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                const uint64_t rid = rt_->nextIoId++;
+                rt_->dbResults.emplace(rid, std::move(rbox));
+                heap_.objectSlots(rObj)[outSlot] = rid;
+            }
+            baseRegs[0] = fromObjPtr(rObj);
+            baseRegs[1] = 0;
+            return true;
+        }
+        case HostFuncId::DbResultNext:
+        case HostFuncId::DbResultColCount:
+        case HostFuncId::DbResultColName:
+        case HostFuncId::DbResultIsNullIdx:
+        case HostFuncId::DbResultIsNullName:
+        case HostFuncId::DbResultGetIntIdx:
+        case HostFuncId::DbResultGetIntName:
+        case HostFuncId::DbResultGetLongIdx:
+        case HostFuncId::DbResultGetLongName:
+        case HostFuncId::DbResultGetDoubleIdx:
+        case HostFuncId::DbResultGetDoubleName:
+        case HostFuncId::DbResultGetBoolIdx:
+        case HostFuncId::DbResultGetBoolName:
+        case HostFuncId::DbResultGetStringIdx:
+        case HostFuncId::DbResultGetStringName:
+        case HostFuncId::DbResultClose: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            const HostFuncId fid = static_cast<HostFuncId>(hostId);
+            if (!obj) {
+                if (fid == HostFuncId::DbResultClose) return true;
+                if (fid == HostFuncId::DbResultColName || fid == HostFuncId::DbResultGetStringIdx || fid == HostFuncId::DbResultGetStringName) {
+                    StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(""));
+                } else {
+                    baseRegs[0] = 0;
+                }
+                return true;
+            }
+            const uint16_t hSlot = (obj->classIdx < module.classes.size() && module.classes[obj->classIdx].totalSlots > 0)
+                ? static_cast<uint16_t>(module.classes[obj->classIdx].totalSlots - 1) : 0;
+            const uint64_t id = heap_.objectSlots(obj)[hSlot];
+            std::shared_ptr<ConcurrencyRuntime::DbResultBox> rbox;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->dbResults.find(id); it != rt_->dbResults.end()) {
+                    rbox = it->second;
+                    if (fid == HostFuncId::DbResultClose) rt_->dbResults.erase(it);
+                }
+            }
+            if (fid == HostFuncId::DbResultClose) {
+                if (rbox) {
+                    if (rbox->mysql) rbox->mysql->close();
+                    if (rbox->sqlite) {
+                        if (rbox->sqlite.use_count() <= 1) {
+                            rbox->sqlite->close();
+                        } else if (rbox->sqlite->stmt && !rbox->sqlite->closed) {
+                            const auto& api = db::SqliteApi::instance();
+                            if (api.loaded) api.reset(rbox->sqlite->stmt);
+                            rbox->sqlite->hasRow = false;
+                        }
+                    }
+                }
+                heap_.objectSlots(obj)[hSlot] = 0;
+                if (hSlot > 0) heap_.objectSlots(obj)[0] = 1;
+                return true;
+            }
+            if (!rbox) {
+                if (fid == HostFuncId::DbResultColName || fid == HostFuncId::DbResultGetStringIdx || fid == HostFuncId::DbResultGetStringName) {
+                    StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(""));
+                } else {
+                    baseRegs[0] = 0;
+                }
+                return true;
+            }
+
+            const bool byName = (fid == HostFuncId::DbResultIsNullName || fid == HostFuncId::DbResultGetIntName ||
+                                 fid == HostFuncId::DbResultGetLongName || fid == HostFuncId::DbResultGetDoubleName ||
+                                 fid == HostFuncId::DbResultGetBoolName || fid == HostFuncId::DbResultGetStringName);
+
+            if (rbox->isMysql) {
+                const auto& api = db::MysqlApi::instance();
+                auto& mr = rbox->mysql;
+                if (!api.loaded || !mr || mr->closed || !mr->res) {
+                    if (fid == HostFuncId::DbResultColName || fid == HostFuncId::DbResultGetStringIdx || fid == HostFuncId::DbResultGetStringName) {
+                        StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(""));
+                    } else {
+                        baseRegs[0] = 0;
+                    }
+                    return true;
+                }
+                mr->cacheColumns();
+                if (fid == HostFuncId::DbResultNext) {
+                    mr->curRow = api.fetchRow(mr->res);
+                    mr->curLengths = mr->curRow ? api.fetchLengths(mr->res) : nullptr;
+                    baseRegs[0] = mr->curRow ? 1u : 0u;
+                    return true;
+                }
+                if (fid == HostFuncId::DbResultColCount) {
+                    baseRegs[0] = static_cast<uint64_t>(mr->numCols);
+                    return true;
+                }
+                if (fid == HostFuncId::DbResultColName) {
+                    const int cIdx = static_cast<int>(static_cast<int64_t>(baseRegs[1]));
+                    const std::string_view sv = (cIdx >= 0 && static_cast<unsigned int>(cIdx) < mr->numCols)
+                        ? std::string_view(mr->colNames[static_cast<size_t>(cIdx)]) : std::string_view{};
+                    StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(sv));
+                    return true;
+                }
+                const int col = byName
+                    ? mr->findColumn(StringFrame::loadFromSlots(baseRegs + 1).view())
+                    : static_cast<int>(static_cast<int64_t>(baseRegs[1]));
+                const bool validCol = (mr->curRow != nullptr && col >= 0 && static_cast<unsigned int>(col) < mr->numCols);
+                const bool isNullVal = (!validCol || mr->curRow[col] == nullptr);
+                if (fid == HostFuncId::DbResultIsNullIdx || fid == HostFuncId::DbResultIsNullName) {
+                    baseRegs[0] = isNullVal ? 1u : 0u;
+                    return true;
+                }
+                if (isNullVal) {
+                    if (fid == HostFuncId::DbResultGetStringIdx || fid == HostFuncId::DbResultGetStringName) {
+                        StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(""));
+                    } else {
+                        baseRegs[0] = 0;
+                    }
+                    return true;
+                }
+                const unsigned long len = mr->curLengths ? mr->curLengths[col] : static_cast<unsigned long>(std::strlen(mr->curRow[col]));
+                const std::string_view sv(mr->curRow[col], len);
+                if (fid == HostFuncId::DbResultGetIntIdx || fid == HostFuncId::DbResultGetIntName ||
+                    fid == HostFuncId::DbResultGetLongIdx || fid == HostFuncId::DbResultGetLongName) {
+                    int64_t v = 0;
+                    std::from_chars(sv.data(), sv.data() + sv.size(), v);
+                    baseRegs[0] = static_cast<uint64_t>(v);
+                } else if (fid == HostFuncId::DbResultGetDoubleIdx || fid == HostFuncId::DbResultGetDoubleName) {
+                    const std::string tmp(sv);
+                    const double d = std::strtod(tmp.c_str(), nullptr);
+                    uint64_t bits = 0;
+                    std::memcpy(&bits, &d, sizeof(double));
+                    baseRegs[0] = bits;
+                } else if (fid == HostFuncId::DbResultGetBoolIdx || fid == HostFuncId::DbResultGetBoolName) {
+                    baseRegs[0] = (!sv.empty() && sv != "0" && sv != "false" && sv != "FALSE") ? 1u : 0u;
+                } else {
+                    StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(sv));
+                }
+                return true;
+            }
+
+            const auto& api = db::SqliteApi::instance();
+            auto& stState = rbox->sqlite;
+            if (!api.loaded || !stState || stState->closed || !stState->stmt) {
+                if (fid == HostFuncId::DbResultColName || fid == HostFuncId::DbResultGetStringIdx || fid == HostFuncId::DbResultGetStringName) {
+                    StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(""));
+                } else {
+                    baseRegs[0] = 0;
+                }
+                return true;
+            }
+            if (fid == HostFuncId::DbResultNext) {
+                const int rc = api.step(stState->stmt);
+                stState->hasRow = (rc == db::kSqliteRow);
+                baseRegs[0] = stState->hasRow ? 1u : 0u;
+                return true;
+            }
+            if (fid == HostFuncId::DbResultColCount) {
+                baseRegs[0] = static_cast<uint64_t>(static_cast<int64_t>(api.columnCount(stState->stmt)));
+                return true;
+            }
+            if (fid == HostFuncId::DbResultColName) {
+                const int cIdx = static_cast<int>(static_cast<int64_t>(baseRegs[1]));
+                const char* cn = api.columnName(stState->stmt, cIdx);
+                StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(cn ? std::string_view(cn) : std::string_view{}));
+                return true;
+            }
+            const int col = byName
+                ? stState->findColumn(StringFrame::loadFromSlots(baseRegs + 1).view())
+                : static_cast<int>(static_cast<int64_t>(baseRegs[1]));
+            const int cnt = api.columnCount(stState->stmt);
+            const bool validCol = stState->hasRow && col >= 0 && col < cnt;
+            if (fid == HostFuncId::DbResultIsNullIdx || fid == HostFuncId::DbResultIsNullName) {
+                baseRegs[0] = (!validCol || api.columnType(stState->stmt, col) == db::kSqliteNull) ? 1u : 0u;
+                return true;
+            }
+            if (!validCol) {
+                if (fid == HostFuncId::DbResultGetStringIdx || fid == HostFuncId::DbResultGetStringName) {
+                    StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(""));
+                } else {
+                    baseRegs[0] = 0;
+                }
+                return true;
+            }
+            if (fid == HostFuncId::DbResultGetIntIdx || fid == HostFuncId::DbResultGetIntName) {
+                baseRegs[0] = static_cast<uint64_t>(static_cast<int64_t>(api.columnInt(stState->stmt, col)));
+            } else if (fid == HostFuncId::DbResultGetLongIdx || fid == HostFuncId::DbResultGetLongName) {
+                baseRegs[0] = static_cast<uint64_t>(api.columnInt64(stState->stmt, col));
+            } else if (fid == HostFuncId::DbResultGetDoubleIdx || fid == HostFuncId::DbResultGetDoubleName) {
+                const double d = api.columnDouble(stState->stmt, col);
+                uint64_t bits = 0;
+                std::memcpy(&bits, &d, sizeof(double));
+                baseRegs[0] = bits;
+            } else if (fid == HostFuncId::DbResultGetBoolIdx || fid == HostFuncId::DbResultGetBoolName) {
+                baseRegs[0] = (api.columnInt(stState->stmt, col) != 0) ? 1u : 0u;
+            } else {
+                const unsigned char* txt = api.columnText(stState->stmt, col);
+                const int bytes = api.columnBytes(stState->stmt, col);
+                const std::string_view sv = (txt && bytes > 0)
+                    ? std::string_view(reinterpret_cast<const char*>(txt), static_cast<size_t>(bytes))
+                    : std::string_view{};
+                StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(sv));
+            }
+            return true;
+        }
+        case HostFuncId::DbTxCommit:
+        case HostFuncId::DbTxRollback:
+        case HostFuncId::DbTxClose: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            const HostFuncId fid = static_cast<HostFuncId>(hostId);
+            if (!obj) {
+                if (fid == HostFuncId::DbTxClose) return true;
+                baseRegs[0] = 0;
+                baseRegs[1] = 0;
+                return true;
+            }
+            const uint16_t hSlot = (obj->classIdx < module.classes.size() && module.classes[obj->classIdx].totalSlots > 0)
+                ? static_cast<uint16_t>(module.classes[obj->classIdx].totalSlots - 1) : 0;
+            const uint64_t id = heap_.objectSlots(obj)[hSlot];
+            std::shared_ptr<ConcurrencyRuntime::DbTxBox> tbox;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->dbTxs.find(id); it != rt_->dbTxs.end()) {
+                    tbox = it->second;
+                    if (fid == HostFuncId::DbTxClose) rt_->dbTxs.erase(it);
+                }
+            }
+            if (fid == HostFuncId::DbTxClose) {
+                if (tbox) {
+                    std::string ignored;
+                    if (tbox->sqlite) tbox->sqlite->rollback(ignored);
+                    if (tbox->mysql) tbox->mysql->rollback(ignored);
+                }
+                heap_.objectSlots(obj)[hSlot] = 0;
+                if (hSlot > 0) heap_.objectSlots(obj)[0] = 1;
+                return true;
+            }
+            const uint16_t exClsIdx = static_cast<uint16_t>(baseRegs[1]);
+            auto makeSqlEx = [&](std::string_view msg) {
+                ObjectHeader* exObj = (exClsIdx != 0xFFFFu && exClsIdx < module.classes.size())
+                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Owned, &module)
+                    : nullptr;
+                if (exObj) StringFrame::storeToSlots(heap_.objectSlots(exObj), StringFrame::makeFromView(msg));
+                baseRegs[0] = 0;
+                baseRegs[1] = fromObjPtr(exObj);
+            };
+            if (!tbox) {
+                makeSqlEx("Transaction is closed");
+                return true;
+            }
+            std::string err;
+            bool ok = false;
+            if (tbox->isMysql && tbox->mysql) {
+                ok = (fid == HostFuncId::DbTxCommit) ? tbox->mysql->commit(err) : tbox->mysql->rollback(err);
+            } else if (tbox->sqlite) {
+                ok = (fid == HostFuncId::DbTxCommit) ? tbox->sqlite->commit(err) : tbox->sqlite->rollback(err);
+            } else {
+                err = "Transaction is closed";
+            }
+            if (hSlot > 0) heap_.objectSlots(obj)[0] = 1;
+            if (!ok) {
+                makeSqlEx(err);
+                return true;
+            }
+            baseRegs[0] = 1;
+            baseRegs[1] = 0;
+            return true;
+        }
+        case HostFuncId::ConsoleReadLine: {
+            std::istream& in = activeInput_ ? *activeInput_ : std::cin;
+            std::string line;
+            if (in.peek() == '\n') in.get();
+            std::getline(in, line);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(line));
+            return true;
+        }
+        case HostFuncId::ConsoleReadInt:
+        case HostFuncId::ConsoleReadLong:
+        case HostFuncId::ConsoleReadDouble:
+        case HostFuncId::ConsoleReadBool: {
+            auto throwConsoleEx = [&](std::string msg) -> bool {
+                if (outException) {
+                    uint16_t exClsIdx = 0xFFFFu;
+                    for (uint16_t ci = 0; ci < module.classes.size(); ++ci) {
+                        if (module.classes[ci].name == "IllegalStateException") { exClsIdx = ci; break; }
+                        if (module.classes[ci].name == "RuntimeException" || module.classes[ci].name == "Exception") {
+                            exClsIdx = ci;
+                        }
+                    }
+                    if (exClsIdx != 0xFFFFu && exClsIdx < module.classes.size()) {
+                        ObjectHeader* exObj = heap_.allocObject(
+                            exClsIdx, module.classes[exClsIdx].totalSlots,
+                            (!ctx.arena.arenas.empty()) ? HeapColor::Arena : ((ctx.isWorker || (ctx.frameCount > 0 && ctx.frames[ctx.frameCount - 1].fn && ctx.frames[ctx.frameCount - 1].fn->isNoGc)) ? HeapColor::Owned : HeapColor::Safe), &module);
+                        if (exObj && !module.classes[exClsIdx].stringFieldOffsets.empty()) {
+                            const uint16_t msgOff = module.classes[exClsIdx].stringFieldOffsets[0];
+                            StringFrame::storeToSlots(heap_.objectSlots(exObj) + msgOff,
+                                                      StringFrame::makeFromView(msg));
+                        }
+                        *outException = exObj;
+                    }
+                }
+                outError = std::move(msg);
+                return false;
+            };
+            const HostFuncId fid = static_cast<HostFuncId>(hostId);
+            std::istream& in = activeInput_ ? *activeInput_ : std::cin;
+            std::string tok;
+            if (!(in >> tok)) {
+                return throwConsoleEx(fid == HostFuncId::ConsoleReadBool
+                    ? "FormatException: unexpected end of input"
+                    : "NumberFormatException: unexpected end of input");
+            }
+            if (fid == HostFuncId::ConsoleReadDouble) {
+                double v = 0.0;
+                const auto [ptr, ec] = std::from_chars(tok.data(), tok.data() + tok.size(), v);
+                if (ec != std::errc{} || ptr != tok.data() + tok.size()) {
+                    return throwConsoleEx("NumberFormatException: invalid double '" + tok + "'");
+                }
+                baseRegs[0] = fromF64(v);
+                return true;
+            }
+            if (fid == HostFuncId::ConsoleReadBool) {
+                if (tok != "true" && tok != "1" && tok != "false" && tok != "0") {
+                    return throwConsoleEx("FormatException: invalid boolean '" + tok + "'");
+                }
+                baseRegs[0] = (tok == "true" || tok == "1") ? 1u : 0u;
+                return true;
+            }
+            int64_t v = 0;
+            const auto [ptr, ec] = std::from_chars(tok.data(), tok.data() + tok.size(), v);
+            if (ec != std::errc{} || ptr != tok.data() + tok.size()) {
+                return throwConsoleEx("NumberFormatException: invalid integer '" + tok + "'");
+            }
+            baseRegs[0] = fromI64(v);
+            return true;
+        }
+        case HostFuncId::PrintWriterNew: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in PrintWriter"; return false; }
+            StringFrame pSf = StringFrame::loadFromSlots(baseRegs + 1);
+            const std::string p(pSf.view());
+            pSf.destroy();
+            const bool append = (baseRegs[1 + ir::kStringSlots] != 0);
+            const auto mode = append ? (std::ios::out | std::ios::app) : (std::ios::out | std::ios::trunc);
+            auto ofs = std::make_unique<std::ofstream>(p, mode);
+            std::lock_guard<std::mutex> lk(rt_->regMutex);
+            const uint64_t id = rt_->nextIoId++;
+            rt_->printWriters.emplace(id, std::move(ofs));
+            heap_.objectSlots(obj)[0] = id;
+            return true;
+        }
+        case HostFuncId::PrintWriterPrint:
+        case HostFuncId::PrintWriterPrintln: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in PrintWriter"; return false; }
+            const int64_t typeTag = asI64(baseRegs[1]);
+            std::string outText;
+            if (typeTag == 3) {
+                StringFrame sf = StringFrame::loadFromSlots(baseRegs + 2);
+                outText.assign(sf.view());
+                sf.destroy();
+            } else if (typeTag == 1) {
+                char buf[64];
+                outText.assign(formatDoubleBuf(asF64(baseRegs[2]), buf, sizeof(buf)));
+            } else if (typeTag == 2) {
+                outText = (baseRegs[2] != 0) ? "true" : "false";
+            } else {
+                outText = std::to_string(asI64(baseRegs[2]));
+            }
+            std::lock_guard<std::mutex> lk(rt_->regMutex);
+            if (auto it = rt_->printWriters.find(heap_.objectSlots(obj)[0]); it != rt_->printWriters.end() && it->second && it->second->is_open()) {
+                *(it->second) << outText;
+                if (static_cast<HostFuncId>(hostId) == HostFuncId::PrintWriterPrintln) {
+                    *(it->second) << '\n';
+                }
+            }
+            return true;
+        }
+        case HostFuncId::PrintWriterFlush: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) return true;
+            std::lock_guard<std::mutex> lk(rt_->regMutex);
+            if (auto it = rt_->printWriters.find(heap_.objectSlots(obj)[0]); it != rt_->printWriters.end() && it->second) {
+                it->second->flush();
+            }
+            return true;
+        }
+        case HostFuncId::PrintWriterClose: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (obj) {
+                const uint64_t id = heap_.objectSlots(obj)[0];
+                if (id != 0) {
+                    std::lock_guard<std::mutex> lk(rt_->regMutex);
+                    rt_->printWriters.erase(id);
+                    heap_.objectSlots(obj)[0] = 0;
+                }
+            }
+            return true;
+        }
+        case HostFuncId::ScannerNew: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in Scanner"; return false; }
+            StringFrame sSf = StringFrame::loadFromSlots(baseRegs + 1);
+            const std::string src(sSf.view());
+            sSf.destroy();
+            const bool fromFile = (baseRegs[1 + ir::kStringSlots] != 0);
+            auto sb = std::make_shared<ConcurrencyRuntime::ScannerBox>();
+            if (fromFile) {
+                auto ifs = std::make_unique<std::ifstream>(src);
+                sb->stream = ifs.get();
+                sb->ownedStream = std::move(ifs);
+            } else if (!src.empty()) {
+                auto iss = std::make_unique<std::istringstream>(src);
+                sb->stream = iss.get();
+                sb->ownedStream = std::move(iss);
+            } else {
+                sb->stream = activeInput_ ? activeInput_ : &std::cin;
+            }
+            std::lock_guard<std::mutex> lk(rt_->regMutex);
+            const uint64_t id = rt_->nextIoId++;
+            rt_->scanners.emplace(id, std::move(sb));
+            heap_.objectSlots(obj)[0] = id;
+            return true;
+        }
+        case HostFuncId::ScannerHasNext: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in Scanner.hasNext"; return false; }
+            std::shared_ptr<ConcurrencyRuntime::ScannerBox> sb;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->scanners.find(heap_.objectSlots(obj)[0]); it != rt_->scanners.end()) sb = it->second;
+            }
+            bool has = false;
+            if (sb && !sb->closed && sb->stream) {
+                *(sb->stream) >> std::ws;
+                has = (sb->stream->peek() != std::char_traits<char>::eof());
+            }
+            baseRegs[0] = has ? 1u : 0u;
+            return true;
+        }
+        case HostFuncId::ScannerNext: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in Scanner.next"; return false; }
+            std::shared_ptr<ConcurrencyRuntime::ScannerBox> sb;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->scanners.find(heap_.objectSlots(obj)[0]); it != rt_->scanners.end()) sb = it->second;
+            }
+            std::string tok;
+            if (sb && !sb->closed && sb->stream) *(sb->stream) >> tok;
+            StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(tok));
+            return true;
+        }
+        case HostFuncId::ScannerNextLine: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in Scanner.nextLine"; return false; }
+            std::shared_ptr<ConcurrencyRuntime::ScannerBox> sb;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->scanners.find(heap_.objectSlots(obj)[0]); it != rt_->scanners.end()) sb = it->second;
+            }
+            std::string line;
+            if (sb && !sb->closed && sb->stream) {
+                if (sb->stream->peek() == '\n') sb->stream->get();
+                std::getline(*(sb->stream), line);
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+            }
+            StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(line));
+            return true;
+        }
+        case HostFuncId::ScannerNextInt:
+        case HostFuncId::ScannerNextLong: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in Scanner"; return false; }
+            std::shared_ptr<ConcurrencyRuntime::ScannerBox> sb;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->scanners.find(heap_.objectSlots(obj)[0]); it != rt_->scanners.end()) sb = it->second;
+            }
+            int64_t v = 0;
+            if (sb && !sb->closed && sb->stream) *(sb->stream) >> v;
+            baseRegs[0] = fromI64(v);
+            return true;
+        }
+        case HostFuncId::ScannerNextDouble: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in Scanner.nextDouble"; return false; }
+            std::shared_ptr<ConcurrencyRuntime::ScannerBox> sb;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->scanners.find(heap_.objectSlots(obj)[0]); it != rt_->scanners.end()) sb = it->second;
+            }
+            double v = 0.0;
+            if (sb && !sb->closed && sb->stream) *(sb->stream) >> v;
+            baseRegs[0] = fromF64(v);
+            return true;
+        }
+        case HostFuncId::ScannerNextBool: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in Scanner.nextBool"; return false; }
+            std::shared_ptr<ConcurrencyRuntime::ScannerBox> sb;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->scanners.find(heap_.objectSlots(obj)[0]); it != rt_->scanners.end()) sb = it->second;
+            }
+            std::string tok;
+            if (sb && !sb->closed && sb->stream) *(sb->stream) >> tok;
+            baseRegs[0] = (tok == "true" || tok == "1") ? 1u : 0u;
+            return true;
+        }
+        case HostFuncId::ScannerClose: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (obj) {
+                const uint64_t id = heap_.objectSlots(obj)[0];
+                if (id != 0) {
+                    std::lock_guard<std::mutex> lk(rt_->regMutex);
+                    rt_->scanners.erase(id);
+                    heap_.objectSlots(obj)[0] = 0;
+                }
+            }
+            return true;
+        }
+        case HostFuncId::MathSqrt: {
+            baseRegs[0] = fromF64(std::sqrt(asF64(baseRegs[0])));
+            return true;
+        }
+        case HostFuncId::MathCbrt: {
+            baseRegs[0] = fromF64(std::cbrt(asF64(baseRegs[0])));
+            return true;
+        }
+        case HostFuncId::MathPow: {
+            baseRegs[0] = fromF64(std::pow(asF64(baseRegs[0]), asF64(baseRegs[1])));
+            return true;
+        }
+        case HostFuncId::MathExp: {
+            baseRegs[0] = fromF64(std::exp(asF64(baseRegs[0])));
+            return true;
+        }
+        case HostFuncId::MathLog: {
+            baseRegs[0] = fromF64(std::log(asF64(baseRegs[0])));
+            return true;
+        }
+        case HostFuncId::MathLog10: {
+            baseRegs[0] = fromF64(std::log10(asF64(baseRegs[0])));
+            return true;
+        }
+        case HostFuncId::MathLog2: {
+            baseRegs[0] = fromF64(std::log2(asF64(baseRegs[0])));
+            return true;
+        }
+        case HostFuncId::MathFloor: {
+            baseRegs[0] = fromF64(std::floor(asF64(baseRegs[0])));
+            return true;
+        }
+        case HostFuncId::MathCeil: {
+            baseRegs[0] = fromF64(std::ceil(asF64(baseRegs[0])));
+            return true;
+        }
+        case HostFuncId::MathRound: {
+            baseRegs[0] = fromI64(static_cast<int64_t>(std::llround(asF64(baseRegs[0]))));
+            return true;
+        }
+        case HostFuncId::MathSin: {
+            baseRegs[0] = fromF64(std::sin(asF64(baseRegs[0])));
+            return true;
+        }
+        case HostFuncId::MathCos: {
+            baseRegs[0] = fromF64(std::cos(asF64(baseRegs[0])));
+            return true;
+        }
+        case HostFuncId::MathTan: {
+            baseRegs[0] = fromF64(std::tan(asF64(baseRegs[0])));
+            return true;
+        }
+        case HostFuncId::MathAsin: {
+            baseRegs[0] = fromF64(std::asin(asF64(baseRegs[0])));
+            return true;
+        }
+        case HostFuncId::MathAcos: {
+            baseRegs[0] = fromF64(std::acos(asF64(baseRegs[0])));
+            return true;
+        }
+        case HostFuncId::MathAtan: {
+            baseRegs[0] = fromF64(std::atan(asF64(baseRegs[0])));
+            return true;
+        }
+        case HostFuncId::MathAtan2: {
+            baseRegs[0] = fromF64(std::atan2(asF64(baseRegs[0]), asF64(baseRegs[1])));
+            return true;
+        }
+        case HostFuncId::MathHypot: {
+            baseRegs[0] = fromF64(std::hypot(asF64(baseRegs[0]), asF64(baseRegs[1])));
+            return true;
+        }
+        case HostFuncId::MathRandom: {
+            thread_local std::mt19937_64 rng(std::random_device{}());
+            thread_local std::uniform_real_distribution<double> dist(0.0, 1.0);
+            baseRegs[0] = fromF64(dist(rng));
+            return true;
+        }
+        case HostFuncId::StringTrim: {
+            StringFrame sf = StringFrame::loadFromSlots(baseRegs);
+            const std::string trimmed(http::trimView(sf.view()));
+            sf.destroy();
+            StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(trimmed));
+            return true;
+        }
+        case HostFuncId::StringCharAt: {
+            StringFrame sf = StringFrame::loadFromSlots(baseRegs);
+            const int64_t idx = asI64(baseRegs[ir::kStringSlots]);
+            const std::string_view sv = sf.view();
+            std::string ch;
+            if (idx >= 0 && static_cast<size_t>(idx) < sv.size()) {
+                ch.push_back(sv[static_cast<size_t>(idx)]);
+            }
+            sf.destroy();
+            StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(ch));
+            return true;
+        }
+        case HostFuncId::StringCharCodeAt: {
+            StringFrame sf = StringFrame::loadFromSlots(baseRegs);
+            const int64_t idx = asI64(baseRegs[ir::kStringSlots]);
+            const std::string_view sv = sf.view();
+            int64_t code = -1;
+            if (idx >= 0 && static_cast<size_t>(idx) < sv.size()) {
+                code = static_cast<unsigned char>(sv[static_cast<size_t>(idx)]);
+            }
+            sf.destroy();
+            baseRegs[0] = fromI64(code);
+            return true;
+        }
+        case HostFuncId::StringSubstring: {
+            StringFrame sf = StringFrame::loadFromSlots(baseRegs);
+            int64_t start = asI64(baseRegs[ir::kStringSlots]);
+            int64_t end = asI64(baseRegs[ir::kStringSlots + 1]);
+            const std::string_view sv = sf.view();
+            const int64_t n = static_cast<int64_t>(sv.size());
+            if (start < 0) start = 0;
+            if (start > n) start = n;
+            if (end < 0 || end > n) end = n;
+            std::string sub;
+            if (end > start) {
+                sub.assign(sv.substr(static_cast<size_t>(start), static_cast<size_t>(end - start)));
+            }
+            sf.destroy();
+            StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(sub));
+            return true;
+        }
+        case HostFuncId::StringIndexOf: {
+            StringFrame sSf = StringFrame::loadFromSlots(baseRegs);
+            StringFrame nSf = StringFrame::loadFromSlots(baseRegs + ir::kStringSlots);
+            const size_t pos = sSf.view().find(nSf.view());
+            sSf.destroy();
+            nSf.destroy();
+            baseRegs[0] = fromI64(pos == std::string_view::npos ? -1 : static_cast<int64_t>(pos));
+            return true;
+        }
+        case HostFuncId::StringStartsWith:
+        case HostFuncId::StringEndsWith: {
+            StringFrame sSf = StringFrame::loadFromSlots(baseRegs);
+            StringFrame aSf = StringFrame::loadFromSlots(baseRegs + ir::kStringSlots);
+            const bool res = (static_cast<HostFuncId>(hostId) == HostFuncId::StringStartsWith)
+                ? sSf.view().starts_with(aSf.view())
+                : sSf.view().ends_with(aSf.view());
+            sSf.destroy();
+            aSf.destroy();
+            baseRegs[0] = res ? 1u : 0u;
+            return true;
+        }
+        case HostFuncId::StringToLower:
+        case HostFuncId::StringToUpper: {
+            StringFrame sf = StringFrame::loadFromSlots(baseRegs);
+            const bool toUpper = (static_cast<HostFuncId>(hostId) == HostFuncId::StringToUpper);
+            std::string out(sf.view());
+            for (char& ch : out) {
+                const unsigned char uch = static_cast<unsigned char>(ch);
+                ch = static_cast<char>(toUpper ? std::toupper(uch) : std::tolower(uch));
+            }
+            sf.destroy();
+            StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(out));
+            return true;
+        }
+        case HostFuncId::StringIsEmpty: {
+            StringFrame sf = StringFrame::loadFromSlots(baseRegs);
+            const bool empty = sf.view().empty();
+            sf.destroy();
+            baseRegs[0] = empty ? 1u : 0u;
+            return true;
+        }
+        case HostFuncId::StringIsBlank: {
+            StringFrame sf = StringFrame::loadFromSlots(baseRegs);
+            const bool blank = http::trimView(sf.view()).empty();
+            sf.destroy();
+            baseRegs[0] = blank ? 1u : 0u;
+            return true;
+        }
+        case HostFuncId::StringContains: {
+            StringFrame sSf = StringFrame::loadFromSlots(baseRegs);
+            StringFrame aSf = StringFrame::loadFromSlots(baseRegs + ir::kStringSlots);
+            const bool res = (sSf.view().find(aSf.view()) != std::string_view::npos);
+            sSf.destroy();
+            aSf.destroy();
+            baseRegs[0] = res ? 1u : 0u;
+            return true;
+        }
+        case HostFuncId::StringLastIndexOf: {
+            StringFrame sSf = StringFrame::loadFromSlots(baseRegs);
+            StringFrame aSf = StringFrame::loadFromSlots(baseRegs + ir::kStringSlots);
+            const size_t pos = sSf.view().rfind(aSf.view());
+            sSf.destroy();
+            aSf.destroy();
+            baseRegs[0] = fromI64(pos == std::string_view::npos ? -1 : static_cast<int64_t>(pos));
+            return true;
+        }
+        case HostFuncId::StringEqualsIgnoreCase: {
+            StringFrame sSf = StringFrame::loadFromSlots(baseRegs);
+            StringFrame aSf = StringFrame::loadFromSlots(baseRegs + ir::kStringSlots);
+            const std::string_view a = sSf.view();
+            const std::string_view b = aSf.view();
+            bool eq = (a.size() == b.size());
+            if (eq) {
+                for (size_t i = 0; i < a.size(); ++i) {
+                    if (std::tolower(static_cast<unsigned char>(a[i])) !=
+                        std::tolower(static_cast<unsigned char>(b[i]))) {
+                        eq = false;
+                        break;
+                    }
+                }
+            }
+            sSf.destroy();
+            aSf.destroy();
+            baseRegs[0] = eq ? 1u : 0u;
+            return true;
+        }
+        case HostFuncId::StringRepeat: {
+            StringFrame sf = StringFrame::loadFromSlots(baseRegs);
+            const int64_t count = asI64(baseRegs[ir::kStringSlots]);
+            const std::string_view sv = sf.view();
+            std::string out;
+            if (count > 0 && !sv.empty()) {
+                out.reserve(sv.size() * static_cast<size_t>(count));
+                for (int64_t i = 0; i < count; ++i) out.append(sv);
+            }
+            sf.destroy();
+            StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(out));
+            return true;
+        }
+        case HostFuncId::StringReplace: {
+            StringFrame sSf = StringFrame::loadFromSlots(baseRegs);
+            StringFrame oSf = StringFrame::loadFromSlots(baseRegs + ir::kStringSlots);
+            StringFrame nSf = StringFrame::loadFromSlots(baseRegs + 2 * ir::kStringSlots);
+            const std::string_view src = sSf.view();
+            const std::string_view from = oSf.view();
+            const std::string_view to = nSf.view();
+            std::string out;
+            if (from.empty()) {
+                out.assign(src);
+            } else {
+                size_t pos = 0;
+                while (true) {
+                    const size_t found = src.find(from, pos);
+                    if (found == std::string_view::npos) {
+                        out.append(src.substr(pos));
+                        break;
+                    }
+                    out.append(src.substr(pos, found - pos));
+                    out.append(to);
+                    pos = found + from.size();
+                }
+            }
+            sSf.destroy();
+            oSf.destroy();
+            nSf.destroy();
+            StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(out));
+            return true;
+        }
+        case HostFuncId::StringSplit: {
+            StringFrame sSf = StringFrame::loadFromSlots(baseRegs);
+            StringFrame dSf = StringFrame::loadFromSlots(baseRegs + ir::kStringSlots);
+            const std::string_view src = sSf.view();
+            const std::string_view delim = dSf.view();
+            std::vector<std::string_view> parts;
+            if (delim.empty()) {
+                parts.push_back(src);
+            } else {
+                size_t pos = 0;
+                while (true) {
+                    const size_t found = src.find(delim, pos);
+                    if (found == std::string_view::npos) {
+                        parts.push_back(src.substr(pos));
+                        break;
+                    }
+                    parts.push_back(src.substr(pos, found - pos));
+                    pos = found + delim.size();
+                }
+            }
+            ArrayHeader* arr = heap_.allocArray(
+                static_cast<uint64_t>(parts.size()), ir::kStringSlots,
+                true, HeapColor::Safe, false, nullptr);
+            if (!arr) {
+                sSf.destroy();
+                dSf.destroy();
+                outError = "OutOfMemoryError in string.split";
+                return false;
+            }
+            uint64_t* data = heap_.arrayData(arr);
+            for (size_t i = 0; i < parts.size(); ++i) {
+                StringFrame::storeToSlots(data + i * ir::kStringSlots, StringFrame::makeFromView(parts[i]));
+            }
+            sSf.destroy();
+            dSf.destroy();
+            baseRegs[0] = fromObjPtr(&arr->header);
+            return true;
+        }
+        case HostFuncId::TimeNowMillis: {
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+            baseRegs[0] = fromI64(static_cast<int64_t>(ms));
+            return true;
+        }
+        case HostFuncId::TimeNowNanos: {
+            const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            baseRegs[0] = fromI64(static_cast<int64_t>(ns));
+            return true;
+        }
+        case HostFuncId::TimeSleepMillis: {
+            const int64_t ms = asI64(baseRegs[0]);
+            if (ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+            return true;
+        }
+        case HostFuncId::MutexNew: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in MutexLock"; return false; }
+            auto mtx = std::make_shared<std::mutex>();
+            std::lock_guard<std::mutex> lk(rt_->regMutex);
+            const uint64_t id = rt_->nextIoId++;
+            rt_->mutexes.emplace(id, std::move(mtx));
+            heap_.objectSlots(obj)[0] = id;
+            return true;
+        }
+        case HostFuncId::MutexAcquire: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in MutexLock.acquire"; return false; }
+            std::shared_ptr<std::mutex> mtx;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->mutexes.find(heap_.objectSlots(obj)[0]); it != rt_->mutexes.end()) mtx = it->second;
+            }
+            if (mtx) mtx->lock();
+            return true;
+        }
+        case HostFuncId::MutexRelease: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in MutexLock.release"; return false; }
+            std::shared_ptr<std::mutex> mtx;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->mutexes.find(heap_.objectSlots(obj)[0]); it != rt_->mutexes.end()) mtx = it->second;
+            }
+            if (mtx) mtx->unlock();
+            return true;
+        }
+        case HostFuncId::MutexTryAcquire: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) { outError = "NullPointerException in MutexLock.tryAcquire"; return false; }
+            std::shared_ptr<std::mutex> mtx;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->mutexes.find(heap_.objectSlots(obj)[0]); it != rt_->mutexes.end()) mtx = it->second;
+            }
+            baseRegs[0] = (mtx && mtx->try_lock()) ? 1u : 0u;
+            return true;
+        }
+        case HostFuncId::MutexFree: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (obj) {
+                const uint64_t id = heap_.objectSlots(obj)[0];
+                if (id != 0) {
+                    std::lock_guard<std::mutex> lk(rt_->regMutex);
+                    rt_->mutexes.erase(id);
+                    heap_.objectSlots(obj)[0] = 0;
+                }
+            }
+            return true;
+        }
+        case HostFuncId::ValueHashCode: {
+            const bool isStr = (baseRegs[0] != 0);
+            if (isStr) {
+                StringFrame sf = StringFrame::loadFromSlots(baseRegs + 1);
+                uint64_t h = 14695981039346656037ULL;
+                for (unsigned char c : sf.view()) {
+                    h ^= c;
+                    h *= 1099511628211ULL;
+                }
+                sf.destroy();
+                baseRegs[0] = fromI64(static_cast<int64_t>(h));
+            } else {
+                uint64_t x = baseRegs[1];
+                x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+                x = x ^ (x >> 31);
+                baseRegs[0] = fromI64(static_cast<int64_t>(x));
+            }
+            return true;
+        }
+        case HostFuncId::ArrayCopy: {
+            auto* src = reinterpret_cast<ArrayHeader*>(asObjPtr(baseRegs[0]));
+            const int64_t srcPos = asI64(baseRegs[1]);
+            auto* dst = reinterpret_cast<ArrayHeader*>(asObjPtr(baseRegs[2]));
+            const int64_t dstPos = asI64(baseRegs[3]);
+            const int64_t len = asI64(baseRegs[4]);
+            if (!src || !dst) {
+                outError = "NullPointerException in Arrays.copy";
+                return false;
+            }
+            if (srcPos < 0 || dstPos < 0 || len < 0 ||
+                static_cast<uint64_t>(srcPos) + static_cast<uint64_t>(len) > src->length ||
+                static_cast<uint64_t>(dstPos) + static_cast<uint64_t>(len) > dst->length) {
+                outError = "IndexOutOfBoundsException in Arrays.copy";
+                return false;
+            }
+            if (len == 0) return true;
+            if (src->elemSlots != dst->elemSlots) {
+                outError = "IllegalStateException: incompatible array element sizes in Arrays.copy";
+                return false;
+            }
+            uint64_t* srcData = heap_.arrayData(src) + static_cast<uint64_t>(srcPos) * src->elemSlots;
+            uint64_t* dstData = heap_.arrayData(dst) + static_cast<uint64_t>(dstPos) * dst->elemSlots;
+            if ((dst->header.flags & kHdrFlagStringElem) != 0) {
+                if (src == dst && dstPos > srcPos) {
+                    for (int64_t i = len - 1; i >= 0; --i) {
+                        const uint64_t off = static_cast<uint64_t>(i) * dst->elemSlots;
+                        StringFrame oldVal = StringFrame::loadFromSlots(dstData + off);
+                        StringFrame newVal = StringFrame::loadFromSlots(srcData + off).clone();
+                        oldVal.destroy();
+                        StringFrame::storeToSlots(dstData + off, newVal);
+                    }
+                } else {
+                    for (int64_t i = 0; i < len; ++i) {
+                        const uint64_t off = static_cast<uint64_t>(i) * dst->elemSlots;
+                        StringFrame oldVal = StringFrame::loadFromSlots(dstData + off);
+                        StringFrame newVal = StringFrame::loadFromSlots(srcData + off).clone();
+                        oldVal.destroy();
+                        StringFrame::storeToSlots(dstData + off, newVal);
+                    }
+                }
+            } else {
+                if ((dst->header.flags & kHdrFlagRefElem) != 0 &&
+                    dst->header.color == static_cast<uint8_t>(HeapColor::Safe) &&
+                    dst->elemSlots == 1) {
+                    for (int64_t i = 0; i < len; ++i) {
+                        heap_.writeBarrier(&dst->header,
+                                           asObjPtr(srcData[i]),
+                                           asObjPtr(dstData[i]));
+                    }
+                }
+                std::memmove(dstData, srcData,
+                             static_cast<size_t>(static_cast<uint64_t>(len) * dst->elemSlots) * sizeof(uint64_t));
+            }
+            return true;
+        }
         default:
             outError = "Unsupported runtime host function ID: " + std::to_string(hostId);
             return false;
     }
 }
 
-} // namespace kinet::vm
+}

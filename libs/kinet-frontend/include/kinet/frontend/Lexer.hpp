@@ -22,7 +22,7 @@ namespace kinet::frontend {
 
     class Lexer {
     public:
-        explicit Lexer(std::string_view source) noexcept;
+        explicit Lexer(std::string_view source, uint16_t fileId = 0) noexcept;
         LexResult tokenize();
 
     private:
@@ -46,10 +46,11 @@ namespace kinet::frontend {
         static TokenKind lookupKeyword(std::string_view word) noexcept;
 
         std::string_view source_;
+        uint16_t fileId_ = 0;
         uint32_t pos_ = 0;
         uint32_t line_ = 1;
         uint32_t col_ = 1;
         std::vector<LexError> errors_;
     };
 
-} // namespace kinet::frontend
+}

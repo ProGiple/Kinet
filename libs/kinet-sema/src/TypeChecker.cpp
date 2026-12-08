@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <system_error>
@@ -122,37 +123,172 @@ void scanExprForMutations(const frontend::Expr& expr, LoopScanInfo& info) {
     }, expr.node);
 }
 
-void scanStmtForLoopExit(const frontend::Stmt& stmt, LoopScanInfo& info) {
+std::optional<int64_t> evalConstIntExpr(const frontend::Expr& expr) noexcept {
+    if (const auto* grp = std::get_if<frontend::GroupingExpr>(&expr.node)) {
+        return evalConstIntExpr(*grp->inner);
+    }
+    if (const auto* lit = std::get_if<frontend::LiteralExpr>(&expr.node)) {
+        if (lit->kind == frontend::TokenKind::IntLiteral) {
+            int64_t v = 0;
+            const auto [ptr, ec] = std::from_chars(lit->value.data(), lit->value.data() + lit->value.size(), v);
+            if (ec == std::errc{} && ptr == lit->value.data() + lit->value.size()) return v;
+        }
+        return std::nullopt;
+    }
+    if (const auto* un = std::get_if<frontend::UnaryExpr>(&expr.node)) {
+        if (un->op == frontend::TokenKind::Minus) {
+            if (auto v = evalConstIntExpr(*un->operand)) return -(*v);
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<bool> evalConstBoolExpr(const frontend::Expr& expr) noexcept {
+    if (const auto* grp = std::get_if<frontend::GroupingExpr>(&expr.node)) {
+        return evalConstBoolExpr(*grp->inner);
+    }
+    if (const auto* lit = std::get_if<frontend::LiteralExpr>(&expr.node)) {
+        if (lit->kind == frontend::TokenKind::KwTrue)  return true;
+        if (lit->kind == frontend::TokenKind::KwFalse) return false;
+        return std::nullopt;
+    }
+    if (const auto* un = std::get_if<frontend::UnaryExpr>(&expr.node)) {
+        if (un->op == frontend::TokenKind::Bang) {
+            if (auto b = evalConstBoolExpr(*un->operand)) return !(*b);
+        }
+        return std::nullopt;
+    }
+    if (const auto* bin = std::get_if<frontend::BinaryExpr>(&expr.node)) {
+        if (bin->op == frontend::TokenKind::AndAnd) {
+            auto l = evalConstBoolExpr(*bin->left);
+            auto r = evalConstBoolExpr(*bin->right);
+            if (l == false || r == false) return false;
+            if (l == true && r == true) return true;
+            return std::nullopt;
+        }
+        if (bin->op == frontend::TokenKind::OrOr) {
+            auto l = evalConstBoolExpr(*bin->left);
+            auto r = evalConstBoolExpr(*bin->right);
+            if (l == true || r == true) return true;
+            if (l == false && r == false) return false;
+            return std::nullopt;
+        }
+        if (bin->op == frontend::TokenKind::EqEq || bin->op == frontend::TokenKind::BangEq) {
+            if (auto l = evalConstBoolExpr(*bin->left), r = evalConstBoolExpr(*bin->right); l && r) {
+                return (bin->op == frontend::TokenKind::EqEq) ? (*l == *r) : (*l != *r);
+            }
+            if (auto l = evalConstIntExpr(*bin->left), r = evalConstIntExpr(*bin->right); l && r) {
+                return (bin->op == frontend::TokenKind::EqEq) ? (*l == *r) : (*l != *r);
+            }
+        }
+        if (bin->op == frontend::TokenKind::Less || bin->op == frontend::TokenKind::LessEq ||
+            bin->op == frontend::TokenKind::Greater || bin->op == frontend::TokenKind::GreaterEq) {
+            if (auto l = evalConstIntExpr(*bin->left), r = evalConstIntExpr(*bin->right); l && r) {
+                switch (bin->op) {
+                    case frontend::TokenKind::Less:      return *l < *r;
+                    case frontend::TokenKind::LessEq:    return *l <= *r;
+                    case frontend::TokenKind::Greater:   return *l > *r;
+                    case frontend::TokenKind::GreaterEq: return *l >= *r;
+                    default: break;
+                }
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+void scanStmtForLoopExit(const frontend::Stmt& stmt,
+                         LoopScanInfo& info,
+                         uint32_t targetLoopAbsDepth,
+                         uint32_t relDepth) {
     std::visit(Overloaded{
         [&](const frontend::ReturnStmt&) { info.hasExit = true; },
         [&](const frontend::LoopControlStmt& s) {
-            if (s.kind == frontend::TokenKind::KwBreak) info.hasExit = true;
+            if (s.kind == frontend::TokenKind::KwBreak) {
+                if (s.loopIndex) {
+                    uint32_t idx = 0;
+                    const std::string_view sv = *s.loopIndex;
+                    auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), idx);
+                    if (ec == std::errc{} && ptr == sv.data() + sv.size() && idx <= targetLoopAbsDepth) {
+                        info.hasExit = true;
+                    }
+                } else if (relDepth == 0) {
+                    info.hasExit = true;
+                }
+            }
         },
         [&](const frontend::ExprStmt& s) { scanExprForMutations(*s.expr, info); },
         [&](const frontend::VarDeclStmt& s) {
             if (s.initializer) scanExprForMutations(*s.initializer, info);
         },
         [&](const frontend::BlockStmt& b) {
-            for (const auto& st : b.statements) scanStmtForLoopExit(*st, info);
+            for (const auto& st : b.statements) scanStmtForLoopExit(*st, info, targetLoopAbsDepth, relDepth);
         },
         [&](const frontend::IfStmt& s) {
+            bool reachableElse = true;
             for (const auto& br : s.branches) {
                 scanExprForMutations(*br.condition, info);
-                scanStmtForLoopExit(*br.body, info);
+                const auto cb = evalConstBoolExpr(*br.condition);
+                if (cb == false) continue;
+                scanStmtForLoopExit(*br.body, info, targetLoopAbsDepth, relDepth);
+                if (cb == true) {
+                    reachableElse = false;
+                    break;
+                }
             }
-            if (s.elseBranch)  scanStmtForLoopExit(*s.elseBranch, info);
-            if (s.afterBranch) scanStmtForLoopExit(*s.afterBranch, info);
+            if (reachableElse && s.elseBranch) scanStmtForLoopExit(*s.elseBranch, info, targetLoopAbsDepth, relDepth);
+            if (s.afterBranch) scanStmtForLoopExit(*s.afterBranch, info, targetLoopAbsDepth, relDepth);
         },
-        [&](const frontend::WhileStmt& s)   { scanStmtForLoopExit(*s.body, info); },
-        [&](const frontend::DoWhileStmt& s) { scanStmtForLoopExit(*s.body, info); },
-        [&](const frontend::ForCStmt& s)    { scanStmtForLoopExit(*s.body, info); },
-        [&](const frontend::ForInStmt& s)   { scanStmtForLoopExit(*s.body, info); },
-        [&](const frontend::TryStmt& s)     { scanStmtForLoopExit(*s.body, info); },
+        [&](const frontend::WhileStmt& s) {
+            scanExprForMutations(*s.condition, info);
+            if (evalConstBoolExpr(*s.condition) != false) {
+                scanStmtForLoopExit(*s.body, info, targetLoopAbsDepth, relDepth + 1);
+            }
+            if (s.elseBranch)  scanStmtForLoopExit(*s.elseBranch, info, targetLoopAbsDepth, relDepth);
+            if (s.afterBranch) scanStmtForLoopExit(*s.afterBranch, info, targetLoopAbsDepth, relDepth);
+        },
+        [&](const frontend::DoWhileStmt& s) {
+            scanStmtForLoopExit(*s.body, info, targetLoopAbsDepth, relDepth + 1);
+            scanExprForMutations(*s.condition, info);
+            if (s.afterBranch) scanStmtForLoopExit(*s.afterBranch, info, targetLoopAbsDepth, relDepth);
+        },
+        [&](const frontend::ForCStmt& s) {
+            if (s.init) scanStmtForLoopExit(*s.init, info, targetLoopAbsDepth, relDepth);
+            if (s.condition) scanExprForMutations(*s.condition, info);
+            if (!s.condition || evalConstBoolExpr(*s.condition) != false) {
+                if (s.step) scanExprForMutations(*s.step, info);
+                scanStmtForLoopExit(*s.body, info, targetLoopAbsDepth, relDepth + 1);
+            }
+            if (s.elseBranch)  scanStmtForLoopExit(*s.elseBranch, info, targetLoopAbsDepth, relDepth);
+            if (s.afterBranch) scanStmtForLoopExit(*s.afterBranch, info, targetLoopAbsDepth, relDepth);
+        },
+        [&](const frontend::ForInStmt& s) {
+            scanStmtForLoopExit(*s.body, info, targetLoopAbsDepth, relDepth + 1);
+            if (s.elseBranch)  scanStmtForLoopExit(*s.elseBranch, info, targetLoopAbsDepth, relDepth);
+            if (s.afterBranch) scanStmtForLoopExit(*s.afterBranch, info, targetLoopAbsDepth, relDepth);
+        },
+        [&](const frontend::WhenStmt& s) {
+            scanExprForMutations(*s.subject, info);
+            for (const auto& br : s.branches) {
+                if (br.guard) scanExprForMutations(*br.guard, info);
+                if (br.exprBody) scanExprForMutations(*br.exprBody, info);
+                if (br.body) scanStmtForLoopExit(*br.body, info, targetLoopAbsDepth, relDepth);
+            }
+        },
+        [&](const frontend::TryStmt& s) {
+            scanStmtForLoopExit(*s.body, info, targetLoopAbsDepth, relDepth);
+            for (const auto& cb : s.catches) {
+                if (cb.condition) scanExprForMutations(*cb.condition, info);
+                if (cb.body) scanStmtForLoopExit(*cb.body, info, targetLoopAbsDepth, relDepth);
+            }
+            if (s.elseBranch)  scanStmtForLoopExit(*s.elseBranch, info, targetLoopAbsDepth, relDepth);
+            if (s.afterBranch) scanStmtForLoopExit(*s.afterBranch, info, targetLoopAbsDepth, relDepth);
+        },
         [&](const auto&) {}
     }, stmt.node);
 }
 
-} // namespace
+}
 
 std::string TypeChecker::joinPath(const std::vector<std::string_view>& parts) {
     std::string out;
@@ -165,6 +301,13 @@ std::string TypeChecker::joinPath(const std::vector<std::string_view>& parts) {
 
 void TypeChecker::buildImportScopes(const std::vector<const frontend::Program*>& programs) {
     importScopes_.clear();
+    auto fileStemOf = [](const std::string& path) -> std::string_view {
+        if (path.empty()) return {};
+        const size_t slash = path.find_last_of("/\\");
+        std::string_view base = (slash == std::string::npos) ? std::string_view(path) : std::string_view(path).substr(slash + 1);
+        const size_t dot = base.rfind('.');
+        return (dot == std::string_view::npos) ? base : base.substr(0, dot);
+    };
     for (const frontend::Program* prog : programs) {
         if (!prog) continue;
         ProgramImportScope scope;
@@ -172,8 +315,28 @@ void TypeChecker::buildImportScopes(const std::vector<const frontend::Program*>&
 
         for (const auto& imp : prog->imports) {
             if (imp.isForeign) {
+                auto resolveForeignPath = [&](const std::string& raw) -> std::string {
+                    if (raw.empty()) return raw;
+                    std::error_code ec;
+                    std::filesystem::path p(raw);
+                    if (p.is_absolute() || std::filesystem::exists(p, ec)) return raw;
+                    if (!prog->sourcePath.empty()) {
+                        std::filesystem::path cur = std::filesystem::path(prog->sourcePath).parent_path();
+                        for (int up = 0; up < 8 && !cur.empty(); ++up) {
+                            const auto cand = cur / p;
+                            if (std::filesystem::exists(cand, ec)) {
+                                return std::filesystem::weakly_canonical(cand, ec).string();
+                            }
+                            if (!cur.has_parent_path() || cur.parent_path() == cur) break;
+                            cur = cur.parent_path();
+                        }
+                    }
+                    return raw;
+                };
+                const std::string resolvedHeader = resolveForeignPath(imp.foreignHeader);
+                const std::string resolvedLib = resolveForeignPath(imp.foreignLib);
                 std::string hdrSrc;
-                std::ifstream ifs(imp.foreignHeader);
+                std::ifstream ifs(resolvedHeader);
                 if (ifs) {
                     std::ostringstream ss;
                     ss << ifs.rdbuf();
@@ -199,7 +362,7 @@ void TypeChecker::buildImportScopes(const std::vector<const frontend::Program*>&
                 for (const auto& proto : frontend::CHeaderParser::parse(hdrSrc)) {
                     ExternFuncSig ext;
                     ext.name = proto.name;
-                    ext.libPath = imp.foreignLib;
+                    ext.libPath = resolvedLib;
                     ext.returnType = resolveCMapType(proto.retType);
                     for (const auto& pt : proto.paramTypes) {
                         ext.paramTypes.push_back(resolveCMapType(pt));
@@ -208,29 +371,51 @@ void TypeChecker::buildImportScopes(const std::vector<const frontend::Program*>&
                 }
                 continue;
             }
-            if (imp.isWildcard) {
+            if (imp.isRecursiveWildcard) {
                 if (imp.path.empty()) {
                     scope.globalWildcard = true;
                 } else {
-                    scope.wildcardNamespaces.push_back(joinPath(imp.path));
+                    scope.recursiveWildcardNamespaces.push_back(joinPath(imp.path));
                 }
+                continue;
+            }
+            if (imp.isWildcard && !imp.path.empty()) {
+                scope.wildcardNamespaces.push_back(joinPath(imp.path));
+                continue;
+            }
+            if (imp.isWildcard) {
+                scope.globalWildcard = true;
                 continue;
             }
             if (imp.path.empty()) continue;
 
+            std::string pkgOnly;
+            for (size_t i = 0; i + 1 < imp.path.size(); ++i) {
+                if (i > 0) pkgOnly.push_back('.');
+                pkgOnly.append(imp.path[i]);
+            }
+            const std::string_view fileStem = imp.path.back();
+
             if (imp.symbol) {
-                // `import a.b.File#Structure;`: сначала ищем как вложенную структуру, затем в пакете `a.b`
-                std::string pkgOnly;
-                for (size_t i = 0; i + 1 < imp.path.size(); ++i) {
-                    if (i > 0) pkgOnly.push_back('.');
-                    pkgOnly.append(imp.path[i]);
-                }
                 const std::string fqnFull = joinPath(imp.path) + "." + std::string(*imp.symbol);
                 const std::string fqnInPkg = pkgOnly.empty()
                     ? std::string(*imp.symbol)
                     : (pkgOnly + "." + std::string(*imp.symbol));
 
-                if (ctx_.classes.contains(fqnFull)) {
+                std::string matchedFqn;
+                for (const auto& [cfqn, csym] : ctx_.classes) {
+                    if (!csym.decl || csym.decl->name != *imp.symbol || !csym.program) continue;
+                    if (csym.program->sourcePath.empty()) continue;
+                    if (fileStemOf(csym.program->sourcePath) != fileStem) continue;
+                    if (csym.namespaceName == pkgOnly || csym.namespaceName == joinPath(imp.path) ||
+                        (pkgOnly.empty() && csym.namespaceName.empty())) {
+                        matchedFqn = cfqn;
+                        break;
+                    }
+                }
+                if (!matchedFqn.empty()) {
+                    scope.explicitTypes[std::string(*imp.symbol)] = matchedFqn;
+                } else if (ctx_.classes.contains(fqnFull)) {
                     scope.explicitTypes[std::string(*imp.symbol)] = fqnFull;
                 } else if (ctx_.classes.contains(fqnInPkg)) {
                     scope.explicitTypes[std::string(*imp.symbol)] = fqnInPkg;
@@ -242,14 +427,25 @@ void TypeChecker::buildImportScopes(const std::vector<const frontend::Program*>&
                 if (ctx_.classes.contains(fqn)) {
                     scope.explicitTypes[std::string(imp.path.back())] = fqn;
                 } else {
-                    scope.wildcardNamespaces.push_back(fqn);
-                    if (imp.path.size() > 1) {
-                        std::string pkg;
-                        for (size_t i = 0; i + 1 < imp.path.size(); ++i) {
-                            if (i > 0) pkg.push_back('.');
-                            pkg.append(imp.path[i]);
+                    bool matchedFile = false;
+                    for (const frontend::Program* candProg : programs) {
+                        if (!candProg || candProg->sourcePath.empty()) continue;
+                        if (fileStemOf(candProg->sourcePath) != fileStem) continue;
+                        const std::string candNs = joinPath(candProg->namespacePath);
+                        if (candNs == pkgOnly || candNs == fqn || (pkgOnly.empty() && candNs.empty())) {
+                            matchedFile = true;
+                            for (const auto& [cfqn, csym] : ctx_.classes) {
+                                if (csym.program == candProg && csym.decl) {
+                                    scope.explicitTypes[std::string(csym.decl->name)] = cfqn;
+                                }
+                            }
                         }
-                        scope.wildcardNamespaces.push_back(std::move(pkg));
+                    }
+                    if (!matchedFile) {
+                        scope.wildcardNamespaces.push_back(fqn);
+                        if (!pkgOnly.empty()) {
+                            scope.wildcardNamespaces.push_back(std::move(pkgOnly));
+                        }
                     }
                 }
             }
@@ -287,6 +483,16 @@ TypeID TypeChecker::resolveNamedType(std::string_view name, core::Span span) {
                 }
             }
         }
+        for (const auto& rns : sc.recursiveWildcardNamespaces) {
+            for (const auto& [fqn, sym] : ctx_.classes) {
+                if (!sym.decl || sym.decl->name != name) continue;
+                if (sym.namespaceName == rns || sym.namespaceName.starts_with(rns + ".")) {
+                    if (std::find(matches.begin(), matches.end(), sym.typeId) == matches.end()) {
+                        matches.push_back(sym.typeId);
+                    }
+                }
+            }
+        }
         if (sc.globalWildcard) {
             for (const auto& [fqn, sym] : ctx_.classes) {
                 if (sym.decl && sym.decl->name == name) {
@@ -308,12 +514,27 @@ TypeID TypeChecker::resolveNamedType(std::string_view name, core::Span span) {
         return std::nullopt;
     };
 
+    if (currentClass_) {
+        if (auto bit = currentClass_->genericTypeBindings.find(name); bit != currentClass_->genericTypeBindings.end()) {
+            return bit->second;
+        }
+    }
+
     if (currentProgram_) {
         if (auto sit = importScopes_.find(currentProgram_); sit != importScopes_.end()) {
             if (auto resolved = findInScope(sit->second)) {
                 return *resolved;
             }
         }
+    }
+    if (currentClass_ && !currentClass_->namespaceName.empty()) {
+        if (auto tid = ctx_.types.lookupByFqn(currentClass_->namespaceName + "." + std::string(name))) {
+            return *tid;
+        }
+    }
+
+    if (auto preludeTid = ctx_.types.lookupByFqn("kinet.core." + std::string(name))) {
+        return *preludeTid;
     }
 
     if (auto fallback = ctx_.types.lookupByFqn(name)) return *fallback;
@@ -324,7 +545,28 @@ SemaContext TypeChecker::analyze(const frontend::Program& program) {
     return analyze(std::vector<const frontend::Program*>{&program});
 }
 
-void TypeChecker::extractProjectProps(const std::vector<const frontend::Program*>& programs) {
+static void extractPropsFromPrograms(const std::vector<const frontend::Program*>& programs,
+                                     core::ProjectProps& props) {
+    auto unquote = [](std::string_view sv) -> std::string {
+        if (sv.size() >= 2 && sv.front() == '"' && sv.back() == '"') {
+            return std::string(sv.substr(1, sv.size() - 2));
+        }
+        return std::string(sv);
+    };
+    auto appendStrOrArr = [&](const frontend::Expr& expr, std::vector<std::string>& out) {
+        if (const auto* lit = std::get_if<frontend::LiteralExpr>(&expr.node);
+            lit && lit->kind == frontend::TokenKind::StringLiteral) {
+            out.push_back(unquote(lit->value));
+        } else if (const auto* arr = std::get_if<frontend::ArrayLiteralExpr>(&expr.node)) {
+            for (const auto& el : arr->elements) {
+                if (const auto* elLit = std::get_if<frontend::LiteralExpr>(&el->node);
+                    elLit && elLit->kind == frontend::TokenKind::StringLiteral) {
+                    out.push_back(unquote(elLit->value));
+                }
+            }
+        }
+    };
+
     for (const frontend::Program* prog : programs) {
         if (!prog) continue;
         for (const auto& decl : prog->declarations) {
@@ -334,75 +576,157 @@ void TypeChecker::extractProjectProps(const std::vector<const frontend::Program*
                 if (!m.isProp || !m.body) continue;
                 const auto* blk = std::get_if<frontend::BlockStmt>(&m.body->node);
                 if (!blk) continue;
+                auto applyAssign = [&](const frontend::Expr& rhs) {
+                    if (m.name == "disableGC") {
+                        if (const auto* lit = std::get_if<frontend::LiteralExpr>(&rhs.node)) {
+                            props.disableGC = (lit->kind == frontend::TokenKind::KwTrue);
+                        }
+                    } else if (m.name == "checkInfiniteLoops") {
+                        if (const auto* lit = std::get_if<frontend::LiteralExpr>(&rhs.node)) {
+                            props.checkInfiniteLoops = (lit->kind == frontend::TokenKind::KwTrue);
+                        }
+                    } else if (m.name == "strictWarnings") {
+                        if (const auto* lit = std::get_if<frontend::LiteralExpr>(&rhs.node)) {
+                            props.strictWarnings = (lit->kind == frontend::TokenKind::KwTrue);
+                        }
+                    } else if (m.name == "strictUnknownMarks") {
+                        if (const auto* lit = std::get_if<frontend::LiteralExpr>(&rhs.node)) {
+                            props.strictUnknownMarks = (lit->kind == frontend::TokenKind::KwTrue);
+                        }
+                    } else if (m.name == "entry") {
+                        if (const auto* lit = std::get_if<frontend::LiteralExpr>(&rhs.node);
+                            lit && lit->kind == frontend::TokenKind::StringLiteral) {
+                            props.entry = unquote(lit->value);
+                        }
+                    } else if (m.name == "output") {
+                        if (const auto* lit = std::get_if<frontend::LiteralExpr>(&rhs.node);
+                            lit && lit->kind == frontend::TokenKind::StringLiteral) {
+                            props.output = unquote(lit->value);
+                        }
+                    } else if (m.name == "depends") {
+                        appendStrOrArr(rhs, props.depends);
+                    } else if (m.name == "plugins") {
+                        appendStrOrArr(rhs, props.plugins);
+                    } else if (m.name == "repositories") {
+                        appendStrOrArr(rhs, props.repositories);
+                    } else if (m.name == "targetMode") {
+                        std::string modeName;
+                        if (const auto* id = std::get_if<frontend::IdentExpr>(&rhs.node)) {
+                            modeName = std::string(id->name);
+                        } else if (const auto* mem = std::get_if<frontend::MemberExpr>(&rhs.node)) {
+                            modeName = std::string(mem->member);
+                        } else if (const auto* lit = std::get_if<frontend::LiteralExpr>(&rhs.node);
+                                   lit && lit->kind == frontend::TokenKind::StringLiteral) {
+                            modeName = unquote(lit->value);
+                        }
+                        if (modeName == "JIT" || modeName == "jit") props.targetMode = core::TargetMode::JIT;
+                        else if (modeName == "AOT" || modeName == "aot") props.targetMode = core::TargetMode::AOT;
+                        else if (modeName == "VM" || modeName == "vm") props.targetMode = core::TargetMode::VM;
+                    } else if (m.name == "maxStructuresPerFile") {
+                        int32_t val = -1;
+                        if (const auto* lit = std::get_if<frontend::LiteralExpr>(&rhs.node);
+                            lit && lit->kind == frontend::TokenKind::IntLiteral) {
+                            std::from_chars(lit->value.data(), lit->value.data() + lit->value.size(), val);
+                            props.maxStructuresPerFile = val;
+                        } else if (const auto* un = std::get_if<frontend::UnaryExpr>(&rhs.node);
+                                   un && un->op == frontend::TokenKind::Minus) {
+                            if (const auto* lit2 = std::get_if<frontend::LiteralExpr>(&un->operand->node);
+                                lit2 && lit2->kind == frontend::TokenKind::IntLiteral) {
+                                std::from_chars(lit2->value.data(), lit2->value.data() + lit2->value.size(), val);
+                                props.maxStructuresPerFile = -val;
+                            }
+                        }
+                    }
+                };
                 for (const auto& st : blk->statements) {
+                    if (const auto* vd = std::get_if<frontend::VarDeclStmt>(&st->node); vd && vd->initializer) {
+                        applyAssign(*vd->initializer);
+                        continue;
+                    }
+                    if (const auto* ret = std::get_if<frontend::ReturnStmt>(&st->node);
+                        ret && !ret->values.empty() && ret->values.front()) {
+                        applyAssign(*ret->values.front());
+                        continue;
+                    }
                     const auto* es = std::get_if<frontend::ExprStmt>(&st->node);
                     if (!es) continue;
+                    if (const auto* call = std::get_if<frontend::CallExpr>(&es->expr->node);
+                        call && (m.name == "depends" || m.name == "plugins" || m.name == "repositories")) {
+                        auto& dst = (m.name == "depends")
+                            ? props.depends
+                            : (m.name == "plugins" ? props.plugins : props.repositories);
+                        for (const auto& a : call->args) {
+                            if (a.value) appendStrOrArr(*a.value, dst);
+                        }
+                        continue;
+                    }
                     if (const auto* bin = std::get_if<frontend::BinaryExpr>(&es->expr->node);
                         bin && bin->op == frontend::TokenKind::Assign) {
-                        if (m.name == "disableGC") {
-                            if (const auto* lit = std::get_if<frontend::LiteralExpr>(&bin->right->node)) {
-                                ctx_.props.disableGC = (lit->kind == frontend::TokenKind::KwTrue);
-                            }
-                        } else if (m.name == "checkInfiniteLoops") {
-                            if (const auto* lit = std::get_if<frontend::LiteralExpr>(&bin->right->node)) {
-                                ctx_.props.checkInfiniteLoops = (lit->kind == frontend::TokenKind::KwTrue);
-                            }
-                        } else if (m.name == "maxStructuresPerFile") {
-                            int32_t val = -1;
-                            if (const auto* lit = std::get_if<frontend::LiteralExpr>(&bin->right->node);
-                                lit && lit->kind == frontend::TokenKind::IntLiteral) {
-                                std::from_chars(lit->value.data(), lit->value.data() + lit->value.size(), val);
-                                ctx_.props.maxStructuresPerFile = val;
-                            } else if (const auto* un = std::get_if<frontend::UnaryExpr>(&bin->right->node);
-                                       un && un->op == frontend::TokenKind::Minus) {
-                                if (const auto* lit2 = std::get_if<frontend::LiteralExpr>(&un->operand->node);
-                                    lit2 && lit2->kind == frontend::TokenKind::IntLiteral) {
-                                    std::from_chars(lit2->value.data(), lit2->value.data() + lit2->value.size(), val);
-                                    ctx_.props.maxStructuresPerFile = -val;
-                                }
-                            }
-                        }
-                    } else if (const auto* call = std::get_if<frontend::CallExpr>(&es->expr->node)) {
-                        if (m.name == "manageAccess") {
-                            if (const auto* mem = std::get_if<frontend::MemberExpr>(&call->callee->node);
-                                mem && mem->member == "remove") {
-                                for (const auto& a : call->args) {
-                                    if (const auto* bop = std::get_if<frontend::BuiltinOpExpr>(&a.value->node);
-                                        bop && bop->opName == "classOf") {
-                                        if (bop->target == "PublicAccess") ctx_.props.bannedAccessModifiers.insert("public");
-                                        else if (bop->target == "PrivateAccess") ctx_.props.bannedAccessModifiers.insert("private");
-                                        else if (bop->target == "ProtectedAccess") ctx_.props.bannedAccessModifiers.insert("protected");
-                                    }
-                                }
-                            }
-                        }
+                        applyAssign(*bin->right);
                     }
                 }
             }
         }
     }
+}
+
+core::ProjectProps TypeChecker::parseProps(const std::vector<const frontend::Program*>& programs) {
+    core::ProjectProps props;
+    extractPropsFromPrograms(programs, props);
+    return props;
+}
+
+void TypeChecker::extractProjectProps(const std::vector<const frontend::Program*>& programs) {
+    extractPropsFromPrograms(programs, ctx_.props);
     if (ctx_.props.disableGC) globalNoGc_ = true;
     checkInfiniteLoops_ = ctx_.props.checkInfiniteLoops;
+    marks_.setStrictUnknownMarks(ctx_.props.strictUnknownMarks);
+    ctx_.applyDynamicMark = [this](const frontend::Mark& m,
+                                   MarkTarget target,
+                                   ClassSymbol* cls,
+                                   FieldSig* field,
+                                   MethodSig* method,
+                                   ParamSig* param) {
+        if (ctx_.dynamicMarkDepth >= 16) return;
+        ++ctx_.dynamicMarkDepth;
+        applyMarkRange(&m, 1, target, cls, field, method, param);
+        --ctx_.dynamicMarkDepth;
+    };
 
-    // Enforce maxStructuresPerFile and bannedAccessModifiers on user programs (skip kinet.core)
+    auto isValidAccess = [](std::string_view acc) noexcept {
+        return acc.empty() || acc == "public" || acc == "private" || acc == "protected" ||
+               acc == "package-protected" || acc == "project-protected" || acc == "api-protected";
+    };
+
     for (const frontend::Program* prog : programs) {
         if (!prog) continue;
-        if (joinPath(prog->namespacePath) == "kinet.core") continue;
+        const std::string ns = joinPath(prog->namespacePath);
+        if (ns == "kinet" || ns.starts_with("kinet.")) continue;
         int32_t count = 0;
+        core::Span firstDeclSpan{};
         for (const auto& decl : prog->declarations) {
             const auto* cls = std::get_if<frontend::ClassDecl>(&decl->node);
             if (!cls || cls->isProps) continue;
+            if (count == 0) firstDeclSpan = decl->span;
             ++count;
-            if (!cls->accessModifier.empty() &&
-                ctx_.props.bannedAccessModifiers.contains(std::string(cls->accessModifier))) {
-                reportError("Access modifier '" + std::string(cls->accessModifier) +
-                            "' is disabled by props.manageAccess", decl->span);
+            if (!isValidAccess(cls->accessModifier)) {
+                reportError("Unknown access modifier '" + std::string(cls->accessModifier) + "'", decl->span);
+            }
+            for (const auto& f : cls->fields) {
+                if (!isValidAccess(f.accessModifier)) {
+                    reportError("Unknown access modifier '" + std::string(f.accessModifier) + "'", decl->span);
+                }
+            }
+            for (const auto& m : cls->methods) {
+                if (!isValidAccess(m.accessModifier)) {
+                    reportError("Unknown access modifier '" + std::string(m.accessModifier) + "'", decl->span);
+                }
             }
         }
         if (ctx_.props.maxStructuresPerFile >= 0 && count > ctx_.props.maxStructuresPerFile) {
             reportError("File declares " + std::to_string(count) +
                         " structures, exceeding props.maxStructuresPerFile limit (" +
-                        std::to_string(ctx_.props.maxStructuresPerFile) + ")", core::Span{});
+                        std::to_string(ctx_.props.maxStructuresPerFile) + ")", firstDeclSpan);
         }
     }
 }
@@ -412,7 +736,6 @@ SemaContext TypeChecker::analyze(const std::vector<const frontend::Program*>& pr
     extractProjectProps(programs);
     collectDeclarations(programs);
 
-    // Pre-pass: infer return types for builder-generated methods with `inferReturnType == true`
     auto inferClassMethods = [&](ClassSymbol& sym) {
         currentClass_ = &sym;
         currentProgram_ = sym.program;
@@ -461,6 +784,24 @@ SemaContext TypeChecker::analyze(const std::vector<const frontend::Program*>& pr
     for (auto& [fqn, sym] : ctx_.classes) {
         if (!sym.isMark && !sym.isMarkProcessor && !(sym.decl && !sym.decl->genericParams.empty())) {
             inferClassMethods(sym);
+        }
+    }
+
+    for (const frontend::Program* program : programs) {
+        if (!program) continue;
+        currentProgram_ = program;
+        for (const auto& decl : program->declarations) {
+            const auto* cls = std::get_if<frontend::ClassDecl>(&decl->node);
+            if (!cls || cls->isMark || cls->isMarkProcessor || cls->isProps || !cls->genericParams.empty()) continue;
+            if (ClassSymbol* sym = ctx_.findClassByDecl(cls)) {
+                currentClass_ = sym;
+                for (auto& sig : sym->methods) {
+                    if (!sig.decl || !sig.isAutoProviding || checkedMethods_.contains(&sig)) continue;
+                    checkMethod(*sym, sig);
+                    checkedMethods_.insert(&sig);
+                }
+                currentClass_ = nullptr;
+            }
         }
     }
 
@@ -539,14 +880,38 @@ void TypeChecker::collectClassMembers(const frontend::ClassDecl& cls,
     }
 
     for (const auto& inh : cls.inheritances) {
+        if (inh.target != "this") {
+            bool isGp = false;
+            for (const auto& gp : cls.genericParams) {
+                if (gp.name == inh.target) { isGp = true; break; }
+            }
+            if (isGp) {
+                auto& bvec = sym.genericParamBounds[inh.target];
+                for (const auto& baseRef : inh.bases) {
+                    bvec.push_back(baseRef);
+                }
+                continue;
+            }
+        }
         for (const auto& baseRef : inh.bases) {
             const TypeID baseId = resolveTypeRef(baseRef);
             if (baseId != kErrorType) {
                 if (const ClassSymbol* bSym = findClassByType(baseId)) {
+                    if (inh.kind == frontend::TokenKind::KwParent && bSym->isContract) {
+                        reportError("Cannot use 'parent' for contract '" + std::string(bSym->decl->name) +
+                                    "'; use 'contract' or 'extend' instead", inh.span);
+                    }
                     if (bSym->isLambdaContract && bSym->isLock && !cls.isLambdaContract) {
                         reportError("Cannot implement 'lock lambda-contract' '" + std::string(bSym->decl->name) +
                                     "' in class '" + std::string(cls.name) + "'; use a lambda expression instead",
                                     inh.span);
+                    }
+                    if (bSym->isLock && !bSym->isLambdaContract) {
+                        reportError("Cannot inherit from 'lock' type '" + std::string(bSym->decl->name) + "'", inh.span);
+                    }
+                    if (cls.isFrame && !bSym->isContract && !bSym->isTemplate) {
+                        reportError("'frame' '" + std::string(cls.name) + "' cannot inherit from class '" +
+                                    std::string(bSym->decl->name) + "'; only contracts are allowed", inh.span);
                     }
                 }
                 sym.bases.push_back(baseId);
@@ -557,6 +922,11 @@ void TypeChecker::collectClassMembers(const frontend::ClassDecl& cls,
     if (cls.isFrame && cls.frameBase) {
         resolveFrameAlgebra(cls, sym, declSpan);
     }
+
+    const std::string defaultMemberAccess =
+        (!cls.isContract && !cls.isFrame && !cls.isEnum && !cls.isMark && !cls.isTemplate && !cls.isLambdaContract)
+            ? std::string("private")
+            : std::string("public");
 
     for (const auto& f : cls.fields) {
         if (sym.fields.contains(f.name)) {
@@ -605,7 +975,13 @@ void TypeChecker::collectClassMembers(const frontend::ClassDecl& cls,
             sym.fieldOrder.push_back(f.name);
             continue;
         }
-        const TypeID fieldType = f.type ? resolveTypeRef(*f.type) : kErrorType;
+        TypeID fieldType = f.type ? resolveTypeRef(*f.type) : kErrorType;
+        if (!f.type && f.initializer) {
+            const TypeID inf = ctx_.types.materialize(checkExpr(*f.initializer));
+            if (inf != kErrorType && inf != kNoneType && inf != kNullType) {
+                fieldType = inf;
+            }
+        }
         std::optional<MemoryColor> fColor;
         if (f.memoryColor) {
             if (*f.memoryColor == frontend::TokenKind::KwScoped)      fColor = MemoryColor::Scoped;
@@ -633,11 +1009,12 @@ void TypeChecker::collectClassMembers(const frontend::ClassDecl& cls,
             .decl = &f,
             .name = f.name,
             .type = fieldType,
-            .accessModifier = f.accessModifier.empty() ? std::string("public") : std::string(f.accessModifier),
+            .accessModifier = f.accessModifier.empty() ? defaultMemberAccess : std::string(f.accessModifier),
             .memoryColor = fColor,
             .isLock = f.isLock,
             .isEmbody = f.isEmbody,
-            .isClassManage = f.isClassManage
+            .isClassManage = f.isClassManage,
+            .ownerTypeId = sym.typeId
         });
         sym.fieldOrder.push_back(f.name);
     }
@@ -650,7 +1027,11 @@ void TypeChecker::collectClassMembers(const frontend::ClassDecl& cls,
         sig.decl = &m;
         sig.ownerClass = cls.name;
         sig.name = m.name;
-        sig.accessModifier = m.accessModifier.empty() ? std::string("public") : std::string(m.accessModifier);
+        const bool isLifecycle = (m.name == "constructor" || m.name == "destructor");
+        sig.accessModifier = m.accessModifier.empty()
+            ? (isLifecycle ? std::string("public") : defaultMemberAccess)
+            : std::string(m.accessModifier);
+        sig.ownerTypeId = sym.typeId;
         sig.unifier = m.unifier.value_or("0");
         sig.isLock = m.isLock;
         sig.isEmbody = m.isEmbody;
@@ -661,6 +1042,14 @@ void TypeChecker::collectClassMembers(const frontend::ClassDecl& cls,
         sig.isExtern = m.isExtern;
         sig.externLib = m.externLib;
         sig.overrideQualifier = m.overrideQualifier;
+        if (m.extensionTargetType) {
+            sig.extensionTargetTypeId = resolveTypeRef(*m.extensionTargetType);
+        }
+        const auto savedMethodGenParams = activeMethodGenericParams_;
+        activeMethodGenericParams_.clear();
+        for (const auto& gp : m.genericParams) {
+            activeMethodGenericParams_.push_back(gp.name);
+        }
         if (!m.requiredPhases.empty()) {
             uint32_t mask = 0;
             for (const std::string_view pName : m.requiredPhases) {
@@ -720,13 +1109,18 @@ void TypeChecker::collectClassMembers(const frontend::ClassDecl& cls,
                 .hasDefault = (p.defaultValue != nullptr)
             });
         }
+        activeMethodGenericParams_ = savedMethodGenParams;
 
         sym.methods.push_back(std::move(sig));
+    }
+    for (const auto& ms : sym.methods) {
+        if (ms.extensionTargetTypeId != kErrorType) {
+            ctx_.extensionMethods[ctx_.types.get(ms.extensionTargetTypeId).name].push_back(&ms);
+        }
     }
 
     if (!runMarks) return;
 
-    // 1. Class-level marks (теперь видят все поля и методы класса!)
     const MarkTarget clsTarget = cls.isContract ? MarkTarget::Contract
                                : (cls.isFrame ? MarkTarget::Frame
                                : (cls.isEnum ? MarkTarget::Enum
@@ -736,7 +1130,6 @@ void TypeChecker::collectClassMembers(const frontend::ClassDecl& cls,
         applyMarks(gp.marks, MarkTarget::GenericParam, &sym);
     }
 
-    // Если класс получил *no-gc от mark-processor, наследуем его на методы и дефолтные параметры
     if (sym.isNoGc) {
         for (auto& sig : sym.methods) {
             sig.isNoGc = true;
@@ -751,14 +1144,12 @@ void TypeChecker::collectClassMembers(const frontend::ClassDecl& cls,
         }
     }
 
-    // 2. Field-level marks
     for (const auto& f : cls.fields) {
         if (auto fit = sym.fields.find(f.name); fit != sym.fields.end()) {
             applyMarks(f.marks, MarkTarget::Field, &sym, &fit->second);
         }
     }
 
-    // 3. Method-level & param-level marks (index-based to survive vector reallocation from mark-processors)
     const size_t origMethodCount = sym.methods.size();
     for (size_t mi = 0; mi < origMethodCount; ++mi) {
         if (!sym.methods[mi].decl) continue;
@@ -962,10 +1353,7 @@ int64_t TypeChecker::computeTypeSizeBytes(TypeID tid) const noexcept {
     return 8;
 }
 
-
-
 void TypeChecker::validateFamilyTree(const ClassSymbol& sym, core::Span declSpan) {
-    // 0. Check for inheritance cycles
     {
         std::unordered_set<TypeID> visiting;
         std::unordered_set<TypeID> visited;
@@ -988,7 +1376,6 @@ void TypeChecker::validateFamilyTree(const ClassSymbol& sym, core::Span declSpan
         }
     }
 
-    // 1. Ban diamond inheritance among classes (contracts may form diamonds)
     std::vector<const ClassSymbol*> directClassBases;
     for (const TypeID bId : sym.bases) {
         if (const ClassSymbol* bSym = findClassByType(bId)) {
@@ -1035,7 +1422,6 @@ void TypeChecker::validateFamilyTree(const ClassSymbol& sym, core::Span declSpan
             }
         }
 
-        // 2. Check ambiguous inherited methods across independent base classes
         std::unordered_map<std::string, std::vector<std::string_view>> inheritedMethods;
         for (const ClassSymbol* b : directClassBases) {
             for (const auto& m : b->methods) {
@@ -1065,6 +1451,47 @@ void TypeChecker::validateFamilyTree(const ClassSymbol& sym, core::Span declSpan
                             std::string(owners[0]) + "' and '" + std::string(owners[1]) +
                             "'; declare explicit 'override " + std::string(mName) + "' in '" +
                             std::string(sym.decl->name) + "'", declSpan);
+            }
+        }
+    }
+
+    if (!sym.isAbstract && !sym.isContract && !sym.isTemplate && !sym.isMark && !sym.isEnum && !sym.isLambdaContract) {
+        std::unordered_map<std::string, std::string_view> requiredEmbodyMethods;
+        std::unordered_map<std::string_view, std::string_view> requiredEmbodyFields;
+        std::unordered_set<std::string> implementedMethods;
+        std::unordered_set<std::string_view> implementedFields;
+
+        auto sigKey = [](const MethodSig& m) {
+            return std::string(m.name) + "^" + std::string(m.unifier) + "#" + std::to_string(m.params.size());
+        };
+        std::unordered_set<TypeID> vis;
+        auto collectHierarchy = [&](auto&& self, const ClassSymbol* cur) -> void {
+            if (!cur || !vis.insert(cur->typeId).second) return;
+            for (const auto& m : cur->methods) {
+                if (m.decl && (m.decl->isConstructor || m.decl->isDestructor)) continue;
+                const std::string k = sigKey(m);
+                if (m.isEmbody) requiredEmbodyMethods.try_emplace(k, m.name);
+                else implementedMethods.insert(k);
+            }
+            for (const auto& [fn, f] : cur->fields) {
+                if (f.isEmbody) requiredEmbodyFields.try_emplace(fn, fn);
+                else implementedFields.insert(fn);
+            }
+            for (const TypeID bId : cur->bases) {
+                self(self, findClassByType(bId));
+            }
+        };
+        collectHierarchy(collectHierarchy, &sym);
+        for (const auto& [k, mName] : requiredEmbodyMethods) {
+            if (!implementedMethods.contains(k)) {
+                reportError("Class '" + (sym.decl ? std::string(sym.decl->name) : sym.fqn) +
+                            "' must implement 'embody' method '" + std::string(mName) + "'", declSpan);
+            }
+        }
+        for (const auto& [fn, _] : requiredEmbodyFields) {
+            if (!implementedFields.contains(fn)) {
+                reportError("Class '" + (sym.decl ? std::string(sym.decl->name) : sym.fqn) +
+                            "' must implement 'embody' field '" + std::string(fn) + "'", declSpan);
             }
         }
     }
@@ -1290,7 +1717,6 @@ void TypeChecker::collectDeclarations(const std::vector<const frontend::Program*
         }
     }
 
-    // Фаза A: собираем Reflect/CompileTarget и все mark-processor, проверяем их и компилируем в kinet-vm
     auto isProcessorBootstrap = [](const ClassSymbol& sym) noexcept {
         if (sym.isMarkProcessor) return true;
         if (sym.namespaceName != "kinet.core") return false;
@@ -1337,7 +1763,6 @@ void TypeChecker::collectDeclarations(const std::vector<const frontend::Program*
         processorBinder_(programs, ctx_, marks_);
     }
 
-    // Фаза B: собираем обычные классы/enum/frame/contract с активными нативными mark-processor
     for (const frontend::Program* program : programs) {
         if (!program) continue;
         currentProgram_ = program;
@@ -1400,7 +1825,10 @@ bool TypeChecker::isCheckRequiredType(TypeID type) const noexcept {
 void TypeChecker::markCheckedInExpr(const frontend::Expr& expr) noexcept {
     std::visit(Overloaded{
         [&](const frontend::IdentExpr& e) {
-            if (LocalSymbol* sym = resolveLocal(e.name)) sym->isChecked = true;
+            if (LocalSymbol* sym = resolveLocal(e.name);
+                sym && ctx_.types.get(sym->type).kind != TypeKind::Exceptional) {
+                sym->isChecked = true;
+            }
         },
         [&](const frontend::GroupingExpr& e) { markCheckedInExpr(*e.inner); },
         [&](const frontend::UnaryExpr& e)    { markCheckedInExpr(*e.operand); },
@@ -1413,6 +1841,42 @@ void TypeChecker::markCheckedInExpr(const frontend::Expr& expr) noexcept {
         [&](const frontend::CallExpr& e)   { markCheckedInExpr(*e.callee); },
         [&](const auto&) {}
     }, expr.node);
+}
+
+void TypeChecker::markExceptionalHandled(const frontend::Expr& expr) noexcept {
+    std::visit(Overloaded{
+        [&](const frontend::IdentExpr& e) {
+            if (LocalSymbol* sym = resolveLocal(e.name)) sym->isChecked = true;
+        },
+        [&](const frontend::GroupingExpr& e) { markExceptionalHandled(*e.inner); },
+        [&](const frontend::UnaryExpr& e)    { markExceptionalHandled(*e.operand); },
+        [&](const frontend::BinaryExpr& e) {
+            markExceptionalHandled(*e.left);
+            markExceptionalHandled(*e.right);
+        },
+        [&](const frontend::CastExpr& e)   { markExceptionalHandled(*e.expr); },
+        [&](const frontend::MemberExpr& e) { markExceptionalHandled(*e.object); },
+        [&](const frontend::CallExpr& e)   { markExceptionalHandled(*e.callee); },
+        [&](const auto&) {}
+    }, expr.node);
+}
+
+void TypeChecker::warnIfUncheckedExceptional(const frontend::Expr& expr, core::Span span) {
+    if (const auto* g = std::get_if<frontend::GroupingExpr>(&expr.node)) {
+        warnIfUncheckedExceptional(*g->inner, span);
+        return;
+    }
+    if (const auto* id = std::get_if<frontend::IdentExpr>(&expr.node)) {
+        if (LocalSymbol* sym = resolveLocal(id->name)) {
+            if (ctx_.types.get(sym->type).kind == TypeKind::Exceptional &&
+                !sym->isChecked && !sym->hasExceptionTested && !sym->hasWarnedUnchecked) {
+                sym->hasWarnedUnchecked = true;
+                reportWarning("Unchecked 'Exceptional<T>' '" + std::string(id->name) +
+                              "' may hold an exception; handle '.hasException', '.exception', '.suppress', or '?\\?' first",
+                              span);
+            }
+        }
+    }
 }
 
 bool TypeChecker::isAllowedMarkFieldType(TypeID type) const noexcept {
@@ -1435,6 +1899,7 @@ void TypeChecker::registerUserMark(const frontend::ClassDecl& cls, ClassSymbol& 
     }
     MarkDefinition def;
     def.className = std::string(cls.name);
+    def.namespaceName = std::string(sym.namespaceName);
     def.kebabName = pascalToKebab(cls.name);
     def.allowedTargets = MarkTarget::Any;
 
@@ -1459,13 +1924,17 @@ void TypeChecker::registerUserMark(const frontend::ClassDecl& cls, ClassSymbol& 
             }
             if (mask != MarkTarget::None) def.allowedTargets = mask;
         } else {
-            // Meta-mark composition: attach other marks placed on this `mark` declaration
             frontend::Mark copyMark;
             copyMark.span = m.span;
             copyMark.name = m.name;
             def.metaMarks.push_back(std::move(copyMark));
         }
     }
+
+    const std::string defaultMemberAccess =
+        (!cls.isContract && !cls.isFrame && !cls.isEnum && !cls.isMark && !cls.isTemplate && !cls.isLambdaContract)
+            ? std::string("private")
+            : std::string("public");
 
     for (const auto& f : cls.fields) {
         const TypeID fType = f.type ? resolveTypeRef(*f.type) : kErrorType;
@@ -1571,7 +2040,19 @@ void TypeChecker::applyMarks(const std::vector<frontend::Mark>& marks,
                              ParamSig* param,
                              LocalSymbol* local,
                              const frontend::Stmt* stmt) {
-    if (marks.empty()) return;
+    applyMarkRange(marks.data(), marks.size(), target, cls, field, method, param, local, stmt);
+}
+
+void TypeChecker::applyMarkRange(const frontend::Mark* marks,
+                                 size_t count,
+                                 MarkTarget target,
+                                 ClassSymbol* cls,
+                                 FieldSig* field,
+                                 MethodSig* method,
+                                 ParamSig* param,
+                                 LocalSymbol* local,
+                                 const frontend::Stmt* stmt) {
+    if (!marks || count == 0) return;
 
     struct MarkGroup {
         const MarkDefinition* def = nullptr;
@@ -1582,10 +2063,13 @@ void TypeChecker::applyMarks(const std::vector<frontend::Mark>& marks,
     std::unordered_map<std::string_view, size_t> groupIdx;
     std::unordered_set<std::string_view> seen;
 
-    for (const auto& m : marks) {
+    for (size_t mi = 0; mi < count; ++mi) {
+        const auto& m = marks[mi];
         std::vector<TypeID> argTypes;
         argTypes.reserve(m.args.size());
-        for (const auto& a : m.args) argTypes.push_back(checkExpr(*a.value));
+        for (const auto& a : m.args) {
+            if (a.value) argTypes.push_back(checkExpr(*a.value));
+        }
 
         const MarkDefinition* def = marks_.find(m.name);
         if (!def) {
@@ -1595,8 +2079,6 @@ void TypeChecker::applyMarks(const std::vector<frontend::Mark>& marks,
             continue;
         }
 
-        // Allow composing any mark onto another `mark` declaration (meta-mark composition);
-        // its allowedTargets will be validated when expanded onto the final target.
         if (target != MarkTarget::Mark && !hasTarget(def->allowedTargets, target)) {
             reportError("Mark '*" + std::string(m.name) + "' cannot be applied to " +
                         std::string(markTargetName(target)), m.span);
@@ -1638,7 +2120,6 @@ void TypeChecker::applyMarks(const std::vector<frontend::Mark>& marks,
             groups[git->second].items.push_back(&m);
         }
 
-        // Expand composed meta-marks (e.g. *rest-controller -> *controller + *json-body)
         if (target != MarkTarget::Mark && !def->metaMarks.empty()) {
             for (const auto& mm : def->metaMarks) {
                 if (const MarkDefinition* mdef = marks_.find(mm.name)) {
@@ -1729,7 +2210,8 @@ TypeID TypeChecker::resolveTypeRef(const frontend::TypeRef& ref) {
         base = ctx_.types.getOrCreateTuple(std::move(elems));
     } else if (ref.bitWidth > 0 && (ref.name == "bit" || ref.name == "sbit")) {
         base = ctx_.types.getOrCreateBitInt(ref.bitWidth, ref.name == "sbit");
-    } else if (ref.name == "Channel" || ref.name == "Shared" || ref.name == "Incoming" || ref.name == "RawPointer") {
+    } else if (ref.name == "Channel" || ref.name == "Shared" || ref.name == "Incoming" ||
+               ref.name == "RawPointer" || ref.name == "Exceptional") {
         if (ref.typeArgs.size() != 1) {
             reportError("'" + std::string(ref.name) + "<T>' requires exactly 1 type argument", ref.span);
             return kErrorType;
@@ -1739,8 +2221,16 @@ TypeID TypeChecker::resolveTypeRef(const frontend::TypeRef& ref) {
         if (ref.name == "Channel")         base = ctx_.types.getOrCreateChannel(inner);
         else if (ref.name == "Shared")     base = ctx_.types.getOrCreateShared(inner);
         else if (ref.name == "Incoming")   base = ctx_.types.getOrCreateIncoming(inner);
+        else if (ref.name == "Exceptional") base = ctx_.types.getOrCreateExceptional(inner);
         else                               base = ctx_.types.getOrCreateRawPointer(inner);
     } else {
+        bool isMethodGenericParam = false;
+        for (const std::string_view mgp : activeMethodGenericParams_) {
+            if (mgp == ref.name) {
+                isMethodGenericParam = true;
+                break;
+            }
+        }
         bool isGenericParam = false;
         if (currentClass_ && currentClass_->decl) {
             for (const auto& gp : currentClass_->decl->genericParams) {
@@ -1750,7 +2240,9 @@ TypeID TypeChecker::resolveTypeRef(const frontend::TypeRef& ref) {
                 }
             }
         }
-        if (isGenericParam) {
+        if (isMethodGenericParam) {
+            base = ctx_.types.getOrCreateGenericParam(ref.name);
+        } else if (isGenericParam) {
             base = kAnyType;
         } else {
             base = resolveNamedType(ref.name, ref.span);
@@ -1763,12 +2255,48 @@ TypeID TypeChecker::resolveTypeRef(const frontend::TypeRef& ref) {
             if (!ref.typeArgs.empty()) {
                 const ClassSymbol* baseSym = findClassByType(base);
                 if (baseSym && baseSym->decl && baseSym->decl->genericParams.size() == ref.typeArgs.size()) {
+                    auto usesCurrentGenericParam = [&](auto&& self, const frontend::TypeRef& tr) -> bool {
+                        for (const std::string_view mgp : activeMethodGenericParams_) {
+                            if (mgp == tr.name && tr.typeArgs.empty()) return true;
+                        }
+                        if (currentClass_ && currentClass_->decl) {
+                            for (const auto& gp : currentClass_->decl->genericParams) {
+                                if (gp.name == tr.name && tr.typeArgs.empty()) return true;
+                            }
+                        }
+                        for (const auto& sub : tr.typeArgs) {
+                            if (self(self, sub)) return true;
+                        }
+                        return false;
+                    };
+                    bool hasUnboundParam = false;
+                    for (const auto& ta : ref.typeArgs) {
+                        if (usesCurrentGenericParam(usesCurrentGenericParam, ta)) { hasUnboundParam = true; break; }
+                    }
+                    if (hasUnboundParam) {
+                        return baseSym->typeId;
+                    }
                     std::vector<TypeID> argTids;
                     argTids.reserve(ref.typeArgs.size());
                     for (const auto& ta : ref.typeArgs) {
                         const TypeID at = resolveTypeRef(ta);
                         if (at == kErrorType) return kErrorType;
                         argTids.push_back(at);
+                    }
+                    if (!baseSym->genericParamBounds.empty()) {
+                        for (size_t gi = 0; gi < baseSym->decl->genericParams.size() && gi < argTids.size(); ++gi) {
+                            const auto bit = baseSym->genericParamBounds.find(baseSym->decl->genericParams[gi].name);
+                            if (bit == baseSym->genericParamBounds.end()) continue;
+                            for (const auto& boundRef : bit->second) {
+                                const TypeID boundTid = resolveTypeRef(boundRef);
+                                if (boundTid != kErrorType && !isAssignableWithHierarchy(boundTid, argTids[gi])) {
+                                    reportError("Type argument '" + ctx_.types.get(argTids[gi]).name +
+                                                "' does not satisfy constraint '" + ctx_.types.get(boundTid).name +
+                                                "' for generic parameter '" + std::string(baseSym->decl->genericParams[gi].name) + "'",
+                                                ref.span);
+                                }
+                            }
+                        }
                     }
                     std::string specName(baseSym->decl->name);
                     specName.push_back('<');
@@ -1810,6 +2338,8 @@ TypeID TypeChecker::resolveTypeRef(const frontend::TypeRef& ref) {
                             .isMark = baseSym->isMark,
                             .isRuntimeMark = baseSym->isRuntimeMark,
                             .isMarkProcessor = baseSym->isMarkProcessor,
+                            .genericOrigin = baseSym->typeId,
+                            .genericArgTypes = argTids,
                             .isSealed = baseSym->isSealed,
                             .isLock = baseSym->isLock,
                             .isAbstract = baseSym->isAbstract,
@@ -1818,6 +2348,44 @@ TypeID TypeChecker::resolveTypeRef(const frontend::TypeRef& ref) {
                             .isSharedPhase = baseSym->isSharedPhase,
                             .phases = baseSym->phases
                         };
+                        auto recordBindings = [&](auto& self, const frontend::TypeRef& tr, TypeID resolvedTid) -> void {
+                            if (!tr.name.empty() && resolvedTid != kErrorType) {
+                                TypeID unwrapped = resolvedTid;
+                                while (unwrapped != kErrorType) {
+                                    const TypeKind k = ctx_.types.get(unwrapped).kind;
+                                    if (k == TypeKind::Nullable || k == TypeKind::NonNull ||
+                                        k == TypeKind::Exact || k == TypeKind::Array || k == TypeKind::Exceptional) {
+                                        unwrapped = ctx_.types.get(unwrapped).inner;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                if (unwrapped != kErrorType) {
+                                    specSym.genericTypeBindings.emplace(std::string(tr.name), unwrapped);
+                                }
+                            }
+                            const auto& info = ctx_.types.get(resolvedTid);
+                            if (tr.typeArgs.size() == info.elements.size()) {
+                                for (size_t j = 0; j < tr.typeArgs.size(); ++j) {
+                                    self(self, tr.typeArgs[j], info.elements[j]);
+                                }
+                            } else {
+                                for (const auto& sub : tr.typeArgs) {
+                                    if (!sub.name.empty()) {
+                                        const TypeID subTid = resolveNamedType(sub.name, sub.span);
+                                        if (subTid != kErrorType) self(self, sub, subTid);
+                                    }
+                                }
+                            }
+                        };
+                        for (size_t i = 0; i < ref.typeArgs.size(); ++i) {
+                            recordBindings(recordBindings, ref.typeArgs[i], argTids[i]);
+                        }
+                        if (currentClass_) {
+                            for (const auto& [bn, btid] : currentClass_->genericTypeBindings) {
+                                specSym.genericTypeBindings.emplace(bn, btid);
+                            }
+                        }
                         ctx_.typeIdToFqn[specTid] = specFqn;
                         ctx_.declToFqn[clonedPtr] = specFqn;
                         auto [it, inserted] = ctx_.classes.emplace(specFqn, std::move(specSym));
@@ -1855,7 +2423,12 @@ TypeID TypeChecker::resolveTypeRef(const frontend::TypeRef& ref) {
         if (mask != 0) base = ctx_.types.getOrCreatePhased(base, mask, formatPhaseMask(*cls, mask));
     }
 
-    if (ref.isArray)       base = ctx_.types.getOrCreateArray(base);
+    if (ref.isArray) {
+        TypeID elem = base;
+        if (ref.elemNullable) elem = ctx_.types.getOrCreateNullable(elem);
+        if (ref.elemNonNull)  elem = ctx_.types.getOrCreateNonNull(elem);
+        base = ctx_.types.getOrCreateArray(elem);
+    }
     if (ref.isNullable)    base = ctx_.types.getOrCreateNullable(base);
     if (ref.isNonNull)     base = ctx_.types.getOrCreateNonNull(base);
     if (ref.isExceptional) base = ctx_.types.getOrCreateExceptional(base);
@@ -1938,10 +2511,13 @@ void TypeChecker::checkClass(ClassSymbol& cls) {
         }
     }
 
-    for (auto& sig : cls.methods) {
-        if (!sig.decl) continue;
+    for (size_t mi = 0; mi < cls.methods.size(); ++mi) {
+        MethodSig& sig = cls.methods[mi];
+        if (!sig.decl || checkedMethods_.contains(&sig)) continue;
+        if (!sig.decl->genericParams.empty() && !sig.isGenericInstance) continue;
         if (cls.isMarkProcessor && sig.name == "runtimeExecute") continue;
         checkMethod(cls, sig);
+        checkedMethods_.insert(&cls.methods[mi]);
     }
 
     currentClass_ = nullptr;
@@ -1979,7 +2555,7 @@ void TypeChecker::validateRuntimeExecute(const ClassSymbol& proc, const MethodSi
     }
 }
 
-void TypeChecker::checkMethod(ClassSymbol& /*cls*/, MethodSig& sig) {
+void TypeChecker::checkMethod(ClassSymbol&  , MethodSig& sig) {
     if (sig.isExtern) return;
     currentMethod_ = &sig;
     loopDepth_ = 0;
@@ -2138,7 +2714,12 @@ void TypeChecker::checkVarDecl(const frontend::VarDeclStmt& decl,
                                const std::vector<frontend::Mark>& stmtMarks,
                                core::Span span) {
     TypeID varType = kErrorType;
-    if (decl.type) varType = resolveTypeRef(*decl.type);
+    if (decl.type) {
+        varType = resolveTypeRef(*decl.type);
+        if (decl.isLazy && !decl.isClassManage && varType != kErrorType && ctx_.types.get(varType).kind == TypeKind::Lazy) {
+            varType = ctx_.types.get(varType).inner;
+        }
+    }
 
     TypeID initType = kErrorType;
     if (decl.initializer) {
@@ -2165,6 +2746,10 @@ void TypeChecker::checkVarDecl(const frontend::VarDeclStmt& decl,
 
     if (decl.isNonNullName && varType != kErrorType) {
         varType = ctx_.types.getOrCreateNonNull(varType);
+    }
+    if (decl.isLazy && !decl.isClassManage && varType != kErrorType && varType != kNoneType &&
+        ctx_.types.get(varType).kind != TypeKind::Lazy) {
+        varType = ctx_.types.getOrCreateLazy(varType);
     }
 
     const auto clsColor = effectiveClassColor(varType);
@@ -2199,6 +2784,12 @@ void TypeChecker::checkVarDecl(const frontend::VarDeclStmt& decl,
         reportError("Cannot declare 'scoped'/'manual' variable '" + std::string(decl.name) +
                     "' of 'safe class' type '" + ctx_.types.get(varType).name + "'", span);
     }
+    if (decl.memoryColor && *decl.memoryColor == frontend::TokenKind::KwSafe) {
+        if (const ClassSymbol* vCls = findClassByType(varType); vCls && vCls->isFrame) {
+            reportError("Cannot declare 'safe' (GC) variable '" + std::string(decl.name) +
+                        "' of 'frame' value type '" + ctx_.types.get(varType).name + "'", span);
+        }
+    }
     if (currentMethod_ && currentMethod_->isNoGc && color == MemoryColor::Safe) {
         reportError("Cannot declare 'safe' (GC) variable '" + std::string(decl.name) +
                     "' inside '*no-gc' method", span);
@@ -2207,7 +2798,7 @@ void TypeChecker::checkVarDecl(const frontend::VarDeclStmt& decl,
     if (decl.initializer) {
         if (ctx_.types.get(initType).kind == TypeKind::Exceptional &&
             ctx_.types.get(varType).kind != TypeKind::Exceptional) {
-            markCheckedInExpr(*decl.initializer);
+            markExceptionalHandled(*decl.initializer);
         }
         validateAndTransferOwnership(color, *decl.initializer, initType, decl.initializer->span);
     }
@@ -2357,9 +2948,7 @@ void TypeChecker::checkWhileStmt(const frontend::WhileStmt& stmt, core::Span spa
     checkObviousInfiniteLoop(*stmt.condition, *stmt.body, nullptr, span);
     const auto phasesBefore = snapshotLocalPhases();
     ++loopDepth_;
-    ++tryDepth_;
     checkStmt(*stmt.body);
-    --tryDepth_;
     --loopDepth_;
     checkLoopPhaseInvariants(phasesBefore, span);
 
@@ -2370,9 +2959,7 @@ void TypeChecker::checkWhileStmt(const frontend::WhileStmt& stmt, core::Span spa
 void TypeChecker::checkDoWhileStmt(const frontend::DoWhileStmt& stmt, core::Span span) {
     const auto phasesBefore = snapshotLocalPhases();
     ++loopDepth_;
-    ++tryDepth_;
     checkStmt(*stmt.body);
-    --tryDepth_;
     --loopDepth_;
     checkLoopPhaseInvariants(phasesBefore, span);
 
@@ -2400,9 +2987,7 @@ void TypeChecker::checkForCStmt(const frontend::ForCStmt& stmt, core::Span span)
     checkObviousInfiniteLoop(*stmt.condition, *stmt.body, stmt.step.get(), span);
     const auto phasesBefore = snapshotLocalPhases();
     ++loopDepth_;
-    ++tryDepth_;
     checkStmt(*stmt.body);
-    --tryDepth_;
     --loopDepth_;
     checkLoopPhaseInvariants(phasesBefore, span);
     popScope();
@@ -2416,8 +3001,16 @@ void TypeChecker::checkForInStmt(const frontend::ForInStmt& stmt) {
     MemoryColor elemColor = MemoryColor::Value;
 
     if (stmt.rangeEnd) {
-        const TypeID startType = checkExpr(*stmt.startOrIterable);
-        const TypeID endType = checkExpr(*stmt.rangeEnd);
+        TypeID startType = checkExpr(*stmt.startOrIterable);
+        TypeID endType = checkExpr(*stmt.rangeEnd);
+        if (startType != kErrorType && ctx_.types.get(startType).kind == TypeKind::Exceptional) {
+            markExceptionalHandled(*stmt.startOrIterable);
+            startType = ctx_.types.get(startType).inner;
+        }
+        if (endType != kErrorType && ctx_.types.get(endType).kind == TypeKind::Exceptional) {
+            markExceptionalHandled(*stmt.rangeEnd);
+            endType = ctx_.types.get(endType).inner;
+        }
         if (startType != kErrorType && !ctx_.types.isInteger(startType)) {
             reportError("Range start must be an integer type", stmt.startOrIterable->span);
         }
@@ -2434,9 +3027,43 @@ void TypeChecker::checkForInStmt(const frontend::ForInStmt& stmt) {
                 elemType = info.inner;
                 elemColor = ctx_.types.isValueType(elemType) ? MemoryColor::Value : MemoryColor::BorrowLink;
             } else {
-                reportError("Cannot iterate over type '" + info.name + "' (expected array or range)",
-                            stmt.startOrIterable->span);
-                elemType = kErrorType;
+                auto findZeroArg = [&](TypeID recvT, std::string_view mName) -> const MethodSig* {
+                    for (const MethodSig* m : collectMethodCandidates(recvT, mName, std::nullopt)) {
+                        if (m && m->params.empty() && !m->isClassManage) return m;
+                    }
+                    return nullptr;
+                };
+                const MethodSig* directHasNext = findZeroArg(iterType, "hasNext");
+                const MethodSig* directNext = findZeroArg(iterType, "next");
+                if (directHasNext && directHasNext->returnType == kBoolType && directNext) {
+                    ForInIteratorPlan plan;
+                    plan.hasNextMethod = directHasNext;
+                    plan.nextMethod = directNext;
+                    plan.elemType = directNext->returnType;
+                    plan.iterObjType = iterType;
+                    ctx_.resolvedIterators.emplace(&stmt, plan);
+                    elemType = plan.elemType;
+                    elemColor = ctx_.types.isValueType(elemType) ? MemoryColor::Value : MemoryColor::BorrowLink;
+                } else {
+                    const MethodSig* itMethod = findZeroArg(iterType, "iterator");
+                    const MethodSig* itHasNext = itMethod ? findZeroArg(itMethod->returnType, "hasNext") : nullptr;
+                    const MethodSig* itNext = itMethod ? findZeroArg(itMethod->returnType, "next") : nullptr;
+                    if (itMethod && itHasNext && itHasNext->returnType == kBoolType && itNext) {
+                        ForInIteratorPlan plan;
+                        plan.iteratorMethod = itMethod;
+                        plan.hasNextMethod = itHasNext;
+                        plan.nextMethod = itNext;
+                        plan.elemType = itNext->returnType;
+                        plan.iterObjType = itMethod->returnType;
+                        ctx_.resolvedIterators.emplace(&stmt, plan);
+                        elemType = plan.elemType;
+                        elemColor = ctx_.types.isValueType(elemType) ? MemoryColor::Value : MemoryColor::BorrowLink;
+                    } else {
+                        reportError("Cannot iterate over type '" + info.name + "' (expected array, range, Iterable, or Iterator)",
+                                    stmt.startOrIterable->span);
+                        elemType = kErrorType;
+                    }
+                }
             }
         }
     }
@@ -2462,9 +3089,7 @@ void TypeChecker::checkForInStmt(const frontend::ForInStmt& stmt) {
 
     const auto phasesBefore = snapshotLocalPhases();
     ++loopDepth_;
-    ++tryDepth_;
     checkStmt(*stmt.body);
-    --tryDepth_;
     --loopDepth_;
     checkLoopPhaseInvariants(phasesBefore, stmt.startOrIterable->span);
     popScope();
@@ -2596,7 +3221,6 @@ void TypeChecker::checkLoopControlStmt(const frontend::LoopControlStmt& stmt, co
     }
 }
 
-
 void TypeChecker::checkDeferStmt(const frontend::DeferStmt& stmt) {
     if (stmt.body) {
         checkStmt(*stmt.body);
@@ -2647,6 +3271,13 @@ TypeID TypeChecker::checkWhenCommon(const frontend::Expr& subject,
         }
 
         const bool hasGuard = (br.guard != nullptr);
+        struct TuplePatBinding {
+            std::string_view name;
+            TypeID type;
+            core::Span span;
+        };
+        std::vector<TuplePatBinding> tupleBindings;
+
         if (br.isOther) {
             if (!hasGuard) seenOther = true;
         } else if (br.phasePattern) {
@@ -2674,6 +3305,73 @@ TypeID TypeChecker::checkWhenCommon(const frontend::Expr& subject,
             }
         } else {
             for (const auto& pat : br.patterns) {
+                if (const auto* tupPat = std::get_if<frontend::TupleExpr>(&pat->node);
+                    tupPat && ctx_.types.get(subjType).kind == TypeKind::Tuple) {
+                    const auto& subjElems = ctx_.types.get(subjType).elements;
+                    if (tupPat->elements.size() != subjElems.size()) {
+                        reportError("Tuple pattern has " + std::to_string(tupPat->elements.size()) +
+                                    " element(s), expected " + std::to_string(subjElems.size()), pat->span);
+                        continue;
+                    }
+                    for (size_t i = 0; i < tupPat->elements.size(); ++i) {
+                        const auto& elPat = tupPat->elements[i];
+                        const TypeID elType = subjElems[i];
+                        if (const auto* castPat = std::get_if<frontend::CastExpr>(&elPat->node)) {
+                            const bool isLeadingAs = (castPat->expr == nullptr);
+                            const frontend::IdentExpr* castId = castPat->expr
+                                ? std::get_if<frontend::IdentExpr>(&castPat->expr->node)
+                                : nullptr;
+                            const bool isUnboundCastIdent = (castId && !resolveLocal(castId->name));
+                            if (isLeadingAs || isUnboundCastIdent) {
+                                const TypeID patType = resolveTypeRef(castPat->targetType);
+                                if (patType != kErrorType && elType != kErrorType &&
+                                    !isAssignableWithHierarchy(elType, patType) &&
+                                    !isAssignableWithHierarchy(patType, elType)) {
+                                    reportError("Type pattern '" + ctx_.types.get(patType).name +
+                                                "' is incompatible with tuple element type '" +
+                                                ctx_.types.get(elType).name + "'", elPat->span);
+                                }
+                                std::optional<std::string_view> bindName;
+                                if (isUnboundCastIdent) bindName = castId->name;
+                                else if (castPat->binding) bindName = *castPat->binding;
+                                if (bindName && *bindName != "_") {
+                                    tupleBindings.push_back(TuplePatBinding{*bindName, patType, elPat->span});
+                                }
+                                ctx_.exprTypes[elPat.get()] = patType;
+                                continue;
+                            }
+                        }
+                        if (const auto* id = std::get_if<frontend::IdentExpr>(&elPat->node)) {
+                            if (id->name == "_" || !resolveLocal(id->name)) {
+                                ctx_.exprTypes[elPat.get()] = elType;
+                                tupleBindings.push_back(TuplePatBinding{id->name, elType, elPat->span});
+                                continue;
+                            }
+                        }
+                        if (const auto* range = std::get_if<frontend::RangeExpr>(&elPat->node)) {
+                            const TypeID sT = checkExpr(*range->start, elType);
+                            const TypeID eT = checkExpr(*range->end, elType);
+                            if (sT != kErrorType && !ctx_.types.isNumeric(sT)) {
+                                reportError("Range start in 'when' must be numeric", range->start->span);
+                            }
+                            if (eT != kErrorType && !ctx_.types.isNumeric(eT)) {
+                                reportError("Range end in 'when' must be numeric", range->end->span);
+                            }
+                            continue;
+                        }
+                        const TypeID pT = checkExpr(*elPat, elType);
+                        if (pT != kErrorType && elType != kErrorType &&
+                            !isAssignableWithHierarchy(elType, pT) &&
+                            !isAssignableWithHierarchy(pT, elType) &&
+                            ctx_.types.commonNumericType(elType, pT) == kErrorType) {
+                            reportError("Tuple pattern element of type '" + ctx_.types.get(pT).name +
+                                        "' cannot match tuple element of type '" + ctx_.types.get(elType).name + "'",
+                                        elPat->span);
+                        }
+                    }
+                    ctx_.exprTypes[pat.get()] = subjType;
+                    continue;
+                }
                 if (const auto* range = std::get_if<frontend::RangeExpr>(&pat->node)) {
                     const TypeID sT = checkExpr(*range->start, subjType);
                     const TypeID eT = checkExpr(*range->end, subjType);
@@ -2737,6 +3435,21 @@ TypeID TypeChecker::checkWhenCommon(const frontend::Expr& subject,
                 });
             } else if (subjIdent) {
                 applyNarrowingInCurrentScope(subjIdent->name, patType);
+            }
+        } else if (!tupleBindings.empty()) {
+            std::unordered_set<std::string_view> seenBind;
+            for (const auto& tb : tupleBindings) {
+                if (tb.name == "_" || !seenBind.insert(tb.name).second) continue;
+                declareLocal(LocalSymbol{
+                    .name = tb.name,
+                    .type = tb.type,
+                    .color = ctx_.types.isValueType(tb.type) ? MemoryColor::Value : MemoryColor::BorrowLink,
+                    .isLock = false,
+                    .isParam = false,
+                    .isUsed = true,
+                    .slotIndex = nextSlot_++,
+                    .declSpan = tb.span
+                });
             }
         }
 
@@ -2911,15 +3624,16 @@ TypeID TypeChecker::checkExpr(const frontend::Expr& expr, TypeID expectedType) {
         [&](const frontend::IdentExpr& e)        { return checkIdentExpr(expr, e, expectedType); },
         [&](const frontend::GroupingExpr& e)     { return checkExpr(*e.inner, expectedType); },
         [&](const frontend::UnaryExpr& e)        { return checkUnaryExpr(e, expr.span); },
-        [&](const frontend::BinaryExpr& e)       { return checkBinaryExpr(e, expr.span); },
+        [&](const frontend::BinaryExpr& e)       { return checkBinaryExpr(expr, e, expr.span); },
         [&](const frontend::TernaryExpr& e)      { return checkTernaryExpr(e, expr.span, expectedType); },
         [&](const frontend::MemberExpr& e)       { return checkMemberExpr(expr, e, expectedType); },
-        [&](const frontend::IndexExpr& e)        { return checkIndexExpr(e, expr.span); },
+        [&](const frontend::IndexExpr& e)        { return checkIndexExpr(expr, e, expr.span); },
         [&](const frontend::CallExpr& e)         { return checkCallExpr(e, expr.span, expectedType); },
-        [&](const frontend::NewExpr& e)          { return checkNewExpr(e); },
+        [&](const frontend::NewExpr& e)          { return checkNewExpr(expr, e); },
         [&](const frontend::UnifierExpr& e)      { return checkUnifierExpr(expr, e, expectedType); },
         [&](const frontend::CastExpr& e)         { return checkCastExpr(e, expr.span, expectedType); },
         [&](const frontend::ArrayLiteralExpr& e) { return checkArrayLiteralExpr(e, expr.span, expectedType); },
+        [&](const frontend::TupleExpr& e)        { return checkTupleExpr(e, expr.span, expectedType); },
         [&](const frontend::BuiltinOpExpr& e) {
             const TypeID rt = checkBuiltinOpExpr(e, expr.span);
             if (e.opName == "sizeOf" || e.opName == "classOf") {
@@ -2934,7 +3648,14 @@ TypeID TypeChecker::checkExpr(const frontend::Expr& expr, TypeID expectedType) {
             }
             return rt;
         },
-        [&](const frontend::FunExpr& e)          { return checkExpr(*e.target, expectedType); },
+        [&](const frontend::FunExpr& e) {
+            struct ForceMethodGuard {
+                uint32_t& d;
+                ~ForceMethodGuard() { --d; }
+            } fmGuard{forceMethodLookupDepth_};
+            ++forceMethodLookupDepth_;
+            return checkExpr(*e.target, expectedType);
+        },
         [&](const frontend::LoopExpr& e)         { return checkLoopExpr(e, expr.span, expectedType); },
         [&](const frontend::RangeExpr& e) {
             (void)checkExpr(*e.start);
@@ -2979,6 +3700,9 @@ TypeID TypeChecker::checkIdentExpr(const frontend::Expr& exprNode,
                                    const frontend::IdentExpr& expr,
                                    TypeID expectedType) {
     if (expr.name == "this") {
+        if (currentMethod_ && currentMethod_->extensionTargetTypeId != kErrorType) {
+            return currentMethod_->extensionTargetTypeId;
+        }
         if (!currentClass_) {
             reportError("'this' cannot be used outside of a class", exprNode.span);
             return kErrorType;
@@ -2999,6 +3723,36 @@ TypeID TypeChecker::checkIdentExpr(const frontend::Expr& exprNode,
         if (sym->isMoved) {
             reportError("Use of moved variable '" + std::string(expr.name) + "'", exprNode.span);
             return kErrorType;
+        }
+        if (!lambdaScopeStack_.empty()) {
+            size_t symScopeIdx = scopes_.size();
+            for (size_t si = scopes_.size(); si > 0; --si) {
+                if (scopes_[si - 1].contains(expr.name)) {
+                    symScopeIdx = si - 1;
+                    break;
+                }
+            }
+            if (symScopeIdx < lambdaScopeStack_.back() &&
+                !ctx_.types.isValueType(sym->type) && !isHandleType(sym->type) &&
+                (sym->color == MemoryColor::Scoped || sym->color == MemoryColor::Manual) &&
+                inCopyOperandDepth_ == 0) {
+                const TypeInfo& capInfo = ctx_.types.get(sym->type);
+                const ClassSymbol* capCls = findClassByType(sym->type);
+                const bool isSyncHandle =
+                    capInfo.kind == TypeKind::Shared ||
+                    capInfo.kind == TypeKind::Channel ||
+                    capInfo.kind == TypeKind::Incoming ||
+                    (capCls && capCls->namespaceName == "kinet.core" &&
+                     (capCls->decl->name == "AtomicInt" || capCls->decl->name == "AtomicBool" ||
+                      capCls->decl->name == "Mutex" || capCls->decl->name == "Condition" ||
+                      capCls->decl->name == "Semaphore" || capCls->decl->name == "CountDownLatch"));
+                if (!isSyncHandle) {
+                    const std::string_view colName = (sym->color == MemoryColor::Scoped) ? "scoped" : "manual";
+                    reportError("Cannot capture '" + std::string(colName) + "' variable '" +
+                                std::string(expr.name) + "' in lambda without explicit 'copy'", exprNode.span);
+                    return kErrorType;
+                }
+            }
         }
         sym->isUsed = true;
         return getEffectiveLocalType(*sym);
@@ -3069,7 +3823,7 @@ TypeID TypeChecker::checkUnaryExpr(const frontend::UnaryExpr& expr, core::Span s
     }
 }
 
-TypeID TypeChecker::checkBinaryExpr(const frontend::BinaryExpr& expr, core::Span span) {
+TypeID TypeChecker::checkBinaryExpr(const frontend::Expr& exprNode, const frontend::BinaryExpr& expr, core::Span span) {
     using frontend::TokenKind;
 
     if (expr.op == TokenKind::Assign) {
@@ -3103,21 +3857,56 @@ TypeID TypeChecker::checkBinaryExpr(const frontend::BinaryExpr& expr, core::Span
                     varType = ctx_.types.materialize(rhsType);
                 }
 
+                const auto clsColor = effectiveClassColor(varType);
                 MemoryColor color = MemoryColor::Safe;
-                if (ctx_.types.isValueType(varType)) color = MemoryColor::Value;
-                else if (currentMethod_ && currentMethod_->isNoGc) color = MemoryColor::Scoped;
+                if (ctx_.types.isValueType(varType) || isHandleType(varType)) {
+                    color = MemoryColor::Value;
+                } else if (arenaDepth_ > 0) {
+                    color = MemoryColor::Arena;
+                } else if (clsColor) {
+                    color = *clsColor;
+                } else if (currentMethod_ && currentMethod_->isNoGc) {
+                    color = MemoryColor::Scoped;
+                }
 
+                if (clsColor == MemoryColor::Scoped && color == MemoryColor::Safe) {
+                    reportError("Cannot declare 'safe' (GC) variable '" + std::string(ident->name) +
+                                "' of 'scoped class' type '" + ctx_.types.get(varType).name + "'", span);
+                }
+                if (clsColor == MemoryColor::Manual && color == MemoryColor::Safe) {
+                    reportError("Cannot declare 'safe' (GC) variable '" + std::string(ident->name) +
+                                "' of 'manual class' type '" + ctx_.types.get(varType).name + "'", span);
+                }
+                if (currentMethod_ && currentMethod_->isNoGc && color == MemoryColor::Safe) {
+                    reportError("Cannot declare 'safe' (GC) variable '" + std::string(ident->name) +
+                                "' inside '*no-gc' method", span);
+                }
+
+                if (ctx_.types.get(rhsType).kind == TypeKind::Exceptional &&
+                    ctx_.types.get(varType).kind != TypeKind::Exceptional) {
+                    markExceptionalHandled(*expr.right);
+                }
                 validateAndTransferOwnership(color, *expr.right, rhsType, expr.right->span);
 
-                declareLocal(LocalSymbol{
+                uint32_t initPhase = 0;
+                const TypeInfo& vInfo = ctx_.types.get(varType);
+                if (vInfo.kind == TypeKind::Phased) initPhase = vInfo.phaseMask;
+                else if (const ClassSymbol* vCls = findClassByType(varType); vCls && !vCls->phases.empty()) initPhase = 1u;
+
+                LocalSymbol* localSym = declareLocal(LocalSymbol{
                     .name = ident->name,
                     .type = varType,
                     .color = color,
                     .isLock = false,
                     .isParam = false,
+                    .arenaDepth = arenaDepth_,
+                    .currentPhaseMask = initPhase,
                     .slotIndex = nextSlot_++,
                     .declSpan = expr.left->span
                 });
+                if (localSym && isCheckRequiredType(varType)) {
+                    localSym->isCheckRequired = true;
+                }
                 ctx_.implicitVarDecls[expr.left.get()] = true;
                 ctx_.exprTypes[expr.left.get()] = varType;
                 return varType;
@@ -3159,7 +3948,7 @@ TypeID TypeChecker::checkBinaryExpr(const frontend::BinaryExpr& expr, core::Span
                         validateAndTransferOwnership(local->color, *expr.right, rhsType, expr.right->span);
                     }
                     if (ctx_.types.get(local->type).kind == TypeKind::Exceptional) {
-                        local->isChecked = true;
+                        local->isChecked = (ctx_.types.get(rhsType).kind != TypeKind::Exceptional);
                     }
                     local->isMoved = false;
                     local->isDeleted = false;
@@ -3185,13 +3974,23 @@ TypeID TypeChecker::checkBinaryExpr(const frontend::BinaryExpr& expr, core::Span
         const TypeID lhsType = checkExpr(*expr.left);
         if (lhsType == kErrorType) return kErrorType;
         const TypeInfo& lhsInfo = ctx_.types.get(lhsType);
-        const TypeID expectedRhs = (lhsInfo.kind == TypeKind::Nullable) ? lhsInfo.inner : lhsType;
+        const bool isNullOrEx = (lhsInfo.kind == TypeKind::Nullable || lhsInfo.kind == TypeKind::Exceptional);
+        const TypeID expectedRhs = isNullOrEx ? lhsInfo.inner : lhsType;
         const TypeID rhsType = checkExpr(*expr.right, expectedRhs);
         if (rhsType == kErrorType) return kErrorType;
 
-        if (lhsInfo.kind != TypeKind::Nullable) {
-            reportWarning("Left operand of '?\?' is not nullable", expr.left->span);
+        if (!isNullOrEx) {
+            reportWarning("Left operand of '?\?' is not nullable or exceptional", expr.left->span);
             return lhsType;
+        }
+        if (lhsInfo.kind == TypeKind::Exceptional) {
+            markExceptionalHandled(*expr.left);
+            if (!isAssignableWithHierarchy(lhsInfo.inner, rhsType)) {
+                reportError("Fallback of '?\?' expects '" + ctx_.types.get(lhsInfo.inner).name +
+                            "', got '" + ctx_.types.get(rhsType).name + "'", expr.right->span);
+                return kErrorType;
+            }
+            return lhsInfo.inner;
         }
         if (!isAssignableWithHierarchy(lhsInfo.inner, rhsType) &&
             !isAssignableWithHierarchy(lhsType, rhsType)) {
@@ -3205,9 +4004,19 @@ TypeID TypeChecker::checkBinaryExpr(const frontend::BinaryExpr& expr, core::Span
     }
 
     if (expr.op == TokenKind::AndAnd || expr.op == TokenKind::OrOr) {
-        const TypeID lhsType = checkExpr(*expr.left, kBoolType);
-        const TypeID rhsType = checkExpr(*expr.right, kBoolType);
+        TypeID lhsType = checkExpr(*expr.left, kBoolType);
+        TypeID rhsType = checkExpr(*expr.right, kBoolType);
         if (lhsType == kErrorType || rhsType == kErrorType) return kErrorType;
+        if (ctx_.types.get(lhsType).kind == TypeKind::Exceptional) {
+            warnIfUncheckedExceptional(*expr.left, expr.left->span);
+            markExceptionalHandled(*expr.left);
+            lhsType = ctx_.types.get(lhsType).inner;
+        }
+        if (ctx_.types.get(rhsType).kind == TypeKind::Exceptional) {
+            warnIfUncheckedExceptional(*expr.right, expr.right->span);
+            markExceptionalHandled(*expr.right);
+            rhsType = ctx_.types.get(rhsType).inner;
+        }
         if (lhsType != kBoolType || rhsType != kBoolType) {
             reportError("Logical operator requires 'bool' operands", span);
             return kErrorType;
@@ -3215,9 +4024,22 @@ TypeID TypeChecker::checkBinaryExpr(const frontend::BinaryExpr& expr, core::Span
         return kBoolType;
     }
 
-    const TypeID lhsType = checkExpr(*expr.left);
-    const TypeID rhsType = checkExpr(*expr.right);
+    TypeID lhsType = checkExpr(*expr.left);
+    TypeID rhsType = checkExpr(*expr.right);
     if (lhsType == kErrorType || rhsType == kErrorType) return kErrorType;
+
+    if (!isCompoundAssign(expr.op)) {
+        if (ctx_.types.get(lhsType).kind == TypeKind::Exceptional) {
+            warnIfUncheckedExceptional(*expr.left, expr.left->span);
+            markExceptionalHandled(*expr.left);
+            lhsType = ctx_.types.get(lhsType).inner;
+        }
+        if (ctx_.types.get(rhsType).kind == TypeKind::Exceptional) {
+            warnIfUncheckedExceptional(*expr.right, expr.right->span);
+            markExceptionalHandled(*expr.right);
+            rhsType = ctx_.types.get(rhsType).inner;
+        }
+    }
 
     if (isCompoundAssign(expr.op)) {
         if (isLockTarget(*expr.left)) reportError("Cannot modify 'lock' target", span);
@@ -3244,11 +4066,56 @@ TypeID TypeChecker::checkBinaryExpr(const frontend::BinaryExpr& expr, core::Span
             return lhsType;
         }
         if (common == kErrorType) {
+            std::string_view opName;
+            switch (expr.op) {
+                case TokenKind::PlusEq:    opName = "$op_add"; break;
+                case TokenKind::MinusEq:   opName = "$op_sub"; break;
+                case TokenKind::StarEq:    opName = "$op_mul"; break;
+                case TokenKind::SlashEq:   opName = "$op_div"; break;
+                case TokenKind::PercentEq: opName = "$op_mod"; break;
+                default: break;
+            }
+            if (!opName.empty()) {
+                const auto cands = collectMethodCandidates(lhsType, opName, std::nullopt);
+                for (const MethodSig* cand : cands) {
+                    if (cand->params.size() == 1 &&
+                        isAssignableWithHierarchy(cand->params[0].type, rhsType) &&
+                        isAssignableWithHierarchy(lhsType, cand->returnType)) {
+                        ctx_.resolvedCalls[&exprNode] = cand;
+                        return lhsType;
+                    }
+                }
+            }
             reportError("Compound assignment cannot mix '" + ctx_.types.get(lhsType).name +
                         "' and '" + ctx_.types.get(rhsType).name + "' (use explicit 'as')", span);
             return kErrorType;
         }
         return lhsType;
+    }
+
+    {
+        std::string_view opName;
+        switch (expr.op) {
+            case TokenKind::Plus:    opName = "$op_add"; break;
+            case TokenKind::Minus:   opName = "$op_sub"; break;
+            case TokenKind::Star:    opName = "$op_mul"; break;
+            case TokenKind::Slash:   opName = "$op_div"; break;
+            case TokenKind::Percent: opName = "$op_mod"; break;
+            case TokenKind::EqEq:    opName = "$op_eq"; break;
+            case TokenKind::BangEq:  opName = "$op_ne"; break;
+            case TokenKind::Less:    opName = "$op_lt"; break;
+            case TokenKind::Greater: opName = "$op_gt"; break;
+            default: break;
+        }
+        if (!opName.empty() && findClassByType(lhsType) != nullptr) {
+            const auto cands = collectMethodCandidates(lhsType, opName, std::nullopt);
+            for (const MethodSig* cand : cands) {
+                if (cand->params.size() == 1 && isAssignableWithHierarchy(cand->params[0].type, rhsType)) {
+                    ctx_.resolvedCalls[&exprNode] = cand;
+                    return cand->returnType;
+                }
+            }
+        }
     }
 
     switch (expr.op) {
@@ -3345,7 +4212,11 @@ TypeID TypeChecker::checkMemberExpr(const frontend::Expr& exprNode,
     if (objType == kErrorType) return kErrorType;
 
     TypeID lookupType = objType;
-    const TypeInfo& info = ctx_.types.get(objType);
+    TypeID baseObjType = ctx_.types.unwrapExact(objType);
+    if (ctx_.types.get(baseObjType).kind == TypeKind::NonNull) {
+        baseObjType = ctx_.types.get(baseObjType).inner;
+    }
+    const TypeInfo& info = ctx_.types.get(baseObjType);
     if (info.kind == TypeKind::Nullable) {
         if (!expr.isNullSafe) {
             reportError("Cannot access member '" + std::string(expr.member) +
@@ -3355,29 +4226,39 @@ TypeID TypeChecker::checkMemberExpr(const frontend::Expr& exprNode,
         lookupType = info.inner;
     }
 
+    if (info.kind == TypeKind::NonNull) {
+        lookupType = info.inner;
+    }
+
+    bool isLazyReceiver = false;
     if (ctx_.types.get(lookupType).kind == TypeKind::Lazy) {
         const TypeID innerT = ctx_.types.get(lookupType).inner;
         if (expr.member == "invoke") return innerT;
         if (expr.member == "suppress") return kNoneType;
+        isLazyReceiver = true;
         lookupType = innerT;
     }
 
     if (ctx_.types.get(lookupType).kind == TypeKind::Exceptional) {
         const TypeID innerT = ctx_.types.get(lookupType).inner;
         if (expr.member == "hasException") {
-            markCheckedInExpr(*expr.object);
+            if (const auto* id = std::get_if<frontend::IdentExpr>(&expr.object->node)) {
+                if (LocalSymbol* sym = resolveLocal(id->name)) sym->hasExceptionTested = true;
+            }
             return kBoolType;
         }
         if (expr.member == "exception") {
-            markCheckedInExpr(*expr.object);
+            markExceptionalHandled(*expr.object);
             if (expectedType == kBoolType) return kBoolType;
             const TypeID exTid = resolveNamedType("Exception", exprNode.span);
             return ctx_.types.getOrCreateNullable(exTid != kErrorType ? exTid : kAnyType);
         }
         if (expr.member == "suppress") {
-            markCheckedInExpr(*expr.object);
+            markExceptionalHandled(*expr.object);
             return kNoneType;
         }
+        warnIfUncheckedExceptional(*expr.object, exprNode.span);
+        markExceptionalHandled(*expr.object);
         lookupType = innerT;
     }
 
@@ -3407,8 +4288,15 @@ TypeID TypeChecker::checkMemberExpr(const frontend::Expr& exprNode,
     if (expr.member == "len" && (ctx_.types.get(lookupType).kind == TypeKind::Array || lookupType == kStringType)) {
         return expr.isNullSafe ? ctx_.types.getOrCreateNullable(kIntType) : kIntType;
     }
-    if (expr.member == "capitalize" && lookupType == kStringType) {
+    if ((expr.member == "capitalize" || expr.member == "trim" || expr.member == "strip" ||
+         expr.member == "toLowerCase" || expr.member == "toUpperCase") && lookupType == kStringType) {
         return expr.isNullSafe ? ctx_.types.getOrCreateNullable(kStringType) : kStringType;
+    }
+    if ((expr.member == "isEmpty" || expr.member == "isBlank") && lookupType == kStringType) {
+        return expr.isNullSafe ? ctx_.types.getOrCreateNullable(kBoolType) : kBoolType;
+    }
+    if (expr.member == "hashCode" && collectMethodCandidates(lookupType, "hashCode", std::nullopt).empty()) {
+        return expr.isNullSafe ? ctx_.types.getOrCreateNullable(kLongType) : kLongType;
     }
     if (const auto& lkInfo = ctx_.types.get(lookupType);
         lkInfo.kind == TypeKind::Channel || lkInfo.kind == TypeKind::Shared ||
@@ -3425,15 +4313,26 @@ TypeID TypeChecker::checkMemberExpr(const frontend::Expr& exprNode,
         return kErrorType;
     }
 
-    // Qualified base view: `val.I1.onUse` or `val.I2.x`
     if (const TypeID baseCand = resolveNamedType(expr.member, exprNode.span);
         baseCand != kErrorType && baseCand != lookupType && isSubtypeOf(lookupType, baseCand)) {
         ctx_.qualifiedBaseMember[&expr] = baseCand;
         return baseCand;
     }
 
-    if (const FieldSig* field = findFieldInHierarchy(lookupType, expr.member)) {
-        return expr.isNullSafe ? ctx_.types.getOrCreateNullable(field->type) : field->type;
+    if (forceMethodLookupDepth_ == 0) {
+        if (const FieldSig* field = findFieldInHierarchy(lookupType, expr.member)) {
+            const ClassSymbol* ownerCls = findClassByType(field->ownerTypeId != kErrorType ? field->ownerTypeId : lookupType);
+            const bool isFieldInaccessible =
+                (field->accessModifier == "private" && (!currentClass_ || !ownerCls || currentClass_->typeId != ownerCls->typeId));
+            const bool hasMethodFallback = isFieldInaccessible &&
+                !collectMethodCandidates(lookupType, expr.member, std::nullopt).empty();
+            if (!hasMethodFallback) {
+                checkMemberVisibility(field->ownerTypeId != kErrorType ? field->ownerTypeId : lookupType,
+                                      (ownerCls && ownerCls->decl) ? ownerCls->decl->name : std::string_view(ctx_.types.get(lookupType).name),
+                                      field->accessModifier, expr.member, exprNode.span);
+                return expr.isNullSafe ? ctx_.types.getOrCreateNullable(field->type) : field->type;
+            }
+        }
     }
 
     if (const auto* innerMem = std::get_if<frontend::MemberExpr>(&expr.object->node)) {
@@ -3465,6 +4364,11 @@ TypeID TypeChecker::checkMemberExpr(const frontend::Expr& exprNode,
         }
         static const std::vector<frontend::CallArg> kNoArgs;
         static const std::vector<TypeID> kNoArgTypes;
+        if (isLazyReceiver && collectMethodCandidates(lookupType, expr.member, std::nullopt).empty()) {
+            reportError("Unknown member '" + std::string(expr.member) + "' on 'Lazy<" +
+                        ctx_.types.get(lookupType).name + ">' (Lazy methods: invoke, suppress)", exprNode.span);
+            return kErrorType;
+        }
         const TypeID ret = invokeMethodOnReceiver(&exprNode, lookupType, expr.member,
                                                   std::nullopt, kNoArgs, kNoArgTypes, expectedType, exprNode.span);
         if (const auto* recvId = std::get_if<frontend::IdentExpr>(&expr.object->node)) {
@@ -3496,16 +4400,30 @@ TypeID TypeChecker::checkMemberExpr(const frontend::Expr& exprNode,
     return kErrorType;
 }
 
-TypeID TypeChecker::checkIndexExpr(const frontend::IndexExpr& expr, core::Span span) {
+TypeID TypeChecker::checkIndexExpr(const frontend::Expr& exprNode, const frontend::IndexExpr& expr, core::Span span) {
     const TypeID objType = checkExpr(*expr.object);
     const TypeID idxType = checkExpr(*expr.index);
+
+    if (objType == kErrorType) return kErrorType;
+    if (findClassByType(objType) != nullptr) {
+        const auto cands = collectMethodCandidates(objType, "$op_index", std::nullopt);
+        for (const MethodSig* cand : cands) {
+            if (cand->params.size() == 1 && isAssignableWithHierarchy(cand->params[0].type, idxType)) {
+                ctx_.resolvedCalls[&exprNode] = cand;
+                return cand->returnType;
+            }
+        }
+    }
 
     if (idxType != kErrorType && !ctx_.types.isInteger(idxType)) {
         reportError("Index must be an integer type", expr.index->span);
     }
-    if (objType == kErrorType) return kErrorType;
 
-    const TypeInfo& info = ctx_.types.get(objType);
+    TypeID baseObjType = ctx_.types.unwrapExact(objType);
+    if (ctx_.types.get(baseObjType).kind == TypeKind::NonNull) {
+        baseObjType = ctx_.types.get(baseObjType).inner;
+    }
+    const TypeInfo& info = ctx_.types.get(baseObjType);
     if (info.kind == TypeKind::Array) return info.inner;
     if (info.kind == TypeKind::Tuple) {
         if (const auto* lit = std::get_if<frontend::LiteralExpr>(&expr.index->node);
@@ -3548,7 +4466,7 @@ TypeID TypeChecker::checkCallExpr(const frontend::CallExpr& expr, core::Span spa
         cachedMemObjType = ot;
         if (ot != kErrorType) {
             const TypeInfo& otInfo = ctx_.types.get(ot);
-            const TypeID actualOt = (otInfo.kind == TypeKind::Nullable && mem->isNullSafe) ? otInfo.inner : ot;
+            const TypeID actualOt = ((otInfo.kind == TypeKind::Nullable && mem->isNullSafe) || otInfo.kind == TypeKind::NonNull) ? otInfo.inner : ot;
             const TypeInfo& actInfo = ctx_.types.get(actualOt);
             if (actInfo.kind == TypeKind::Channel && mem->member == "send") {
                 hintFirstParam = actInfo.inner;
@@ -3581,8 +4499,12 @@ TypeID TypeChecker::checkCallExpr(const frontend::CallExpr& expr, core::Span spa
     if (const auto* mem = std::get_if<frontend::MemberExpr>(&target->node)) {
         const TypeID objType = cachedMemObjType.value_or(kErrorType);
         if (objType == kErrorType) return kErrorType;
-        const TypeInfo& info = ctx_.types.get(objType);
-        const TypeID actualObj = (info.kind == TypeKind::Nullable && mem->isNullSafe) ? info.inner : objType;
+        TypeID baseObjType = ctx_.types.unwrapExact(objType);
+    if (ctx_.types.get(baseObjType).kind == TypeKind::NonNull) {
+        baseObjType = ctx_.types.get(baseObjType).inner;
+    }
+        const TypeInfo& info = ctx_.types.get(baseObjType);
+        const TypeID actualObj = ((info.kind == TypeKind::Nullable && mem->isNullSafe) || info.kind == TypeKind::NonNull || info.kind == TypeKind::Exceptional) ? info.inner : baseObjType;
         const TypeInfo& actInfo = ctx_.types.get(actualObj);
         if (actInfo.kind == TypeKind::Channel || actInfo.kind == TypeKind::Shared ||
             actInfo.kind == TypeKind::Incoming || actInfo.kind == TypeKind::RawPointer) {
@@ -3592,8 +4514,52 @@ TypeID TypeChecker::checkCallExpr(const frontend::CallExpr& expr, core::Span spa
             reportError("Unknown method '" + std::string(mem->member) + "' on type '" + actInfo.name + "'", span);
             return kErrorType;
         }
+        if (actualObj == kStringType) {
+            auto wrapNull = [&](TypeID r) -> TypeID {
+                return (info.kind == TypeKind::Nullable && mem->isNullSafe) ? ctx_.types.getOrCreateNullable(r) : r;
+            };
+            if (mem->member == "charAt" && argTypes.size() == 1 && isAssignableWithHierarchy(kIntType, argTypes[0])) {
+                return wrapNull(kStringType);
+            }
+            if (mem->member == "charCodeAt" && argTypes.size() == 1 && isAssignableWithHierarchy(kIntType, argTypes[0])) {
+                return wrapNull(kIntType);
+            }
+            if (mem->member == "substring" && (argTypes.size() == 1 || argTypes.size() == 2) &&
+                isAssignableWithHierarchy(kIntType, argTypes[0]) && (argTypes.size() == 1 || isAssignableWithHierarchy(kIntType, argTypes[1]))) {
+                return wrapNull(kStringType);
+            }
+            if ((mem->member == "indexOf" || mem->member == "lastIndexOf") && argTypes.size() == 1 && isAssignableWithHierarchy(kStringType, argTypes[0])) {
+                return wrapNull(kIntType);
+            }
+            if ((mem->member == "startsWith" || mem->member == "endsWith" ||
+                 mem->member == "contains" || mem->member == "equalsIgnoreCase") &&
+                argTypes.size() == 1 && isAssignableWithHierarchy(kStringType, argTypes[0])) {
+                return wrapNull(kBoolType);
+            }
+            if (mem->member == "replace" && argTypes.size() == 2 &&
+                isAssignableWithHierarchy(kStringType, argTypes[0]) && isAssignableWithHierarchy(kStringType, argTypes[1])) {
+                return wrapNull(kStringType);
+            }
+            if (mem->member == "repeat" && argTypes.size() == 1 && isAssignableWithHierarchy(kIntType, argTypes[0])) {
+                return wrapNull(kStringType);
+            }
+            if (mem->member == "split" && argTypes.size() == 1 && isAssignableWithHierarchy(kStringType, argTypes[0])) {
+                return wrapNull(ctx_.types.getOrCreateArray(kStringType));
+            }
+            if (mem->member == "equals" && argTypes.size() == 1) {
+                return wrapNull(kBoolType);
+            }
+            reportError("Unknown method '" + std::string(mem->member) + "' on type 'string'", span);
+            return kErrorType;
+        }
+        if (mem->member == "equals" && argTypes.size() == 1 &&
+            collectMethodCandidates(actualObj, "equals", unifier).empty()) {
+            return (info.kind == TypeKind::Nullable && mem->isNullSafe)
+                ? ctx_.types.getOrCreateNullable(kBoolType) : kBoolType;
+        }
+        const std::vector<frontend::TypeRef>* gArgsPtr = expr.genericArgs.empty() ? nullptr : &expr.genericArgs;
         const TypeID ret = invokeMethodOnReceiver(expr.callee.get(), actualObj, mem->member,
-                                                  unifier, expr.args, argTypes, expectedType, span);
+                                                  unifier, expr.args, argTypes, expectedType, span, gArgsPtr);
         if (const auto* recvId = std::get_if<frontend::IdentExpr>(&mem->object->node)) {
             if (LocalSymbol* recvSym = resolveLocal(recvId->name)) {
                 if (const ClassSymbol* recvCls = findClassByType(actualObj); recvCls && !recvCls->phases.empty()) {
@@ -3638,8 +4604,9 @@ TypeID TypeChecker::checkCallExpr(const frontend::CallExpr& expr, core::Span spa
             reportError("Unknown method '" + std::string(ident->name) + "'", span);
             return kErrorType;
         }
+        const std::vector<frontend::TypeRef>* gArgsPtr = expr.genericArgs.empty() ? nullptr : &expr.genericArgs;
         return invokeMethodOnReceiver(expr.callee.get(), currentClass_->typeId, ident->name,
-                                      unifier, expr.args, argTypes, expectedType, span);
+                                      unifier, expr.args, argTypes, expectedType, span, gArgsPtr);
     }
 
     if (const auto* nw = std::get_if<frontend::NewExpr>(&target->node)) {
@@ -3691,8 +4658,38 @@ TypeID TypeChecker::checkCallExpr(const frontend::CallExpr& expr, core::Span spa
             (void)invokeMethodOnReceiver(expr.callee.get(), clsType, "constructor",
                                          nw->unifier, expr.args, argTypes, kNoneType, span);
         } else if (!expr.args.empty()) {
-            reportError("Type '" + ctx_.types.get(clsType).name +
-                        "' has no constructor matching the provided arguments", span);
+            const ClassSymbol* clsSym = findClassByType(clsType);
+            if (clsSym && clsSym->isMark && clsSym->decl) {
+                const auto& fDecls = clsSym->decl->fields;
+                for (size_t i = 0; i < expr.args.size(); ++i) {
+                    const auto& a = expr.args[i];
+                    size_t fIdx = i;
+                    if (a.name) {
+                        fIdx = fDecls.size();
+                        for (size_t fi = 0; fi < fDecls.size(); ++fi) {
+                            if (fDecls[fi].name == *a.name) { fIdx = fi; break; }
+                        }
+                        if (fIdx >= fDecls.size()) {
+                            reportError("Mark '" + ctx_.types.get(clsType).name + "' has no field named '" +
+                                        std::string(*a.name) + "'", a.span);
+                            continue;
+                        }
+                    } else if (fIdx >= fDecls.size()) {
+                        reportError("Too many arguments for mark '" + ctx_.types.get(clsType).name + "'", a.span);
+                        continue;
+                    }
+                    if (auto fit = clsSym->fields.find(fDecls[fIdx].name); fit != clsSym->fields.end()) {
+                        if (!isAssignableWithHierarchy(fit->second.type, argTypes[i])) {
+                            reportError("Cannot initialize mark field '" + std::string(fDecls[fIdx].name) +
+                                        "' of type '" + ctx_.types.get(fit->second.type).name +
+                                        "' with '" + ctx_.types.get(argTypes[i]).name + "'", a.span);
+                        }
+                    }
+                }
+            } else {
+                reportError("Type '" + ctx_.types.get(clsType).name +
+                            "' has no constructor matching the provided arguments", span);
+            }
         }
         return clsType;
     }
@@ -3722,6 +4719,10 @@ TypeID TypeChecker::checkCascadeExpr(const frontend::Expr& exprNode,
                         std::string(expr.member) + "'", exprNode.span);
             return kErrorType;
         }
+        const ClassSymbol* ownerCls = findClassByType(f->ownerTypeId != kErrorType ? f->ownerTypeId : baseType);
+        checkMemberVisibility(f->ownerTypeId != kErrorType ? f->ownerTypeId : baseType,
+                              (ownerCls && ownerCls->decl) ? ownerCls->decl->name : std::string_view(ctx_.types.get(baseType).name),
+                              f->accessModifier, expr.member, exprNode.span);
         if (f->isLock) {
             reportError("Cannot modify 'lock' field '" + std::string(expr.member) + "'", exprNode.span);
         }
@@ -3787,9 +4788,16 @@ TypeID TypeChecker::checkCascadeExpr(const frontend::Expr& exprNode,
     return targetType;
 }
 
-TypeID TypeChecker::checkNewExpr(const frontend::NewExpr& expr) {
+TypeID TypeChecker::checkNewExpr(const frontend::Expr& exprNode, const frontend::NewExpr& expr) {
     const TypeID tid = resolveTypeRef(expr.type);
     if (tid == kErrorType) return kErrorType;
+    if (expr.arraySize) {
+        const TypeID szType = checkExpr(*expr.arraySize);
+        if (szType != kErrorType && !ctx_.types.isInteger(szType)) {
+            reportError("Array size in 'new' must be an integer type", expr.arraySize->span);
+        }
+        return ctx_.types.getOrCreateArray(tid);
+    }
     const TypeInfo& tInfo = ctx_.types.get(tid);
     if (tInfo.kind == TypeKind::Shared) {
         reportError("'Shared<T>' requires an initial value ('new Shared<T> <- value')", expr.type.span);
@@ -3809,6 +4817,15 @@ TypeID TypeChecker::checkNewExpr(const frontend::NewExpr& expr) {
                         ctx_.types.get(tid).name + "'", expr.type.span);
             return kErrorType;
         }
+        static const std::vector<frontend::CallArg> kNoArgs;
+        static const std::vector<TypeID> kNoArgTypes;
+        if (!collectMethodCandidates(tid, "constructor", expr.unifier).empty()) {
+            (void)invokeMethodOnReceiver(&exprNode, tid, "constructor", expr.unifier,
+                                         kNoArgs, kNoArgTypes, kNoneType, exprNode.span);
+        }
+    }
+    if (!expr.fieldInits.empty()) {
+        checkFieldInits(tid, expr.fieldInits, exprNode.span);
     }
     return tid;
 }
@@ -3849,11 +4866,39 @@ TypeID TypeChecker::checkCastExpr(const frontend::CastExpr& expr, core::Span spa
         return kBoolType;
     }
 
-    const TypeID fromType = checkExpr(*expr.expr, toType);
+    TypeID fromType = checkExpr(*expr.expr, toType);
+    if (fromType != kErrorType && ctx_.types.get(fromType).kind == TypeKind::Exceptional) {
+        warnIfUncheckedExceptional(*expr.expr, expr.expr->span);
+        markExceptionalHandled(*expr.expr);
+        fromType = ctx_.types.get(fromType).inner;
+    }
     if (!ctx_.types.isExplicitCastAllowed(fromType, toType)) {
         reportError("Cannot cast '" + ctx_.types.get(fromType).name +
                     "' to '" + ctx_.types.get(toType).name + "'", span);
         return kErrorType;
+    }
+    if (fromType != kErrorType && toType != kErrorType && ctx_.types.get(toType).kind == TypeKind::NonNull) {
+        const frontend::Expr* innerExpr = expr.expr.get();
+        while (innerExpr) {
+            if (const auto* grp = std::get_if<frontend::GroupingExpr>(&innerExpr->node)) {
+                innerExpr = grp->inner.get();
+            } else {
+                break;
+            }
+        }
+        const auto* id = innerExpr ? std::get_if<frontend::IdentExpr>(&innerExpr->node) : nullptr;
+        const TypeKind fromKind = ctx_.types.get(fromType).kind;
+        if (fromKind == TypeKind::Nullable) {
+            reportWarning("Unchecked cast from nullable '" + ctx_.types.get(fromType).name +
+                          "' to non-null '" + ctx_.types.get(toType).name +
+                          "'; check for '!= null' first", span);
+            if (id) applyNarrowingInCurrentScope(id->name, toType);
+        } else if (fromKind != TypeKind::NonNull && id && resolveLocal(id->name) != nullptr) {
+            reportWarning("Unchecked cast from '" + ctx_.types.get(fromType).name +
+                          "' to non-null '" + ctx_.types.get(toType).name +
+                          "'; check for '!= null' first", span);
+            applyNarrowingInCurrentScope(id->name, toType);
+        }
     }
     return toType;
 }
@@ -3896,6 +4941,44 @@ TypeID TypeChecker::checkArrayLiteralExpr(const frontend::ArrayLiteralExpr& expr
     return ctx_.types.getOrCreateArray(ctx_.types.materialize(elemType));
 }
 
+TypeID TypeChecker::checkTupleExpr(const frontend::TupleExpr& expr,
+                                   core::Span span,
+                                   TypeID expectedType) {
+    (void)span;
+    TypeID expTuple = expectedType;
+    if (expTuple != kErrorType) {
+        const TypeInfo& ei = ctx_.types.get(expTuple);
+        if ((ei.kind == TypeKind::Nullable || ei.kind == TypeKind::NonNull) &&
+            ctx_.types.get(ei.inner).kind == TypeKind::Tuple) {
+            expTuple = ei.inner;
+        }
+    }
+    const TypeInfo& expInfo = ctx_.types.get(expTuple);
+    const bool hasExpTuple = (expInfo.kind == TypeKind::Tuple && expInfo.elements.size() == expr.elements.size());
+
+    std::vector<TypeID> elems;
+    elems.reserve(expr.elements.size());
+    for (size_t i = 0; i < expr.elements.size(); ++i) {
+        const TypeID elemExp = hasExpTuple ? expInfo.elements[i] : kErrorType;
+        TypeID t = checkExpr(*expr.elements[i], elemExp);
+        if (t == kErrorType) {
+            elems.push_back(kErrorType);
+            continue;
+        }
+        if (hasExpTuple && isAssignableWithHierarchy(elemExp, t) &&
+            (t == kUntypedIntType || t == kUntypedFloatType)) {
+            t = elemExp;
+        } else {
+            t = ctx_.types.materialize(t);
+        }
+        elems.push_back(t);
+    }
+    for (const TypeID e : elems) {
+        if (e == kErrorType) return kErrorType;
+    }
+    return ctx_.types.getOrCreateTuple(std::move(elems));
+}
+
 TypeID TypeChecker::checkBuiltinOpExpr(const frontend::BuiltinOpExpr& expr, core::Span span) {
     auto resolveTarget = [&]() -> TypeID {
         if (expr.targetType) return resolveTypeRef(*expr.targetType);
@@ -3909,7 +4992,19 @@ TypeID TypeChecker::checkBuiltinOpExpr(const frontend::BuiltinOpExpr& expr, core
         }
         return kIntType;
     }
-    if (expr.opName == "nameOf") return kStringType;
+    if (expr.opName == "nameOf") {
+        if (!expr.targetType && !expr.target.empty()) {
+            const bool isLocal = (resolveLocal(expr.target) != nullptr);
+            const bool isType = (resolveNamedType(expr.target, span) != kErrorType);
+            const bool isField = currentClass_ && findFieldInHierarchy(currentClass_->typeId, expr.target) != nullptr;
+            const bool isMethod = currentClass_ && !collectMethodCandidates(currentClass_->typeId, expr.target, std::nullopt).empty();
+            if (!isLocal && !isType && !isField && !isMethod) {
+                reportError("Unknown symbol '" + std::string(expr.target) + "' in nameOf(...)", span);
+                return kErrorType;
+            }
+        }
+        return kStringType;
+    }
     if (expr.opName == "classOf") {
         const TypeID tid = resolveTarget();
         if (tid == kErrorType) {
@@ -3924,7 +5019,6 @@ TypeID TypeChecker::checkBuiltinOpExpr(const frontend::BuiltinOpExpr& expr, core
     if (expr.opName == "wordOf") return kAnyType;
     return kErrorType;
 }
-
 
 void TypeChecker::checkConstructStmt(const frontend::ConstructStmt& stmt, core::Span span) {
     if (!currentClass_ || !currentMethod_ || !currentMethod_->decl || !currentMethod_->decl->isConstructor) {
@@ -4002,7 +5096,7 @@ void TypeChecker::checkArenaStmt(const frontend::ArenaStmt& stmt) {
 
 void TypeChecker::checkTupleUnpackStmt(const frontend::Stmt& stmtNode,
                                        const frontend::TupleUnpackStmt& stmt,
-                                       const std::vector<frontend::Mark>& /*stmtMarks*/,
+                                       const std::vector<frontend::Mark>&  ,
                                        core::Span span) {
     const bool fullSplit = ctx_.fullSplitStmts.contains(&stmtNode);
 
@@ -4065,8 +5159,68 @@ void TypeChecker::checkTupleUnpackStmt(const frontend::Stmt& stmtNode,
     ctx_.tupleUnpackTypes[&stmt] = std::move(targetTypes);
 }
 
+void TypeChecker::checkFieldInits(TypeID targetType,
+                                  const std::vector<frontend::CallArg>& inits,
+                                  core::Span span) {
+    if (inits.empty() || targetType == kErrorType) return;
+    const TypeID baseType = ctx_.types.unwrapExact(targetType);
+    const ClassSymbol* cls = findClassByType(baseType);
+    if (!cls || cls->isEnum) {
+        reportError("Field initializer block '{ ... }' requires a class or frame type, got '" +
+                    ctx_.types.get(targetType).name + "'", span);
+        for (const auto& a : inits) {
+            if (a.value) (void)checkExpr(*a.value);
+        }
+        return;
+    }
+    std::unordered_set<std::string_view> seenFields;
+    for (const auto& a : inits) {
+        const TypeID valType = a.value ? checkExpr(*a.value) : kErrorType;
+        if (!a.name) continue;
+        if (!seenFields.insert(*a.name).second) {
+            reportError("Duplicate field '" + std::string(*a.name) + "' in initializer block", a.span);
+            continue;
+        }
+        const FieldSig* f = findFieldInHierarchy(baseType, *a.name);
+        if (!f) {
+            reportError("Type '" + ctx_.types.get(baseType).name + "' has no field named '" +
+                        std::string(*a.name) + "'", a.span);
+            continue;
+        }
+        if (f->isClassManage) {
+            reportError("Cannot initialize static ('class-manage') field '" + std::string(*a.name) +
+                        "' in initializer block", a.span);
+            continue;
+        }
+        if (valType != kErrorType && !isAssignableWithHierarchy(f->type, valType)) {
+            reportError("Cannot initialize field '" + std::string(*a.name) + "' of type '" +
+                        ctx_.types.get(f->type).name + "' with '" + ctx_.types.get(valType).name + "'", a.span);
+        }
+    }
+}
+
 TypeID TypeChecker::checkCopyExpr(const frontend::CopyExpr& expr) {
-    return checkExpr(*expr.operand);
+    bool isDirectIdent = false;
+    const frontend::Expr* op = expr.operand.get();
+    while (op) {
+        if (const auto* grp = std::get_if<frontend::GroupingExpr>(&op->node)) {
+            op = grp->inner.get();
+        } else {
+            isDirectIdent = std::holds_alternative<frontend::IdentExpr>(op->node);
+            break;
+        }
+    }
+    struct CopyDepthGuard {
+        uint32_t& d;
+        bool active;
+        ~CopyDepthGuard() { if (active) --d; }
+    } copyGuard{inCopyOperandDepth_, isDirectIdent};
+    if (isDirectIdent) ++inCopyOperandDepth_;
+    const TypeID t = checkExpr(*expr.operand);
+    if (!expr.fieldInits.empty()) {
+        checkFieldInits(t, expr.fieldInits, expr.operand ? expr.operand->span : core::Span{});
+    }
+    return t;
 }
 
 TypeID TypeChecker::checkWaitExpr(const frontend::WaitExpr& expr, core::Span span) {
@@ -4103,7 +5257,11 @@ std::optional<TypeID> TypeChecker::checkConcurrencyMethod(TypeID objType,
                                                           const std::vector<frontend::CallArg>& args,
                                                           const std::vector<TypeID>& argTypes,
                                                           core::Span span) {
-    const TypeInfo& info = ctx_.types.get(objType);
+    TypeID baseObjType = ctx_.types.unwrapExact(objType);
+    if (ctx_.types.get(baseObjType).kind == TypeKind::NonNull) {
+        baseObjType = ctx_.types.get(baseObjType).inner;
+    }
+    const TypeInfo& info = ctx_.types.get(baseObjType);
     if (info.kind == TypeKind::Channel) {
         if (methodName == "send") {
             if (args.size() != 1) {
@@ -4207,7 +5365,7 @@ std::optional<TypeID> TypeChecker::checkConcurrencyMethod(TypeID objType,
 }
 
 TypeID TypeChecker::checkExceptionalWrapExpr(const frontend::ExceptionalWrapExpr& expr,
-                                             core::Span /*span*/,
+                                             core::Span  ,
                                              TypeID expectedType) {
     TypeID innerExpected = expectedType;
     if (ctx_.types.get(expectedType).kind == TypeKind::Exceptional) {
@@ -4220,6 +5378,152 @@ TypeID TypeChecker::checkExceptionalWrapExpr(const frontend::ExceptionalWrapExpr
     return ctx_.types.getOrCreateExceptional(innerType);
 }
 
+void TypeChecker::markTemplateLambdaCapturesUsed(const frontend::LambdaExpr& expr) {
+    std::vector<std::unordered_set<std::string_view>> localShadowStack;
+    auto isShadowed = [&](std::string_view name) -> bool {
+        for (const auto& s : localShadowStack) {
+            if (s.contains(name)) return true;
+        }
+        return false;
+    };
+    std::function<void(const frontend::Stmt*)> walkStmt;
+    auto walkExpr = [&](auto&& selfE, const frontend::Expr* ex) -> void {
+        if (!ex) return;
+        std::visit(Overloaded{
+            [&](const frontend::IdentExpr& id) {
+                if (id.name == "this" || isShadowed(id.name)) return;
+                if (LocalSymbol* sym = resolveLocal(id.name)) {
+                    sym->isUsed = true;
+                }
+            },
+            [&](const frontend::GroupingExpr& g) { selfE(selfE, g.inner.get()); },
+            [&](const frontend::UnaryExpr& u) { selfE(selfE, u.operand.get()); },
+            [&](const frontend::BinaryExpr& b) { selfE(selfE, b.left.get()); selfE(selfE, b.right.get()); },
+            [&](const frontend::TernaryExpr& t) { selfE(selfE, t.condition.get()); selfE(selfE, t.thenExpr.get()); selfE(selfE, t.elseExpr.get()); },
+            [&](const frontend::MemberExpr& m) { selfE(selfE, m.object.get()); },
+            [&](const frontend::IndexExpr& ix) { selfE(selfE, ix.object.get()); selfE(selfE, ix.index.get()); },
+            [&](const frontend::CallExpr& c) {
+                selfE(selfE, c.callee.get());
+                for (const auto& a : c.args) selfE(selfE, a.value.get());
+            },
+            [&](const frontend::CastExpr& c) { selfE(selfE, c.expr.get()); },
+            [&](const frontend::ArrayLiteralExpr& a) { for (const auto& el : a.elements) selfE(selfE, el.get()); },
+            [&](const frontend::TupleExpr& te)       { for (const auto& el : te.elements) selfE(selfE, el.get()); },
+            [&](const frontend::CopyExpr& c) {
+                selfE(selfE, c.operand.get());
+                for (const auto& a : c.fieldInits) selfE(selfE, a.value.get());
+            },
+            [&](const frontend::NewExpr& n) {
+                selfE(selfE, n.arraySize.get());
+                for (const auto& a : n.fieldInits) selfE(selfE, a.value.get());
+            },
+            [&](const frontend::WaitExpr& w) { selfE(selfE, w.operand.get()); },
+            [&](const frontend::FunExpr& f) { selfE(selfE, f.target.get()); },
+            [&](const frontend::ExceptionalWrapExpr& ew) { selfE(selfE, ew.inner.get()); },
+            [&](const frontend::CascadeExpr& cas) {
+                selfE(selfE, cas.target.get());
+                selfE(selfE, cas.assignRhs.get());
+                for (const auto& a : cas.args) selfE(selfE, a.value.get());
+            },
+            [&](const frontend::RangeExpr& r) { selfE(selfE, r.start.get()); selfE(selfE, r.end.get()); },
+            [&](const frontend::WhenExpr& w) {
+                selfE(selfE, w.subject.get());
+                for (const auto& br : w.branches) {
+                    selfE(selfE, br.guard.get());
+                    selfE(selfE, br.exprBody.get());
+                    if (walkStmt) walkStmt(br.body.get());
+                }
+            },
+            [&](const frontend::LambdaExpr& lam) {
+                for (const auto& lm : lam.methods) {
+                    localShadowStack.emplace_back(lm.params.begin(), lm.params.end());
+                    selfE(selfE, lm.exprBody.get());
+                    if (walkStmt) walkStmt(lm.body.get());
+                    localShadowStack.pop_back();
+                }
+            },
+            [&](const auto&) {}
+        }, ex->node);
+    };
+    walkStmt = [&](const frontend::Stmt* st) -> void {
+        if (!st) return;
+        std::visit(Overloaded{
+            [&](const frontend::BlockStmt& b) {
+                localShadowStack.emplace_back();
+                for (const auto& s : b.statements) walkStmt(s.get());
+                localShadowStack.pop_back();
+            },
+            [&](const frontend::VarDeclStmt& v) {
+                if (v.initializer) walkExpr(walkExpr, v.initializer.get());
+                if (!localShadowStack.empty()) localShadowStack.back().insert(v.name);
+            },
+            [&](const frontend::ExprStmt& e) { walkExpr(walkExpr, e.expr.get()); },
+            [&](const frontend::IfStmt& i) {
+                for (const auto& br : i.branches) {
+                    walkExpr(walkExpr, br.condition.get());
+                    walkStmt(br.body.get());
+                }
+                walkStmt(i.elseBranch.get());
+                walkStmt(i.afterBranch.get());
+            },
+            [&](const frontend::WhileStmt& w) { walkExpr(walkExpr, w.condition.get()); walkStmt(w.body.get()); },
+            [&](const frontend::DoWhileStmt& w) { walkStmt(w.body.get()); walkExpr(walkExpr, w.condition.get()); },
+            [&](const frontend::ForCStmt& fc) {
+                localShadowStack.emplace_back();
+                walkStmt(fc.init.get());
+                walkExpr(walkExpr, fc.condition.get());
+                walkExpr(walkExpr, fc.step.get());
+                walkStmt(fc.body.get());
+                localShadowStack.pop_back();
+            },
+            [&](const frontend::ForInStmt& fi) {
+                walkExpr(walkExpr, fi.startOrIterable.get());
+                walkExpr(walkExpr, fi.rangeEnd.get());
+                walkExpr(walkExpr, fi.step.get());
+                localShadowStack.emplace_back();
+                localShadowStack.back().insert(fi.varName);
+                walkStmt(fi.body.get());
+                localShadowStack.pop_back();
+            },
+            [&](const frontend::TryStmt& tr) {
+                walkStmt(tr.body.get());
+                for (const auto& cb : tr.catches) {
+                    walkExpr(walkExpr, cb.condition.get());
+                    walkStmt(cb.body.get());
+                }
+                walkStmt(tr.elseBranch.get());
+                walkStmt(tr.afterBranch.get());
+            },
+            [&](const frontend::ArenaStmt& ar) { walkExpr(walkExpr, ar.sizeExpr.get()); walkStmt(ar.body.get()); },
+            [&](const frontend::DeleteStmt& dl) { walkExpr(walkExpr, dl.target.get()); },
+            [&](const frontend::WhenStmt& ws) {
+                walkExpr(walkExpr, ws.subject.get());
+                for (const auto& br : ws.branches) {
+                    walkExpr(walkExpr, br.guard.get());
+                    walkExpr(walkExpr, br.exprBody.get());
+                    walkStmt(br.body.get());
+                }
+            },
+            [&](const frontend::TupleUnpackStmt& tu) {
+                walkExpr(walkExpr, tu.initializer.get());
+                if (!localShadowStack.empty()) {
+                    for (const auto& tg : tu.targets) localShadowStack.back().insert(tg.name);
+                }
+            },
+            [&](const frontend::ReturnStmt& r) { for (const auto& v : r.values) walkExpr(walkExpr, v.get()); },
+            [&](const frontend::DeferStmt& d) { walkStmt(d.body.get()); },
+            [&](const frontend::EnsureStmt& e) { walkExpr(walkExpr, e.condition.get()); },
+            [&](const auto&) {}
+        }, st->node);
+    };
+    for (const auto& lm : expr.methods) {
+        localShadowStack.emplace_back(lm.params.begin(), lm.params.end());
+        walkExpr(walkExpr, lm.exprBody.get());
+        walkStmt(lm.body.get());
+        localShadowStack.pop_back();
+    }
+}
+
 TypeID TypeChecker::checkLambdaExpr(const frontend::LambdaExpr& expr, core::Span span, TypeID expectedType) {
     const ClassSymbol* targetContract = findClassByType(expectedType);
     if (!targetContract || !targetContract->isContract) {
@@ -4229,6 +5533,7 @@ TypeID TypeChecker::checkLambdaExpr(const frontend::LambdaExpr& expr, core::Span
     if (targetContract->fqn == "kinet.core.CodeBlock" ||
         targetContract->fqn == "kinet.core.CodePredicate" ||
         targetContract->fqn == "kinet.core.CodeExpr") {
+        markTemplateLambdaCapturesUsed(expr);
         ctx_.lambdaTargets[&expr] = expectedType;
         return expectedType;
     }
@@ -4256,6 +5561,7 @@ TypeID TypeChecker::checkLambdaExpr(const frontend::LambdaExpr& expr, core::Span
                         " parameter(s), got " + std::to_string(lm.params.size()), lm.span);
             return kErrorType;
         }
+        lambdaScopeStack_.push_back(scopes_.size());
         pushScope();
         for (size_t i = 0; i < lm.params.size(); ++i) {
             declareLocal(LocalSymbol{
@@ -4283,6 +5589,7 @@ TypeID TypeChecker::checkLambdaExpr(const frontend::LambdaExpr& expr, core::Span
         }
         currentMethod_ = savedMethod;
         popScope();
+        lambdaScopeStack_.pop_back();
     } else {
         std::unordered_set<std::string_view> implemented;
         for (const auto& lm : expr.methods) {
@@ -4306,6 +5613,7 @@ TypeID TypeChecker::checkLambdaExpr(const frontend::LambdaExpr& expr, core::Span
                             std::to_string(lm.params.size()), lm.span);
                 continue;
             }
+            lambdaScopeStack_.push_back(scopes_.size());
             pushScope();
             for (size_t i = 0; i < lm.params.size(); ++i) {
                 declareLocal(LocalSymbol{
@@ -4334,6 +5642,7 @@ TypeID TypeChecker::checkLambdaExpr(const frontend::LambdaExpr& expr, core::Span
             }
             currentMethod_ = savedMethod;
             popScope();
+            lambdaScopeStack_.pop_back();
         }
         for (const MethodSig* rm : requiredMethods) {
             if (!implemented.contains(rm->name)) {
@@ -4382,6 +5691,53 @@ const FieldSig* TypeChecker::findFieldInHierarchy(TypeID receiverType, std::stri
     return findRec(findRec, receiverType);
 }
 
+bool TypeChecker::checkMemberVisibility(TypeID ownerTypeId,
+                                        std::string_view ownerName,
+                                        const std::string& accessModifier,
+                                        std::string_view memberName,
+                                        core::Span span) {
+    if (accessModifier.empty() || accessModifier == "public") return true;
+    const TypeID cleanOwner = ctx_.types.unwrapExact(ownerTypeId);
+    if (cleanOwner == kErrorType) return true;
+    const ClassSymbol* ownerCls = findClassByType(cleanOwner);
+    if (ownerCls && (ownerCls->isContract || ownerCls->isFrame || ownerCls->isEnum ||
+                     ownerCls->isMark || ownerCls->isTemplate || ownerCls->isLambdaContract)) {
+        return true;
+    }
+    if (accessModifier == "private") {
+        if (currentClass_ && ctx_.types.unwrapExact(currentClass_->typeId) == cleanOwner) return true;
+    } else if (accessModifier == "protected") {
+        if (currentClass_) {
+            const TypeID curTid = ctx_.types.unwrapExact(currentClass_->typeId);
+            if (curTid == cleanOwner || isSubtypeOf(curTid, cleanOwner)) return true;
+        }
+    } else if (accessModifier == "package-protected") {
+        if (currentClass_ && ownerCls && currentClass_->namespaceName == ownerCls->namespaceName) return true;
+    } else if (accessModifier == "project-protected") {
+        if (currentClass_ && ownerCls) {
+            const bool curStd = currentClass_->namespaceName == "kinet" ||
+                                currentClass_->namespaceName.rfind("kinet.", 0) == 0;
+            const bool ownStd = ownerCls->namespaceName == "kinet" ||
+                                ownerCls->namespaceName.rfind("kinet.", 0) == 0;
+            if (curStd == ownStd) return true;
+        }
+    } else if (accessModifier == "api-protected") {
+        if (currentClass_ && ownerCls) {
+            if (ctx_.types.unwrapExact(currentClass_->typeId) == cleanOwner) return true;
+            const bool curStd = currentClass_->namespaceName == "kinet" ||
+                                currentClass_->namespaceName.rfind("kinet.", 0) == 0;
+            const bool ownStd = ownerCls->namespaceName == "kinet" ||
+                                ownerCls->namespaceName.rfind("kinet.", 0) == 0;
+            if (curStd != ownStd) return true;
+        }
+    } else {
+        return true;
+    }
+    reportError("Cannot access " + accessModifier + " member '" + std::string(memberName) +
+                "' of '" + std::string(ownerName) + "'", span);
+    return false;
+}
+
 std::vector<const MethodSig*> TypeChecker::collectMethodCandidates(
     TypeID receiverType,
     std::string_view name,
@@ -4399,9 +5755,18 @@ std::vector<const MethodSig*> TypeChecker::collectMethodCandidates(
             return;
         }
         if (!visitedTypes.insert(base).second) return;
+        if (auto eit = ctx_.extensionMethods.find(info.name); eit != ctx_.extensionMethods.end()) {
+            for (const MethodSig* em : eit->second) {
+                if (em && em->name == name && (!unifier || em->unifier == *unifier) && seen.insert(em).second) {
+                    result.push_back(em);
+                }
+            }
+        }
         const ClassSymbol* cls = findClassByType(base);
         if (!cls) return;
 
+        const size_t beforeCount = result.size();
+        std::vector<std::string> currentClassKeys;
         for (const auto& m : cls->methods) {
             if (m.overrideQualifier.has_value()) continue;
             if (m.name == name && (!unifier || m.unifier == *unifier)) {
@@ -4413,10 +5778,14 @@ std::vector<const MethodSig*> TypeChecker::collectMethodCandidates(
                 if (overriddenKeys.contains(sigKey)) continue;
                 if (seen.insert(&m).second) {
                     result.push_back(&m);
-                    overriddenKeys.insert(std::move(sigKey));
+                    currentClassKeys.push_back(std::move(sigKey));
                 }
             }
         }
+        for (auto& k : currentClassKeys) {
+            overriddenKeys.insert(std::move(k));
+        }
+        if (name == "constructor" && result.size() > beforeCount) return;
         for (const TypeID b : cls->bases) self(self, b);
     };
 
@@ -4434,6 +5803,27 @@ std::optional<TypeChecker::ResolvedOverload> TypeChecker::matchOverloadArgs(
     res.method = &sig;
     res.argToParam.assign(args.size(), -1);
 
+    auto argAssignable = [&](TypeID paramType, const frontend::Expr& argExpr, TypeID argType) -> bool {
+        const TypeInfo& pInfo = ctx_.types.get(paramType);
+        if (pInfo.kind == TypeKind::Phased &&
+            ctx_.types.get(argType).kind != TypeKind::Phased) {
+            if (const auto* id = std::get_if<frontend::IdentExpr>(&argExpr.node)) {
+                for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
+                    if (auto found = it->find(id->name); found != it->end()) {
+                        if (found->second.currentPhaseMask != 0) {
+                            return isAssignableWithHierarchy(pInfo.inner, argType) &&
+                                   ((found->second.currentPhaseMask & ~pInfo.phaseMask) == 0);
+                        }
+                        break;
+                    }
+                }
+            } else if (std::holds_alternative<frontend::NewExpr>(argExpr.node)) {
+                return isAssignableWithHierarchy(pInfo.inner, argType) && ((1u & ~pInfo.phaseMask) == 0);
+            }
+        }
+        return isAssignableWithHierarchy(paramType, argType);
+    };
+
     const bool hasNamed = std::any_of(args.begin(), args.end(),
                                       [](const frontend::CallArg& a) { return a.name.has_value(); });
     if (!hasNamed && nParams > 0 &&
@@ -4444,7 +5834,7 @@ std::optional<TypeChecker::ResolvedOverload> TypeChecker::matchOverloadArgs(
         for (size_t i = 0; i < fixedCount; ++i) {
             if (isDefaultArgPlaceholder(*args[i].value)) {
                 if (!sig.params[i].hasDefault) { fixedOk = false; break; }
-            } else if (!isAssignableWithHierarchy(sig.params[i].type, argTypes[i])) {
+            } else if (!argAssignable(sig.params[i].type, *args[i].value, argTypes[i])) {
                 fixedOk = false;
                 break;
             }
@@ -4454,12 +5844,12 @@ std::optional<TypeChecker::ResolvedOverload> TypeChecker::matchOverloadArgs(
         const TypeID elemType = ctx_.types.get(sig.params.back().type).inner;
         const bool singleDirectArray =
             (args.size() == nParams) &&
-            isAssignableWithHierarchy(sig.params.back().type, argTypes.back());
+            argAssignable(sig.params.back().type, *args.back().value, argTypes.back());
 
         if (fixedOk && !singleDirectArray) {
             bool varargsOk = true;
             for (size_t i = fixedCount; i < args.size(); ++i) {
-                if (!isAssignableWithHierarchy(elemType, argTypes[i])) {
+                if (!argAssignable(elemType, *args[i].value, argTypes[i])) {
                     varargsOk = false;
                     break;
                 }
@@ -4490,7 +5880,7 @@ std::optional<TypeChecker::ResolvedOverload> TypeChecker::matchOverloadArgs(
         const auto& param = sig.params[pIdx];
         if (isDefaultArgPlaceholder(*args[i].value)) {
             if (!param.hasDefault) return std::nullopt;
-        } else if (!isAssignableWithHierarchy(param.type, argTypes[i])) {
+        } else if (!argAssignable(param.type, *args[i].value, argTypes[i])) {
             return std::nullopt;
         }
 
@@ -4504,6 +5894,256 @@ std::optional<TypeChecker::ResolvedOverload> TypeChecker::matchOverloadArgs(
     return res;
 }
 
+frontend::TypeRef TypeChecker::buildTypeRefFromTypeID(TypeID tid, core::Span span) const {
+    const TypeInfo& info = ctx_.types.get(tid);
+    frontend::TypeRef ref;
+    ref.span = span;
+    if (info.kind == TypeKind::Nullable) {
+        ref = buildTypeRefFromTypeID(info.inner, span);
+        ref.isNullable = true;
+        return ref;
+    }
+    if (info.kind == TypeKind::NonNull) {
+        ref = buildTypeRefFromTypeID(info.inner, span);
+        ref.isNonNull = true;
+        return ref;
+    }
+    if (info.kind == TypeKind::Array) {
+        ref = buildTypeRefFromTypeID(info.inner, span);
+        ref.isArray = true;
+        return ref;
+    }
+    if (info.kind == TypeKind::Exceptional) {
+        ref = buildTypeRefFromTypeID(info.inner, span);
+        ref.isExceptional = true;
+        return ref;
+    }
+    if (info.kind == TypeKind::Exact) {
+        ref = buildTypeRefFromTypeID(info.inner, span);
+        ref.isExactType = true;
+        return ref;
+    }
+    if (info.kind == TypeKind::Tuple) {
+        ref.isTuple = true;
+        for (const TypeID el : info.elements) ref.typeArgs.push_back(buildTypeRefFromTypeID(el, span));
+        return ref;
+    }
+    if (info.kind == TypeKind::Union) {
+        ref.isUnion = true;
+        for (const TypeID el : info.elements) ref.typeArgs.push_back(buildTypeRefFromTypeID(el, span));
+        return ref;
+    }
+    if (info.kind == TypeKind::Channel || info.kind == TypeKind::Shared ||
+        info.kind == TypeKind::Incoming || info.kind == TypeKind::RawPointer) {
+        if (info.kind == TypeKind::Channel) ref.name = "Channel";
+        else if (info.kind == TypeKind::Shared) ref.name = "Shared";
+        else if (info.kind == TypeKind::Incoming) ref.name = "Incoming";
+        else ref.name = "RawPointer";
+        ref.typeArgs.push_back(buildTypeRefFromTypeID(info.inner, span));
+        return ref;
+    }
+    if (const ClassSymbol* sym = findClassByType(tid); sym && sym->genericOrigin != kErrorType) {
+        if (const ClassSymbol* orig = findClassByType(sym->genericOrigin); orig && orig->decl) {
+            ref.name = orig->decl->name;
+            for (const TypeID ga : sym->genericArgTypes) ref.typeArgs.push_back(buildTypeRefFromTypeID(ga, span));
+            return ref;
+        }
+    }
+    ref.name = info.name;
+    return ref;
+}
+
+bool TypeChecker::inferMethodGenericArgs(const MethodSig& tmpl,
+                                         const std::vector<TypeID>& argTypes,
+                                         TypeID expectedType,
+                                         std::vector<TypeID>& outArgs) const {
+    if (!tmpl.decl || tmpl.decl->genericParams.empty()) return false;
+    std::unordered_map<std::string_view, TypeID> bound;
+
+    auto unify = [&](auto&& self, TypeID pat, TypeID act) -> void {
+        if (pat == kErrorType || act == kErrorType) return;
+        const TypeInfo& pInfo = ctx_.types.get(pat);
+        const TypeInfo& aInfo = ctx_.types.get(act);
+        if (pInfo.kind == TypeKind::GenericParam) {
+            const TypeID mat = (act == kUntypedIntType) ? kIntType
+                : ((act == kUntypedFloatType) ? kDoubleType
+                : ((act == kLoopResultType) ? kBoolType : act));
+            if (!bound.contains(pInfo.name) && mat != kErrorType && mat != kNullType) {
+                bound.emplace(pInfo.name, mat);
+            }
+            return;
+        }
+        if (pInfo.kind == aInfo.kind &&
+            (pInfo.kind == TypeKind::Array || pInfo.kind == TypeKind::Nullable ||
+             pInfo.kind == TypeKind::NonNull || pInfo.kind == TypeKind::Exceptional ||
+             pInfo.kind == TypeKind::Channel || pInfo.kind == TypeKind::Shared ||
+             pInfo.kind == TypeKind::Incoming || pInfo.kind == TypeKind::RawPointer)) {
+            self(self, pInfo.inner, aInfo.inner);
+            return;
+        }
+        if (pInfo.kind == TypeKind::Nullable) {
+            self(self, pInfo.inner, (aInfo.kind == TypeKind::NonNull) ? aInfo.inner : act);
+            return;
+        }
+        if (pInfo.kind == TypeKind::NonNull) {
+            self(self, pInfo.inner, (aInfo.kind == TypeKind::NonNull) ? aInfo.inner : act);
+            return;
+        }
+        if (pInfo.kind == aInfo.kind &&
+            (pInfo.kind == TypeKind::Tuple || pInfo.kind == TypeKind::Union) &&
+            pInfo.elements.size() == aInfo.elements.size()) {
+            for (size_t i = 0; i < pInfo.elements.size(); ++i) {
+                self(self, pInfo.elements[i], aInfo.elements[i]);
+            }
+            return;
+        }
+        if (const ClassSymbol* pCls = findClassByType(pat), *aCls = findClassByType(act);
+            pCls && aCls && pCls->genericOrigin != kErrorType &&
+            pCls->genericOrigin == aCls->genericOrigin &&
+            pCls->genericArgTypes.size() == aCls->genericArgTypes.size()) {
+            for (size_t i = 0; i < pCls->genericArgTypes.size(); ++i) {
+                self(self, pCls->genericArgTypes[i], aCls->genericArgTypes[i]);
+            }
+        }
+    };
+
+    const size_t n = std::min(tmpl.params.size(), argTypes.size());
+    for (size_t i = 0; i < n; ++i) {
+        unify(unify, tmpl.params[i].type, argTypes[i]);
+    }
+    if (expectedType != kErrorType && expectedType != kAnyType) {
+        unify(unify, tmpl.returnType, expectedType);
+    }
+
+    outArgs.clear();
+    outArgs.reserve(tmpl.decl->genericParams.size());
+    for (const auto& gp : tmpl.decl->genericParams) {
+        auto it = bound.find(gp.name);
+        if (it == bound.end()) return false;
+        outArgs.push_back(it->second);
+    }
+    return true;
+}
+
+const MethodSig* TypeChecker::instantiateGenericMethod(ClassSymbol& owner,
+                                                       const MethodSig& tmpl,
+                                                       const std::vector<TypeID>& typeArgs,
+                                                       core::Span span) {
+    if (!tmpl.decl) return nullptr;
+    for (const auto& ms : owner.methods) {
+        if (ms.isGenericInstance && ms.genericOriginId == tmpl.uniqueId && ms.genericArgTypes == typeArgs) {
+            return &ms;
+        }
+    }
+
+    frontend::AstCloner::TypeSubstMap subst;
+    for (size_t i = 0; i < tmpl.decl->genericParams.size() && i < typeArgs.size(); ++i) {
+        subst.emplace(tmpl.decl->genericParams[i].name, buildTypeRefFromTypeID(typeArgs[i], span));
+    }
+
+    auto clonedDecl = std::make_unique<frontend::MethodDecl>(
+        frontend::AstCloner::cloneMethodDecl(*tmpl.decl, subst, false));
+    const frontend::MethodDecl* declPtr = clonedDecl.get();
+    ctx_.ownedMethodDecls.push_back(std::move(clonedDecl));
+
+    MethodSig inst;
+    inst.uniqueId = ctx_.nextMethodUid++;
+    inst.decl = declPtr;
+    inst.ownerClass = tmpl.ownerClass;
+    inst.name = tmpl.name;
+    inst.accessModifier = tmpl.accessModifier;
+    inst.unifier = ctx_.internString("$gm" + std::to_string(nextGenericMethodId_++));
+    inst.isLock = tmpl.isLock;
+    inst.isEmbody = false;
+    inst.isNoGc = tmpl.isNoGc;
+    inst.isClassManage = tmpl.isClassManage;
+    inst.isLazy = tmpl.isLazy;
+    inst.isAsync = tmpl.isAsync;
+    inst.isExtern = tmpl.isExtern;
+    inst.externLib = tmpl.externLib;
+    inst.isAutoProviding = tmpl.isAutoProviding;
+    inst.inferReturnType = tmpl.inferReturnType;
+    inst.requiredPhaseMask = tmpl.requiredPhaseMask;
+    inst.overrideQualifier = tmpl.overrideQualifier;
+    inst.extensionTargetTypeId = tmpl.extensionTargetTypeId;
+    inst.isGenericInstance = true;
+    inst.genericOriginId = tmpl.uniqueId;
+    inst.genericArgTypes = typeArgs;
+    inst.ownerTypeId = owner.typeId;
+
+    ClassSymbol* savedCls = currentClass_;
+    currentClass_ = &owner;
+    if (declPtr->returnTypes.empty()) {
+        inst.returnType = kNoneType;
+    } else if (declPtr->returnTypes.size() == 1) {
+        inst.returnType = resolveTypeRef(declPtr->returnTypes[0]);
+    } else {
+        std::vector<TypeID> elems;
+        elems.reserve(declPtr->returnTypes.size());
+        for (const auto& rt : declPtr->returnTypes) elems.push_back(resolveTypeRef(rt));
+        inst.returnType = ctx_.types.getOrCreateTuple(std::move(elems));
+    }
+    if (declPtr->isLazy && inst.returnType != kNoneType && inst.returnType != kErrorType) {
+        inst.returnType = ctx_.types.getOrCreateLazy(inst.returnType);
+    }
+    if (declPtr->isAsync && inst.returnType != kErrorType) {
+        inst.returnType = ctx_.types.getOrCreateIncoming(inst.returnType);
+    }
+
+    for (const auto& p : declPtr->params) {
+        const TypeID pType = resolveTypeRef(p.type);
+        ParamMode mode = ParamMode::Safe;
+        if (p.isLink) mode = ParamMode::BorrowLink;
+        else if (p.isCopy) mode = ParamMode::Copy;
+        else if (p.memoryColor) {
+            switch (*p.memoryColor) {
+                case frontend::TokenKind::KwScoped: mode = ParamMode::MoveScoped; break;
+                case frontend::TokenKind::KwManual: mode = ParamMode::Manual; break;
+                default: mode = ParamMode::Safe; break;
+            }
+        } else if (ctx_.types.isValueType(pType)) {
+            mode = ParamMode::Value;
+        } else {
+            mode = (inst.isNoGc || effectiveClassColor(pType) == MemoryColor::Scoped) ? ParamMode::BorrowLink : ParamMode::Safe;
+        }
+        inst.params.push_back(ParamSig{
+            .name = p.name,
+            .type = pType,
+            .mode = mode,
+            .isLock = p.isLock,
+            .isProvided = p.isProvided,
+            .hasDefault = (p.defaultValue != nullptr)
+        });
+    }
+
+    owner.methods.push_back(std::move(inst));
+    MethodSig* stored = &owner.methods.back();
+    MethodSig* savedMethod = currentMethod_;
+    const auto savedScopes = std::move(scopes_);
+    const auto savedNarrowed = std::move(narrowedScopes_);
+    const auto savedFacts = std::move(lockBoolFacts_);
+    const auto savedProvides = std::move(provideScopes_);
+    const uint32_t savedLoop = loopDepth_;
+    const uint32_t savedTry = tryDepth_;
+    const uint32_t savedArena = arenaDepth_;
+    const uint32_t savedSlot = nextSlot_;
+
+    checkMethod(owner, *stored);
+    checkedMethods_.insert(stored);
+
+    currentMethod_ = savedMethod;
+    scopes_ = std::move(savedScopes);
+    narrowedScopes_ = std::move(savedNarrowed);
+    lockBoolFacts_ = std::move(savedFacts);
+    provideScopes_ = std::move(savedProvides);
+    loopDepth_ = savedLoop;
+    tryDepth_ = savedTry;
+    arenaDepth_ = savedArena;
+    nextSlot_ = savedSlot;
+    currentClass_ = savedCls;
+    return stored;
+}
+
 TypeID TypeChecker::invokeMethodOnReceiver(const frontend::Expr* callSite,
                                            TypeID receiverType,
                                            std::string_view methodName,
@@ -4511,7 +6151,8 @@ TypeID TypeChecker::invokeMethodOnReceiver(const frontend::Expr* callSite,
                                            const std::vector<frontend::CallArg>& args,
                                            const std::vector<TypeID>& argTypes,
                                            TypeID expectedType,
-                                           core::Span span) {
+                                           core::Span span,
+                                           const std::vector<frontend::TypeRef>* explicitGenericArgs) {
     const auto candidates = collectMethodCandidates(receiverType, methodName, unifier);
     if (candidates.empty()) {
         reportError("Unknown method '" + std::string(methodName) + "' on type '" +
@@ -4521,6 +6162,30 @@ TypeID TypeChecker::invokeMethodOnReceiver(const frontend::Expr* callSite,
 
     std::vector<ResolvedOverload> matched;
     for (const MethodSig* cand : candidates) {
+        if (cand->isGenericInstance) continue;
+        if (cand->decl && !cand->decl->genericParams.empty()) {
+            std::vector<TypeID> gArgs;
+            if (explicitGenericArgs) {
+                if (explicitGenericArgs->size() != cand->decl->genericParams.size()) continue;
+                bool ok = true;
+                for (const auto& tr : *explicitGenericArgs) {
+                    const TypeID t = resolveTypeRef(tr);
+                    if (t == kErrorType) { ok = false; break; }
+                    gArgs.push_back(t);
+                }
+                if (!ok) continue;
+            } else {
+                if (!inferMethodGenericArgs(*cand, argTypes, expectedType, gArgs)) continue;
+            }
+            const TypeID ownerTid = cand->ownerTypeId != kErrorType ? cand->ownerTypeId : receiverType;
+            ClassSymbol* ownerCls = const_cast<ClassSymbol*>(ctx_.findClassByType(ownerTid));
+            if (!ownerCls) continue;
+            const MethodSig* inst = instantiateGenericMethod(*ownerCls, *cand, gArgs, span);
+            if (!inst) continue;
+            if (auto m = matchOverloadArgs(*inst, args, argTypes)) matched.push_back(std::move(*m));
+            continue;
+        }
+        if (explicitGenericArgs) continue;
         if (auto m = matchOverloadArgs(*cand, args, argTypes)) matched.push_back(std::move(*m));
     }
 
@@ -4565,6 +6230,10 @@ TypeID TypeChecker::invokeMethodOnReceiver(const frontend::Expr* callSite,
 
     const ResolvedOverload& chosen = matched.front();
     const MethodSig* method = chosen.method;
+    const TypeID ownerTid = method->ownerTypeId != kErrorType ? method->ownerTypeId : receiverType;
+    checkMemberVisibility(ownerTid,
+                          !method->ownerClass.empty() ? method->ownerClass : ctx_.types.get(receiverType).name,
+                          method->accessModifier, method->name, span);
     if (callSite) {
         ctx_.resolvedCalls[callSite] = method;
         if (chosen.packTrailingVararg) ctx_.varargCallSites[callSite] = true;
@@ -4684,6 +6353,11 @@ TypeID TypeChecker::invokeMethodOnReceiver(const frontend::Expr* callSite,
         if (pIdx < 0 || isDefaultArgPlaceholder(*args[i].value)) continue;
 
         const auto& param = method->params[static_cast<size_t>(pIdx)];
+        if (ctx_.types.get(argTypes[i]).kind == TypeKind::Exceptional &&
+            ctx_.types.get(param.type).kind != TypeKind::Exceptional) {
+            warnIfUncheckedExceptional(*args[i].value, args[i].span);
+            markExceptionalHandled(*args[i].value);
+        }
         const bool isExplicitCopyArg = std::holds_alternative<frontend::CopyExpr>(args[i].value->node);
         const MemoryColor argColor = isExplicitCopyArg ? (param.mode == ParamMode::Safe ? MemoryColor::Safe : MemoryColor::Scoped) : inferExprColor(*args[i].value, argTypes[i]);
         if (checkColorCompatible(param.mode, argColor, argTypes[i], args[i].span)) {
@@ -4764,7 +6438,8 @@ void TypeChecker::applyNarrowingInCurrentScope(std::string_view varName, TypeID 
 
     const TypeID cur = getEffectiveLocalType(*sym);
     const TypeKind curKind = ctx_.types.get(cur).kind;
-    if (curKind == TypeKind::Union || curKind == TypeKind::Nullable) {
+    if (curKind == TypeKind::Union || curKind == TypeKind::Nullable ||
+        ctx_.types.get(targetType).kind == TypeKind::NonNull) {
         narrowedScopes_.back()[varName] = targetType;
     } else {
         narrowedScopes_.back()[varName] = ctx_.types.getOrCreateIntersection(cur, targetType);
@@ -4835,7 +6510,12 @@ std::optional<TypeChecker::NarrowingFact> TypeChecker::extractPositiveNarrowing(
                     const TypeInfo& info = ctx_.types.get(effType);
                     if (info.kind == TypeKind::Nullable && info.inner != kErrorType) {
                         if (bin->op == frontend::TokenKind::EqEq) isNegated = !isNegated;
-                        return NarrowingFact{.varName = id->name, .targetType = info.inner};
+                        return NarrowingFact{.varName = id->name, .targetType = ctx_.types.getOrCreateNonNull(info.inner)};
+                    }
+                    if (info.kind != TypeKind::Nullable && info.kind != TypeKind::NonNull &&
+                        effType != kErrorType && effType != kNullType) {
+                        if (bin->op == frontend::TokenKind::EqEq) isNegated = !isNegated;
+                        return NarrowingFact{.varName = id->name, .targetType = ctx_.types.getOrCreateNonNull(effType)};
                     }
                 }
             }
@@ -4962,9 +6642,99 @@ bool TypeChecker::isAssignableWithHierarchy(TypeID target, TypeID source) const 
         return false;
     }
 
-    if (t.kind == TypeKind::Nullable || t.kind == TypeKind::Exceptional) return isAssignableWithHierarchy(t.inner, source);
+    if (t.kind == TypeKind::Nullable || t.kind == TypeKind::Exceptional) {
+        return source == kNullType || isAssignableWithHierarchy(t.inner, source);
+    }
+    if (t.kind == TypeKind::NonNull) {
+        return s.kind == TypeKind::NonNull && isAssignableWithHierarchy(t.inner, s.inner);
+    }
+    if (s.kind == TypeKind::NonNull) {
+        return isAssignableWithHierarchy(target, s.inner);
+    }
+    if (s.kind == TypeKind::Nullable) {
+        return isAssignableWithHierarchy(target, s.inner);
+    }
+
+    auto isGenericNullabilityCompatible = [&](auto&& selfGen, TypeID tId, TypeID sId) -> bool {
+        auto isNullabilityCompatibleArg = [&](auto&& selfArg, TypeID tArg, TypeID sArg) -> bool {
+            if (tArg == sArg) return true;
+            const TypeInfo& ta = ctx_.types.get(tArg);
+            const TypeInfo& sa = ctx_.types.get(sArg);
+            if (ta.kind == TypeKind::Nullable) {
+                if (sa.kind == TypeKind::Nullable) return selfArg(selfArg, ta.inner, sa.inner);
+                if (sa.kind == TypeKind::NonNull)  return selfArg(selfArg, ta.inner, sa.inner);
+                return selfArg(selfArg, ta.inner, sArg);
+            }
+            if (ta.kind == TypeKind::NonNull) {
+                return sa.kind == TypeKind::NonNull && selfArg(selfArg, ta.inner, sa.inner);
+            }
+            if (sa.kind == TypeKind::Nullable) return selfArg(selfArg, tArg, sa.inner);
+            if (sa.kind == TypeKind::NonNull)  return selfArg(selfArg, tArg, sa.inner);
+            return selfGen(selfGen, tArg, sArg);
+        };
+
+        const ClassSymbol* tCls = findClassByType(tId);
+        const ClassSymbol* sCls = findClassByType(sId);
+        if (!tCls || !sCls || tCls->genericOrigin == kErrorType) return false;
+
+        std::unordered_set<TypeID> visited;
+        auto walkBases = [&](auto&& selfWalk, const ClassSymbol* cand) -> bool {
+            if (!cand || !visited.insert(cand->typeId).second) return false;
+            if (cand->genericOrigin == tCls->genericOrigin &&
+                cand->genericArgTypes.size() == tCls->genericArgTypes.size()) {
+                bool ok = true;
+                for (size_t i = 0; i < tCls->genericArgTypes.size(); ++i) {
+                    if (!isNullabilityCompatibleArg(isNullabilityCompatibleArg,
+                                                    tCls->genericArgTypes[i],
+                                                    cand->genericArgTypes[i])) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) return true;
+            }
+            for (const TypeID bId : cand->bases) {
+                if (selfWalk(selfWalk, findClassByType(bId))) return true;
+            }
+            return false;
+        };
+        return walkBases(walkBases, sCls);
+    };
+
     if (t.kind == TypeKind::Array && s.kind == TypeKind::Array) {
-        return isAssignableWithHierarchy(t.inner, s.inner);
+        if (t.inner == s.inner) return true;
+        auto isNullabilityCompatibleElem = [&](auto&& selfElem, TypeID tEl, TypeID sEl) -> bool {
+            if (tEl == sEl) return true;
+            const TypeInfo& ta = ctx_.types.get(tEl);
+            const TypeInfo& sa = ctx_.types.get(sEl);
+            if (ta.kind == TypeKind::Nullable) {
+                if (sa.kind == TypeKind::Nullable || sa.kind == TypeKind::NonNull) {
+                    return selfElem(selfElem, ta.inner, sa.inner);
+                }
+                return selfElem(selfElem, ta.inner, sEl);
+            }
+            if (ta.kind == TypeKind::NonNull) {
+                return sa.kind == TypeKind::NonNull && selfElem(selfElem, ta.inner, sa.inner);
+            }
+            if (sa.kind == TypeKind::Nullable || sa.kind == TypeKind::NonNull) {
+                return selfElem(selfElem, tEl, sa.inner);
+            }
+            return false;
+        };
+        return isNullabilityCompatibleElem(isNullabilityCompatibleElem, t.inner, s.inner);
+    }
+    if (t.kind == TypeKind::Tuple && s.kind == TypeKind::Tuple) {
+        if (t.elements.size() != s.elements.size()) return false;
+        for (size_t i = 0; i < t.elements.size(); ++i) {
+            if (!isAssignableWithHierarchy(t.elements[i], s.elements[i])) return false;
+        }
+        return true;
+    }
+    if (s.kind == TypeKind::Union) {
+        for (const TypeID se : s.elements) {
+            if (!isAssignableWithHierarchy(target, se)) return false;
+        }
+        return true;
     }
     if (t.kind == TypeKind::Union) {
         for (const TypeID te : t.elements) {
@@ -4976,6 +6746,9 @@ bool TypeChecker::isAssignableWithHierarchy(TypeID target, TypeID source) const 
         if (const ClassSymbol* tmpl = findClassByType(target)) {
             if (satisfiesTemplate(source, *tmpl)) return true;
         }
+    }
+    if (isGenericNullabilityCompatible(isGenericNullabilityCompatible, target, source)) {
+        return true;
     }
     return isSubtypeOf(source, target);
 }
@@ -5080,13 +6853,12 @@ void TypeChecker::checkObviousInfiniteLoop(const frontend::Expr& cond,
     collectExprIdents(cond, condIdents, condHasCall);
     if (condHasCall) return;
 
-    if (const auto* lit = std::get_if<frontend::LiteralExpr>(&cond.node);
-        lit && lit->kind == frontend::TokenKind::KwFalse) {
+    if (evalConstBoolExpr(cond) == false) {
         return;
     }
 
     LoopScanInfo info;
-    scanStmtForLoopExit(body, info);
+    scanStmtForLoopExit(body, info, loopDepth_, 0u);
     if (step) scanExprForMutations(*step, info);
 
     if (info.hasExit || info.hasCall) return;
@@ -5129,9 +6901,9 @@ void TypeChecker::reportWarning(std::string message, core::Span span) {
     ctx_.diagnostics.push_back(SemaDiagnostic{
         .message = std::move(message),
         .span = span,
-        .isWarning = true,
+        .isWarning = !ctx_.props.strictWarnings,
         .contextLabel = std::move(ctxLbl)
     });
 }
 
-} // namespace kinet::sema
+}

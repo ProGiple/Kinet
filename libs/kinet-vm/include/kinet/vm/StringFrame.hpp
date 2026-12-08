@@ -9,11 +9,6 @@
 
 namespace kinet::vm {
 
-// Неизменяемый 24-байтный `string`-фрейм (3 слота стека ВМ).
-// Старшие 2 бита байта 23 кодируют режим:
-//   00 = SSO (до 23 байт в bytes[0..22], длина в младших 6 битах байта 23)
-//   01 = Static (.rodata в ConstantPool, 0 аллокаций, FREE = no-op)
-//   10 = Owned Heap (CoW буфер с atomic refCount перед строковыми байтами)
 struct alignas(8) StringFrame {
     struct alignas(8) RefHeader {
         std::atomic<uint32_t> refCount;
@@ -107,7 +102,7 @@ struct alignas(8) StringFrame {
 
     StringFrame clone() const noexcept {
         if (tag() != kTagOwned) {
-            return *this; // SSO и Static копируются побайтово за 3 регистра без malloc
+            return *this;
         }
         char* ptr = nullptr;
         std::memcpy(&ptr, bytes, sizeof(ptr));
@@ -145,4 +140,4 @@ struct alignas(8) StringFrame {
 
 static_assert(sizeof(StringFrame) == 24, "StringFrame must occupy exactly 3 64-bit VM slots");
 
-} // namespace kinet::vm
+}

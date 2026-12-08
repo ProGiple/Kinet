@@ -22,8 +22,6 @@ struct MethodSig;
 struct ParamSig;
 struct LocalSymbol;
 
-// Преобразование имени класса метки в kebab-case:
-// NotNull -> not-null, NoGc / NoGC -> no-gc, HTTPClient -> http-client
 inline std::string pascalToKebab(std::string_view pascal) {
     std::string out;
     out.reserve(pascal.size() + 4);
@@ -142,13 +140,14 @@ struct MarkProcessorContext {
 
 struct MarkDefinition {
     std::string className{};
+    std::string namespaceName{};
     std::string kebabName{};
     MarkTarget allowedTargets = MarkTarget::Any;
-    bool allowMultiple = false; // *repeatable
-    bool isRuntime = false;     // *runtime
-    int32_t order = 0;          // *order
+    bool allowMultiple = false;
+    bool isRuntime = false;
+    int32_t order = 0;
     std::vector<MarkFieldParam> fields{};
-    std::vector<frontend::Mark> metaMarks{}; // Composition: marks attached to this `mark` declaration
+    std::vector<frontend::Mark> metaMarks{};
     std::function<void(MarkProcessorContext&)> onCompile{};
     std::function<void(MarkProcessorContext&)> onCompileBatch{};
 };
@@ -162,8 +161,18 @@ struct FinishProcessorContext {
 class MarkRegistry {
 public:
     bool registerDefinition(MarkDefinition def) {
-        if (byKebab_.contains(def.kebabName)) {
-            return false;
+        if (auto it = byKebab_.find(def.kebabName); it != byKebab_.end()) {
+            if (it->second.namespaceName == def.namespaceName) {
+                return false;
+            }
+            if (auto pit = processors_.find(def.kebabName); pit != processors_.end() && !def.onCompile) {
+                def.onCompile = pit->second;
+            }
+            if (auto bit = batchProcessors_.find(def.kebabName); bit != batchProcessors_.end() && !def.onCompileBatch) {
+                def.onCompileBatch = bit->second;
+            }
+            it->second = std::move(def);
+            return true;
         }
         if (auto pit = processors_.find(def.kebabName); pit != processors_.end() && !def.onCompile) {
             def.onCompile = pit->second;
@@ -232,4 +241,4 @@ private:
     bool strictUnknownMarks_ = false;
 };
 
-} // namespace kinet::sema
+}

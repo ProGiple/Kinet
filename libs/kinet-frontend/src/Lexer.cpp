@@ -5,7 +5,7 @@
 
 namespace kinet::frontend {
 
-Lexer::Lexer(std::string_view source) noexcept : source_(source) {}
+Lexer::Lexer(std::string_view source, uint16_t fileId) noexcept : source_(source), fileId_(fileId) {}
 
 bool Lexer::isAtEnd() const noexcept {
     return pos_ >= source_.size();
@@ -47,7 +47,8 @@ core::Span Lexer::makeSpan(uint32_t startOffset, uint32_t startLine, uint32_t st
         .offset = startOffset,
         .length = pos_ - startOffset,
         .line = startLine,
-        .column = startCol
+        .column = startCol,
+        .fileId = fileId_
     };
 }
 
@@ -205,6 +206,11 @@ Token Lexer::scanMultilineString() {
 
     bool closed = false;
     while (!isAtEnd()) {
+        if (peek() == '\\') {
+            advance();
+            if (!isAtEnd()) advance();
+            continue;
+        }
         if (peek() == '"' && peekAt(1) == '"' && peekAt(2) == '"') {
             advance();
             advance();
@@ -230,9 +236,10 @@ Token Lexer::scanString() {
     const uint32_t startOff = pos_;
     const uint32_t startLine = line_;
     const uint32_t startCol = col_;
-    advance(); // opening '"'
+    advance();
 
     bool closed = false;
+    uint32_t interpDepth = 0;
     while (!isAtEnd()) {
         const char c = peek();
         if (c == '\\') {
@@ -240,6 +247,44 @@ Token Lexer::scanString() {
             if (!isAtEnd()) {
                 advance();
             }
+            continue;
+        }
+        if (c == '$' && peekAt(1) == '[') {
+            advance();
+            advance();
+            ++interpDepth;
+            continue;
+        }
+        if (interpDepth > 0) {
+            if (c == '[') {
+                ++interpDepth;
+                advance();
+                continue;
+            }
+            if (c == ']') {
+                --interpDepth;
+                advance();
+                continue;
+            }
+            if (c == '"') {
+                advance();
+                while (!isAtEnd()) {
+                    const char ic = peek();
+                    if (ic == '\\') {
+                        advance();
+                        if (!isAtEnd()) advance();
+                        continue;
+                    }
+                    if (ic == '"') {
+                        advance();
+                        break;
+                    }
+                    if (ic == '\n') break;
+                    advance();
+                }
+                continue;
+            }
+            advance();
             continue;
         }
         if (c == '"') {
@@ -286,7 +331,6 @@ Token Lexer::scanNumber() {
         while (!isAtEnd() && (std::isdigit(static_cast<unsigned char>(peek())) != 0 || peek() == '_')) {
             advance();
         }
-        // Не поглощаем '.' в диапазонах `1..10` и `0..<len`
         if (peek() == '.' && std::isdigit(static_cast<unsigned char>(peekAt(1))) != 0) {
             isFloat = true;
             advance();
@@ -294,9 +338,21 @@ Token Lexer::scanNumber() {
                 advance();
             }
         }
+        if ((peek() == 'e' || peek() == 'E')) {
+            const char next = peekAt(1);
+            const bool hasSign = (next == '+' || next == '-') && std::isdigit(static_cast<unsigned char>(peekAt(2))) != 0;
+            const bool hasDigit = std::isdigit(static_cast<unsigned char>(next)) != 0;
+            if (hasSign || hasDigit) {
+                isFloat = true;
+                advance();
+                if (peek() == '+' || peek() == '-') advance();
+                while (!isAtEnd() && (std::isdigit(static_cast<unsigned char>(peek())) != 0 || peek() == '_')) {
+                    advance();
+                }
+            }
+        }
     }
 
-    // Суффиксы: f/F (float), u/U + опциональный l/L, либо l/L
     if (peek() == 'f' || peek() == 'F') {
         isFloat = true;
         advance();
@@ -327,7 +383,6 @@ Token Lexer::scanIdentifierOrKeyword() {
         advance();
     }
 
-    // Склеиваем только встроенные дефисные ключевые слова (`else-if`, `class-manage`, `for-reverse`)
     if (peek() == '-' && isIdentStart(peekAt(1))) {
         uint32_t look = pos_ + 1;
         while (look < source_.size() && isIdentContinue(source_[look])) {
@@ -388,7 +443,6 @@ LexResult Lexer::tokenize() {
             continue;
         }
 
-        // Короткая форма `-arg` (но не `-arg1` и не часть дефисного слова вроде `*positive-arg`)
         const bool prevWasIdent = (pos_ > 0 && isIdentContinue(source_[pos_ - 1]));
         if (!prevWasIdent && c == '-' &&
             peekAt(1) == 'a' && peekAt(2) == 'r' && peekAt(3) == 'g' &&
@@ -417,7 +471,7 @@ LexResult Lexer::tokenize() {
             case ',': kind = TokenKind::Comma; break;
             case ';': kind = TokenKind::Semicolon; break;
             case ':': kind = TokenKind::Colon; break;
-            case '#': kind = TokenKind::Hash; break;
+            case '#': kind = match('!') ? TokenKind::HashBang : TokenKind::Hash; break;
             case '@': kind = TokenKind::At; break;
             case '~': kind = TokenKind::Tilde; break;
             case '^': kind = TokenKind::Caret; break;
@@ -486,4 +540,4 @@ LexResult Lexer::tokenize() {
     return res;
 }
 
-} // namespace kinet::frontend
+}

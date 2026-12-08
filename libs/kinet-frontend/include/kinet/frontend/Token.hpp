@@ -11,23 +11,21 @@ enum class TokenKind : uint16_t {
     Eof = 0,
     Invalid,
 
-    // Литералы и идентификаторы
     Identifier,
     IntLiteral,
     FloatLiteral,
     StringLiteral,
 
-    // Ключевые слова структуры и модулей
     KwNamespace,
     KwImport,
     KwClass,
     KwFrame,
     KwContract,
-    KwLambdaContract, // lambda-contract
+    KwLambdaContract,
     KwTemplate,
     KwEnum,
-    KwMark,           // mark
-    KwMarkProcessor,  // mark-processor
+    KwMark,
+    KwMarkProcessor,
     KwProps,
     KwSealed,
     KwEmbody,
@@ -41,7 +39,6 @@ enum class TokenKind : uint16_t {
     KwExtend,
     KwThis,
 
-    // Модификаторы и память
     KwLock,
     KwLink,
     KwCopy,
@@ -51,8 +48,8 @@ enum class TokenKind : uint16_t {
     KwProvided,
     KwProvide,
     KwArena,
-    KwArgument,       // argument / -arg
-    KwClassManage,    // class-manage
+    KwArgument,
+    KwClassManage,
     KwOverride,
     KwAsync,
     KwWait,
@@ -60,20 +57,19 @@ enum class TokenKind : uint16_t {
     KwDelete,
     KwFun,
 
-    // Поток управления
     KwRequire,
     KwEnsure,
     KwDefer,
     KwWhen,
     KwThat,
     KwIf,
-    KwElseIf,         // else-if
+    KwElseIf,
     KwElse,
     KwAfter,
     KwWhile,
     KwDo,
     KwFor,
-    KwForReverse,     // for-reverse
+    KwForReverse,
     KwIn,
     KwStep,
     KwTry,
@@ -82,7 +78,6 @@ enum class TokenKind : uint16_t {
     KwProceed,
     KwLoop,
 
-    // Выражения и примитивные типы
     KwNew,
     KwTrue,
     KwFalse,
@@ -104,7 +99,6 @@ enum class TokenKind : uint16_t {
     KwSbit,
     KwNone,
 
-    // Разделители и операторы
     LParen,
     RParen,
     LBrace,
@@ -115,24 +109,25 @@ enum class TokenKind : uint16_t {
     Semicolon,
     Colon,
     Dot,
-    DotDot,           // ..
-    DotDotLess,       // ..<
+    DotDot,
+    DotDotLess,
     Hash,
+    HashBang,
     At,
     Question,
-    QuestionQuestion, // ??
+    QuestionQuestion,
     Bang,
     Tilde,
     Caret,
-    LeftArrow,        // <-
-    FatArrow,         // =>
+    LeftArrow,
+    FatArrow,
     Assign,
     Plus,
     Minus,
     Star,
     Slash,
     Percent,
-    Power,            // **
+    Power,
     PlusPlus,
     MinusMinus,
     PlusEq,
@@ -163,4 +158,4 @@ struct Token {
     core::Span span{};
 };
 
-} // namespace kinet::frontend
+}

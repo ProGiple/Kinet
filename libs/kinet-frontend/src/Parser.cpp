@@ -47,7 +47,7 @@ bool isTypeDeclKeyword(TokenKind kind) noexcept {
            kind == TokenKind::KwProps;
 }
 
-} // namespace
+}
 
 Parser::Parser(const std::vector<Token>& tokens, std::string_view source) noexcept
     : tokens_(tokens), source_(source) {}
@@ -104,7 +104,8 @@ core::Span Parser::mergeSpan(core::Span from, core::Span to) noexcept {
         .offset = from.offset,
         .length = length,
         .line = from.line,
-        .column = from.column
+        .column = from.column,
+        .fileId = from.fileId
     };
 }
 
@@ -186,8 +187,6 @@ bool Parser::isParamStart() const noexcept {
     }
 }
 
-// Разводит `obj?member` (слитный доступ без `:` сразу следом) и тернарник `cond ? a : b`
-
 bool Parser::isLambdaAtParen() const noexcept {
     uint32_t off = 0;
     if (peekAt(0).kind == TokenKind::Identifier &&
@@ -197,7 +196,7 @@ bool Parser::isLambdaAtParen() const noexcept {
     } else if (peekAt(0).kind != TokenKind::LBracket) {
         return false;
     }
-    ++off; // past '['
+    ++off;
     while (peekAt(off).kind != TokenKind::Eof && peekAt(off).kind != TokenKind::RBracket) {
         if (peekAt(off).kind != TokenKind::Identifier && peekAt(off).kind != TokenKind::Comma) {
             return false;
@@ -251,8 +250,6 @@ bool Parser::isNullSafeMemberAtCurrent() const noexcept {
            isAdjacent(q, next) &&
            peekAt(2).kind != TokenKind::Colon;
 }
-
-// ==================== Декларации ====================
 
 Program Parser::parseProgram() {
     Program program;
@@ -317,7 +314,7 @@ void Parser::parseNamespace(Program& program) {
                 std::optional<std::string_view> argName;
                 if (check(TokenKind::Identifier) && peekNext().kind == TokenKind::Colon) {
                     argName = advance().lexeme;
-                    advance(); // ':'
+                    advance();
                     seenNamed = true;
                 } else if (seenNamed) {
                     reportError("Positional argument cannot follow a named argument", peek().span);
@@ -408,10 +405,20 @@ ImportDecl Parser::parseImport() {
 
     if (match(TokenKind::Star)) {
         decl.isWildcard = true;
+        if (match(TokenKind::Dot)) {
+            if (expect(TokenKind::Star, "Expected '*' after '.*' in recursive import")) {
+                decl.isRecursiveWildcard = true;
+            }
+        }
     } else {
         while (true) {
             if (match(TokenKind::Star)) {
                 decl.isWildcard = true;
+                if (match(TokenKind::Dot)) {
+                    if (expect(TokenKind::Star, "Expected '*' after '.*' in recursive import")) {
+                        decl.isRecursiveWildcard = true;
+                    }
+                }
                 break;
             }
             if (!expect(TokenKind::Identifier, "Expected import path segment")) {
@@ -424,10 +431,14 @@ ImportDecl Parser::parseImport() {
             }
         }
 
-        if (!decl.isWildcard && match(TokenKind::Hash)) {
-            if (expect(TokenKind::Identifier, "Expected symbol name after '#'")) {
+        if (!decl.isWildcard && match(TokenKind::HashBang)) {
+            if (expect(TokenKind::Identifier, "Expected symbol name after '#!'")) {
                 decl.symbol = previous().lexeme;
             }
+        } else if (!decl.isWildcard && check(TokenKind::Hash)) {
+            reportError("Expected '#!' before structure name in import declaration", peek().span);
+            advance();
+            if (check(TokenKind::Identifier) || check(TokenKind::Star)) advance();
         }
     }
 
@@ -587,6 +598,10 @@ DeclPtr Parser::parseClassDecl(std::vector<Mark> marks,
         }
     }
 
+    if (cls.isFrame && cls.frameBase && match(TokenKind::Semicolon)) {
+        return makeDecl(startSpan, std::move(cls));
+    }
+
     if (!expect(TokenKind::LBrace, "Expected '{' to start type body")) {
         return nullptr;
     }
@@ -608,7 +623,7 @@ DeclPtr Parser::parseClassDecl(std::vector<Mark> marks,
                 cls.isSharedPhase = true;
                 advance();
             }
-            advance(); // 'phase'
+            advance();
             do {
                 if (expect(TokenKind::Identifier, "Expected phase name")) {
                     cls.phases.push_back(previous().lexeme);
@@ -626,7 +641,7 @@ DeclPtr Parser::parseClassDecl(std::vector<Mark> marks,
         }
 
         if (cls.isProps && check(TokenKind::Identifier) && peek().lexeme == "prop") {
-            advance(); // 'prop'
+            advance();
             MethodDecl propM = parseMethodDecl(
                 std::move(memberMarks), {},
                 false, false, false, false, false, false, {});
@@ -660,8 +675,8 @@ DeclPtr Parser::parseClassDecl(std::vector<Mark> marks,
 
             if (check(TokenKind::Identifier) && peek().lexeme == "extern" &&
                 peekNext().kind == TokenKind::StringLiteral) {
-                advance(); // 'extern'
-                advance(); // ABI e.g. "C"
+                advance();
+                advance();
                 isExtern = true;
                 if (check(TokenKind::StringLiteral)) {
                     std::string_view raw = advance().lexeme;
@@ -675,7 +690,7 @@ DeclPtr Parser::parseClassDecl(std::vector<Mark> marks,
                 peekNext().kind == TokenKind::Identifier &&
                 peekAt(2).kind != TokenKind::Comma && peekAt(2).kind != TokenKind::Semicolon &&
                 peekAt(2).kind != TokenKind::LBrace && peekAt(2).kind != TokenKind::LParen) {
-                advance(); // 'phase'
+                advance();
                 do {
                     if (expect(TokenKind::Identifier, "Expected phase name")) {
                         requiredPhases.push_back(previous().lexeme);
@@ -688,7 +703,7 @@ DeclPtr Parser::parseClassDecl(std::vector<Mark> marks,
                 const TokenKind after = peekAfterHyphenatedWord();
                 if (after != TokenKind::LBrace && after != TokenKind::LParen &&
                     after != TokenKind::Caret && after != TokenKind::Semicolon &&
-                    after != TokenKind::Dot) {
+                    after != TokenKind::Dot && after != TokenKind::Colon) {
                     memberAccess = parseHyphenatedWord();
                     continue;
                 }
@@ -700,7 +715,8 @@ DeclPtr Parser::parseClassDecl(std::vector<Mark> marks,
             cls.fields.push_back(parseFieldDecl(
                 std::move(memberMarks), memberAccess, memberColor, isClassManage, isMemberLock, isEmbody, isChain));
         } else if (check(TokenKind::Identifier) || check(TokenKind::KwConstructor) ||
-                   check(TokenKind::KwDestructor) || check(TokenKind::KwBit) || check(TokenKind::KwSbit)) {
+                   check(TokenKind::KwDestructor) || check(TokenKind::KwBit) || check(TokenKind::KwSbit) ||
+                   check(TokenKind::KwOperator) || peekNext().kind == TokenKind::Colon) {
             MethodDecl md = parseMethodDecl(
                 std::move(memberMarks), memberAccess,
                 isClassManage, isMemberLock, isOverride, isEmbody,
@@ -805,13 +821,59 @@ MethodDecl Parser::parseMethodDecl(std::vector<Mark> marks,
     } else if (match(TokenKind::KwDestructor)) {
         method.isDestructor = true;
         method.name = "destructor";
+    } else if (match(TokenKind::KwOperator)) {
+        if (match(TokenKind::Plus))         method.name = "$op_add";
+        else if (match(TokenKind::Minus))   method.name = "$op_sub";
+        else if (match(TokenKind::Star))    method.name = "$op_mul";
+        else if (match(TokenKind::Slash))   method.name = "$op_div";
+        else if (match(TokenKind::Percent)) method.name = "$op_mod";
+        else if (match(TokenKind::EqEq))    method.name = "$op_eq";
+        else if (match(TokenKind::BangEq))  method.name = "$op_ne";
+        else if (match(TokenKind::Less))    method.name = "$op_lt";
+        else if (match(TokenKind::Greater)) method.name = "$op_gt";
+        else if (match(TokenKind::LBracket)) {
+            expect(TokenKind::RBracket, "Expected ']' after 'operator['");
+            method.name = "$op_index";
+        } else if (match(TokenKind::Identifier) && previous().lexeme == "CAST") {
+            method.name = "$op_cast";
+        } else {
+            reportError("Unsupported operator in 'operator' declaration", peek().span);
+        }
     } else {
         if (isOverride && check(TokenKind::Identifier) && peekNext().kind == TokenKind::Dot) {
             method.overrideQualifier = advance().lexeme;
-            advance(); // '.'
+            advance();
         }
-        if (match(TokenKind::KwBit) || match(TokenKind::KwSbit) || expect(TokenKind::Identifier, "Expected method name")) {
+        if (!isAtEnd() && peekNext().kind == TokenKind::Colon) {
+            const Token targetTok = advance();
+            advance();
+            TypeRef extT;
+            extT.name = targetTok.lexeme;
+            extT.span = targetTok.span;
+            method.extensionTargetType = std::move(extT);
+            if (expect(TokenKind::Identifier, "Expected extension method name after ':'")) {
+                method.name = previous().lexeme;
+            }
+        } else if (match(TokenKind::KwBit) || match(TokenKind::KwSbit) || expect(TokenKind::Identifier, "Expected method name")) {
             method.name = previous().lexeme;
+        }
+    }
+
+    if (match(TokenKind::Less)) {
+        do {
+            const core::Span gpStart = peek().span;
+            std::vector<Mark> gpMarks = parseMarks();
+            if (!expect(TokenKind::Identifier, "Expected generic parameter name")) {
+                return method;
+            }
+            method.genericParams.push_back(GenericParam{
+                .span = mergeSpan(gpStart, previous().span),
+                .marks = std::move(gpMarks),
+                .name = previous().lexeme
+            });
+        } while (match(TokenKind::Comma));
+        if (!expect(TokenKind::Greater, "Expected '>' after generic parameters")) {
+            return method;
         }
     }
 
@@ -822,8 +884,6 @@ MethodDecl Parser::parseMethodDecl(std::vector<Mark> marks,
             reportError("Expected integer or string unifier after '^'", peek().span);
         }
     }
-
-
 
     if (match(TokenKind::LParen)) {
         if (!check(TokenKind::RParen)) {
@@ -844,7 +904,7 @@ MethodDecl Parser::parseMethodDecl(std::vector<Mark> marks,
 
     const core::Span bodyStart = previous().span;
     BlockStmt block;
-    uint8_t stage = 0; // 0 = argument, 1 = constraints, 2 = require, 3 = body
+    uint8_t stage = 0;
 
     while (!check(TokenKind::RBrace) && !isAtEnd()) {
         const uint32_t before = current_;
@@ -1087,8 +1147,6 @@ TypeRef Parser::parseTypeRef(bool allowUnion) {
     return uni;
 }
 
-// ==================== Инструкции ====================
-
 StmtPtr Parser::parseBlock() {
     if (!expect(TokenKind::LBrace, "Expected '{' to start block")) {
         return nullptr;
@@ -1168,6 +1226,19 @@ StmtPtr Parser::parseStatement(std::vector<Mark> leadingMarks) {
     }
 
     const core::Span exprSpan = expr->span;
+    if (auto* bin = std::get_if<BinaryExpr>(&expr->node);
+        bin && bin->op == TokenKind::Assign && match(TokenKind::Comma)) {
+        std::vector<ExprPtr> elems;
+        elems.push_back(std::move(bin->right));
+        do {
+            ExprPtr nextEl = parseExpression(Precedence::None);
+            if (!nextEl) return nullptr;
+            elems.push_back(std::move(nextEl));
+        } while (match(TokenKind::Comma));
+        const core::Span tupSpan = mergeSpan(elems.front()->span, elems.back()->span);
+        bin->right = makeExpr(tupSpan, TupleExpr{.elements = std::move(elems)});
+        expr->span = mergeSpan(exprSpan, bin->right->span);
+    }
     if (endsWithBlockExpr(*expr)) {
         (void)match(TokenKind::Semicolon);
     } else if (const auto* bin = std::get_if<BinaryExpr>(&expr->node);
@@ -1206,11 +1277,37 @@ StmtPtr Parser::parseVarDecl(bool expectSemicolon) {
     }
 
     if (match(TokenKind::Colon)) {
-        decl.type = parseTypeRef();
+        TypeRef firstType = parseTypeRef();
+        if (expectSemicolon && match(TokenKind::Comma)) {
+            TypeRef tupType;
+            tupType.isTuple = true;
+            tupType.span = firstType.span;
+            tupType.typeArgs.push_back(std::move(firstType));
+            do {
+                tupType.typeArgs.push_back(parseTypeRef());
+            } while (match(TokenKind::Comma));
+            tupType.span = mergeSpan(tupType.span, tupType.typeArgs.back().span);
+            decl.type = std::move(tupType);
+        } else {
+            decl.type = std::move(firstType);
+        }
     }
 
     if (match(TokenKind::Assign)) {
-        decl.initializer = parseExpression(Precedence::None);
+        ExprPtr firstInit = parseExpression(Precedence::None);
+        if (expectSemicolon && firstInit && match(TokenKind::Comma)) {
+            std::vector<ExprPtr> elems;
+            elems.push_back(std::move(firstInit));
+            do {
+                ExprPtr nextEl = parseExpression(Precedence::None);
+                if (!nextEl) return nullptr;
+                elems.push_back(std::move(nextEl));
+            } while (match(TokenKind::Comma));
+            const core::Span tupSpan = mergeSpan(elems.front()->span, elems.back()->span);
+            decl.initializer = makeExpr(tupSpan, TupleExpr{.elements = std::move(elems)});
+        } else {
+            decl.initializer = std::move(firstInit);
+        }
     }
 
     if (expectSemicolon) {
@@ -1227,7 +1324,10 @@ StmtPtr Parser::parseVarDecl(bool expectSemicolon) {
 StmtPtr Parser::parseIfStmt() {
     const core::Span startSpan = advance().span;
 
+    const bool prevDisallow = disallowBraceInit_;
+    disallowBraceInit_ = true;
     ExprPtr cond = parseExpression(Precedence::None);
+    disallowBraceInit_ = prevDisallow;
     if (!cond) return nullptr;
     StmtPtr body = parseBlock();
     if (!body) return nullptr;
@@ -1241,7 +1341,10 @@ StmtPtr Parser::parseIfStmt() {
 
     while (match(TokenKind::KwElseIf)) {
         const core::Span branchStart = previous().span;
+        const bool prevElifDisallow = disallowBraceInit_;
+        disallowBraceInit_ = true;
         ExprPtr elifCond = parseExpression(Precedence::None);
+        disallowBraceInit_ = prevElifDisallow;
         if (!elifCond) return nullptr;
         StmtPtr elifBody = parseBlock();
         if (!elifBody) return nullptr;
@@ -1289,7 +1392,7 @@ StmtPtr Parser::parseWhileStmt() {
 }
 
 StmtPtr Parser::parseDoWhileStmt() {
-    const core::Span startSpan = advance().span; // KwDo
+    const core::Span startSpan = advance().span;
 
     DoWhileStmt stmt;
     stmt.body = parseBlock();
@@ -1318,7 +1421,6 @@ StmtPtr Parser::parseDoWhileStmt() {
 StmtPtr Parser::parseForStmt(bool isReverse) {
     const core::Span startSpan = advance().span;
 
-    // `for el in ...` или `for-reverse el in ...`
     if (isReverse || (check(TokenKind::Identifier) && peekNext().kind == TokenKind::KwIn)) {
         ForInStmt stmt;
         stmt.isReverse = isReverse;
@@ -1360,7 +1462,6 @@ StmtPtr Parser::parseForStmt(bool isReverse) {
         return makeStmt(mergeSpan(startSpan, previous().span), std::move(stmt));
     }
 
-    // Итеративный C-подобный `for init, cond [, step] { ... }`
     ForCStmt stmt;
     if (isVarDeclModifier(peek().kind) ||
         (check(TokenKind::Identifier) && peekNext().kind == TokenKind::Colon)) {
@@ -1399,7 +1500,7 @@ StmtPtr Parser::parseForStmt(bool isReverse) {
 }
 
 StmtPtr Parser::parseTryStmt() {
-    const core::Span startSpan = advance().span; // KwTry
+    const core::Span startSpan = advance().span;
     TryStmt stmt;
 
     if (match(TokenKind::Identifier)) {
@@ -1500,7 +1601,7 @@ StmtPtr Parser::parseEnsureStmt() {
 }
 
 StmtPtr Parser::parseDeferStmt() {
-    const core::Span startSpan = advance().span; // KwDefer
+    const core::Span startSpan = advance().span;
     DeferStmt stmt;
 
     if (check(TokenKind::KwReturn)) {
@@ -1528,7 +1629,7 @@ StmtPtr Parser::parseDeferStmt() {
 }
 
 StmtPtr Parser::parseThatStmt() {
-    const core::Span startSpan = advance().span; // KwThat
+    const core::Span startSpan = advance().span;
     ExprPtr val = parseExpression(Precedence::None);
     if (!val) return nullptr;
     expect(TokenKind::Semicolon, "Expected ';' after 'that' expression");
@@ -1600,7 +1701,7 @@ std::vector<WhenBranch> Parser::parseWhenBranches() {
 }
 
 StmtPtr Parser::parseWhenStmt() {
-    const core::Span startSpan = advance().span; // KwWhen
+    const core::Span startSpan = advance().span;
     ExprPtr subject = parseExpression(Precedence::None);
     if (!subject) return nullptr;
     std::vector<WhenBranch> branches = parseWhenBranches();
@@ -1611,9 +1712,8 @@ StmtPtr Parser::parseWhenStmt() {
     });
 }
 
-
 StmtPtr Parser::parseConstructStmt() {
-    const core::Span startSpan = advance().span; // KwConstruct
+    const core::Span startSpan = advance().span;
     ConstructStmt stmt;
     if (expect(TokenKind::Identifier, "Expected base class name after 'construct'")) {
         stmt.baseName = previous().lexeme;
@@ -1648,7 +1748,7 @@ StmtPtr Parser::parseConstructStmt() {
 }
 
 StmtPtr Parser::parseArenaStmt() {
-    const core::Span startSpan = advance().span; // KwArena
+    const core::Span startSpan = advance().span;
     ExprPtr sizeExpr = parseExpression(Precedence::None);
     if (!sizeExpr) return nullptr;
     StmtPtr body = parseBlock();
@@ -1660,7 +1760,7 @@ StmtPtr Parser::parseArenaStmt() {
 }
 
 StmtPtr Parser::parseProvideStmt() {
-    const core::Span startSpan = advance().span; // KwProvide
+    const core::Span startSpan = advance().span;
     ProvideStmt stmt;
     do {
         const core::Span eStart = peek().span;
@@ -1722,7 +1822,7 @@ ExprPtr Parser::parseLambdaExpr(core::Span openParenSpan) {
 
         if (check(TokenKind::Identifier) && peekNext().kind == TokenKind::Colon) {
             lm.name = advance().lexeme;
-            advance(); // ':'
+            advance();
         }
 
         if (!expect(TokenKind::LBracket, "Expected '[' for lambda parameter list")) return nullptr;
@@ -1751,7 +1851,7 @@ ExprPtr Parser::parseLambdaExpr(core::Span openParenSpan) {
 }
 
 ExprPtr Parser::parseWhenExpr() {
-    const core::Span startSpan = previous().span; // KwWhen already consumed
+    const core::Span startSpan = previous().span;
     ExprPtr subject = parseExpression(Precedence::None);
     if (!subject) return nullptr;
     std::vector<WhenBranch> branches = parseWhenBranches();
@@ -1779,9 +1879,6 @@ ExprPtr Parser::parseStringWithInterpolation(const Token& strTok) {
 
     auto pushRawChunk = [&](size_t start, size_t len) {
         if (len == 0 && !parts.empty()) return;
-        // LiteralExpr expects either quoted or unquoted? unescapeStringLexeme strips quotes only if starts/ends with '"'
-        // To avoid stripping if chunk starts/ends with '"', pass the raw slice when no interpolation;
-        // for chunks we check if len==0 -> empty string `""`
         std::string_view sv = (len == 0) ? std::string_view("\"\"") : inner.substr(start, len);
         parts.push_back(makeExpr(strTok.span, LiteralExpr{.kind = TokenKind::StringLiteral, .value = sv}));
     };
@@ -1798,7 +1895,6 @@ ExprPtr Parser::parseStringWithInterpolation(const Token& strTok) {
             pushRawChunk(0, 0);
         }
 
-        // Find matching ']' (skipping string literals so `]` inside quotes doesn't terminate interpolation)
         size_t exprStart = interp + 2;
         int depth = 1;
         size_t i = exprStart;
@@ -1827,7 +1923,6 @@ ExprPtr Parser::parseStringWithInterpolation(const Token& strTok) {
             break;
         }
 
-        // Slice directly from source_ so all token string_views remain valid!
         const size_t srcOffset = strTok.span.offset + delimLen + exprStart;
         const size_t exprLen = i - exprStart;
         if (srcOffset + exprLen <= source_.size()) {
@@ -1837,7 +1932,23 @@ ExprPtr Parser::parseStringWithInterpolation(const Token& strTok) {
             if (!lr.errors.empty()) {
                 reportError("Lex error in string interpolation: " + lr.errors.front().message, strTok.span);
             } else {
-                Parser subParser(lr.tokens, exprSrc);
+                uint32_t baseLine = strTok.span.line;
+                uint32_t baseCol = strTok.span.column;
+                for (size_t s = strTok.span.offset; s < srcOffset && s < source_.size(); ++s) {
+                    if (source_[s] == '\n') {
+                        ++baseLine;
+                        baseCol = 1;
+                    } else {
+                        ++baseCol;
+                    }
+                }
+                auto subTokens = lr.tokens;
+                for (auto& tk : subTokens) {
+                    tk.span.offset += static_cast<uint32_t>(srcOffset);
+                    if (tk.span.line == 1) tk.span.column += baseCol - 1;
+                    tk.span.line += baseLine - 1;
+                }
+                Parser subParser(subTokens, source_);
                 if (ExprPtr subExpr = subParser.parseExpression(Precedence::None)) {
                     parts.push_back(std::move(subExpr));
                 }
@@ -1862,9 +1973,6 @@ ExprPtr Parser::parseStringWithInterpolation(const Token& strTok) {
     }
     return acc;
 }
-
-
-// ==================== Выражения (Pratt) ====================
 
 Precedence Parser::infixPrecedence(TokenKind kind) noexcept {
     switch (kind) {
@@ -2046,7 +2154,6 @@ ExprPtr Parser::parsePrefix() {
         return nullptr;
     }
 
-    // Циклы как выражения (`flag: bool = for i in 1..5 { ... }`)
     if (check(TokenKind::KwWhile) || check(TokenKind::KwDo) ||
         check(TokenKind::KwFor) || check(TokenKind::KwForReverse)) {
         StmtPtr loop = nullptr;
@@ -2090,8 +2197,12 @@ ExprPtr Parser::parsePrefix() {
         case TokenKind::KwCopy: {
             ExprPtr operand = parseExpression(Precedence::Unary);
             if (!operand) return nullptr;
-            const core::Span span = mergeSpan(tok.span, operand->span);
-            return makeExpr(span, CopyExpr{.operand = std::move(operand)});
+            std::vector<CallArg> fieldInits;
+            if (!disallowBraceInit_ && check(TokenKind::LBrace)) {
+                fieldInits = parseFieldInitBlock();
+            }
+            const core::Span span = mergeSpan(tok.span, previous().span);
+            return makeExpr(span, CopyExpr{.operand = std::move(operand), .fieldInits = std::move(fieldInits)});
         }
 
         case TokenKind::KwWait: {
@@ -2108,11 +2219,30 @@ ExprPtr Parser::parsePrefix() {
             return makeExpr(span, FunExpr{.target = std::move(target)});
         }
 
+        case TokenKind::KwAs: {
+            TypeRef target = parseTypeRef(false);
+            std::optional<std::string_view> binding;
+            if (check(TokenKind::Identifier) && peek().lexeme != "if") {
+                binding = advance().lexeme;
+            }
+            const core::Span endSpan = binding ? previous().span : target.span;
+            return makeExpr(mergeSpan(tok.span, endSpan), CastExpr{
+                .expr = nullptr,
+                .targetType = std::move(target),
+                .binding = binding
+            });
+        }
+
         case TokenKind::LBracket:
             return parseArrayLiteral();
 
         case TokenKind::KwNew: {
             TypeRef type = parseTypeRef();
+            ExprPtr arraySize;
+            if (match(TokenKind::LBracket)) {
+                arraySize = parseExpression(Precedence::None);
+                expect(TokenKind::RBracket, "Expected ']' after array size expression");
+            }
             std::optional<std::string_view> unifier;
             if (match(TokenKind::Caret)) {
                 if (match(TokenKind::IntLiteral) || match(TokenKind::StringLiteral)) {
@@ -2121,9 +2251,15 @@ ExprPtr Parser::parsePrefix() {
                     reportError("Expected constructor unifier after '^'", peek().span);
                 }
             }
+            std::vector<CallArg> fieldInits;
+            if (!arraySize && !disallowBraceInit_ && check(TokenKind::LBrace)) {
+                fieldInits = parseFieldInitBlock();
+            }
             return makeExpr(mergeSpan(tok.span, previous().span), NewExpr{
                 .type = std::move(type),
-                .unifier = unifier
+                .unifier = unifier,
+                .arraySize = std::move(arraySize),
+                .fieldInits = std::move(fieldInits)
             });
         }
 
@@ -2133,6 +2269,19 @@ ExprPtr Parser::parsePrefix() {
             }
             ExprPtr inner = parseExpression(Precedence::None);
             if (!inner) return nullptr;
+            if (match(TokenKind::Comma)) {
+                std::vector<ExprPtr> elems;
+                elems.push_back(std::move(inner));
+                do {
+                    ExprPtr nextEl = parseExpression(Precedence::None);
+                    if (!nextEl) return nullptr;
+                    elems.push_back(std::move(nextEl));
+                } while (match(TokenKind::Comma));
+                if (!expect(TokenKind::RParen, "Expected ')' after tuple elements")) return nullptr;
+                return makeExpr(mergeSpan(tok.span, previous().span), TupleExpr{
+                    .elements = std::move(elems)
+                });
+            }
             if (!expect(TokenKind::RParen, "Expected ')' after expression")) return nullptr;
             return makeExpr(mergeSpan(tok.span, previous().span), GroupingExpr{
                 .inner = std::move(inner)
@@ -2161,7 +2310,7 @@ ExprPtr Parser::parsePrefix() {
 
 ExprPtr Parser::parseInfix(ExprPtr left, Precedence prec) {
     if (check(TokenKind::Question) && !isNullSafeMemberAtCurrent()) {
-        advance(); // '?'
+        advance();
         ExprPtr thenExpr = parseExpression(Precedence::None);
         if (!thenExpr) return nullptr;
         if (!expect(TokenKind::Colon, "Expected ':' in ternary expression")) return nullptr;
@@ -2179,7 +2328,6 @@ ExprPtr Parser::parseInfix(ExprPtr left, Precedence prec) {
     switch (op.kind) {
         case TokenKind::LParen: {
             reportError("Method calls cannot use '()'; pass arguments via '<-' or omit '()' for zero-argument calls", op.span);
-            // Потребляем аргументы до ')' для восстановления разбора
             int depth = 1;
             while (!isAtEnd() && depth > 0) {
                 if (check(TokenKind::LParen))      ++depth;
@@ -2237,6 +2385,54 @@ ExprPtr Parser::parseInfix(ExprPtr left, Precedence prec) {
                 .isPostfix = true
             });
         }
+        case TokenKind::Less: {
+            if (std::holds_alternative<IdentExpr>(left->node) ||
+                std::holds_alternative<MemberExpr>(left->node) ||
+                std::holds_alternative<UnifierExpr>(left->node)) {
+                const uint32_t savedPos = current_;
+                const bool savedPendingGreater = pendingGreater_;
+                const size_t savedDiags = errors_.size();
+                std::vector<TypeRef> gArgs;
+                bool ok = true;
+                do {
+                    gArgs.push_back(parseTypeRef(true));
+                    if (errors_.size() != savedDiags) { ok = false; break; }
+                } while (match(TokenKind::Comma));
+                if (ok && match(TokenKind::Greater) && errors_.size() == savedDiags) {
+                    const TokenKind after = peek().kind;
+                    if (after == TokenKind::LeftArrow || after == TokenKind::Semicolon ||
+                        after == TokenKind::Dot || after == TokenKind::Comma ||
+                        after == TokenKind::RParen || after == TokenKind::RBracket ||
+                        after == TokenKind::RBrace || after == TokenKind::Assign ||
+                        after == TokenKind::Caret) {
+                        const core::Span endSpan = previous().span;
+                        if (match(TokenKind::LeftArrow)) {
+                            ExprPtr callExpr = parseFlowCall(std::move(left));
+                            if (callExpr) {
+                                if (auto* ce = std::get_if<CallExpr>(&callExpr->node)) {
+                                    ce->genericArgs = std::move(gArgs);
+                                } else if (auto* wrap = std::get_if<ExceptionalWrapExpr>(&callExpr->node)) {
+                                    if (auto* innerCe = std::get_if<CallExpr>(&wrap->inner->node)) {
+                                        innerCe->genericArgs = std::move(gArgs);
+                                    }
+                                }
+                            }
+                            return callExpr;
+                        }
+                        return makeExpr(mergeSpan(left->span, endSpan), CallExpr{
+                            .callee = std::move(left),
+                            .genericArgs = std::move(gArgs),
+                            .args = {},
+                            .isFlowCall = false
+                        });
+                    }
+                }
+                current_ = savedPos;
+                pendingGreater_ = savedPendingGreater;
+                errors_.resize(savedDiags);
+            }
+            break;
+        }
         default:
             break;
     }
@@ -2266,7 +2462,7 @@ ExprPtr Parser::parseFlowCall(ExprPtr callee) {
 
         if (check(TokenKind::Identifier) && peekNext().kind == TokenKind::Colon) {
             argName = advance().lexeme;
-            advance(); // ':'
+            advance();
             seenNamed = true;
         } else if (seenNamed) {
             reportError("Positional argument cannot follow a named argument", peek().span);
@@ -2337,7 +2533,7 @@ ExprPtr Parser::parseCascade(ExprPtr target) {
 
                     if (check(TokenKind::Identifier) && peekNext().kind == TokenKind::Colon) {
                         argName = advance().lexeme;
-                        advance(); // ':'
+                        advance();
                         seenNamed = true;
                     } else if (seenNamed) {
                         reportError("Positional argument cannot follow a named argument", peek().span);
@@ -2394,7 +2590,7 @@ ExprPtr Parser::parseMember(ExprPtr object, bool isNullSafe) {
 }
 
 ExprPtr Parser::parseArrayLiteral() {
-    const core::Span startSpan = previous().span; // '['
+    const core::Span startSpan = previous().span;
     std::vector<ExprPtr> elements;
 
     if (!check(TokenKind::RBracket)) {
@@ -2411,6 +2607,32 @@ ExprPtr Parser::parseArrayLiteral() {
     });
 }
 
+std::vector<CallArg> Parser::parseFieldInitBlock() {
+    std::vector<CallArg> inits;
+    if (!expect(TokenKind::LBrace, "Expected '{' to start field initializer block")) return inits;
+    while (!check(TokenKind::RBrace) && !isAtEnd()) {
+        const Token& fieldTok = peek();
+        if (!expect(TokenKind::Identifier, "Expected field name in initializer block")) break;
+        if (!expect(TokenKind::Assign, "Expected '=' after field name in initializer block")) break;
+        ExprPtr val = parseExpression(Precedence::None);
+        if (!val) break;
+        const core::Span sp = mergeSpan(fieldTok.span, val->span);
+        CallArg arg;
+        arg.span = sp;
+        arg.name = fieldTok.lexeme;
+        arg.value = std::move(val);
+        inits.push_back(std::move(arg));
+        if (!match(TokenKind::Comma) && !match(TokenKind::Semicolon)) {
+            if (!check(TokenKind::RBrace)) {
+                reportError("Expected ',' or '}' after field initializer", peek().span);
+                break;
+            }
+        }
+    }
+    expect(TokenKind::RBrace, "Expected '}' after field initializer block");
+    return inits;
+}
+
 ExprPtr Parser::parseBuiltinOp(const Token& nameTok) {
     expect(TokenKind::LParen, "Expected '(' after built-in operator");
     std::string_view target;
@@ -2421,7 +2643,6 @@ ExprPtr Parser::parseBuiltinOp(const Token& nameTok) {
             target = tr.name;
             targetType = std::move(tr);
         } else {
-            // `wordOf(lock)` принимает ключевые слова, `nameOf(x)` — имена типов/символов
             target = advance().lexeme;
         }
     } else {
@@ -2435,4 +2656,4 @@ ExprPtr Parser::parseBuiltinOp(const Token& nameTok) {
     });
 }
 
-} // namespace kinet::frontend
+}

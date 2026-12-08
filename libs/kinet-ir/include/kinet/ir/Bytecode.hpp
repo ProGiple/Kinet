@@ -17,14 +17,12 @@ namespace kinet::ir {
 
 inline constexpr uint8_t kStringSlots = 3;
 
-// NewArr C-operand layout: [isOwned:1][isStringElem:1][isRefElem:1][isArena:1][elemSlots:4]
 inline constexpr uint8_t kArrFlagArena  = 0x10u;
 inline constexpr uint8_t kArrFlagRef    = 0x20u;
 inline constexpr uint8_t kArrFlagString = 0x40u;
 inline constexpr uint8_t kArrFlagOwned  = 0x80u;
 inline constexpr uint8_t kArrSlotsMask  = 0x0Fu;
 
-// 32-bit instruction encoding: [Op:8][A:8][B:8][C:8] / [Op:8][A:8][Bx:16] / [Op:8][A:8][sBx:16]
 enum class OpCode : uint8_t {
     Nop = 0,
 
@@ -121,38 +119,36 @@ enum class OpCode : uint8_t {
     CallVirtual,
     CloneObj,
 
-    // Stage 5C.1 opcodes
     ArenaEnter,
     ArenaExit,
     NewObjArena,
     PromoteArenaObj,
     GcCollect,
 
-    // Stage 5C.2 opcodes
     Throw,
     Rethrow,
     TrapExceptional,
 
-    // Stage 5C.3 opcodes
     GetBits,
     SetBits,
 
-    // Stage 5C.4 opcodes
     PhaseGet,
     PhaseSet,
     PhaseCas,
 
-    // Stage 6.3a opcodes
     CallDyn,
 
-    // Stage 6.3b opcodes
     CallExtern,
+
+    AddI64Imm,
+    SubI64Imm,
+    CmpLtI64Imm,
+    CmpLeI64Imm,
 
     Count
 };
 
 enum class HostFuncId : uint16_t {
-    // Common CompileTarget
     TargetKind = 1,
     TargetGetName = 2,
     TargetMarkCount = 3,
@@ -161,7 +157,6 @@ enum class HostFuncId : uint16_t {
     TargetReportWarning = 6,
     TargetHasMark = 7,
 
-    // Runtime `as` type checks for CompileTarget hierarchy
     TargetIsClass = 10,
     TargetIsField = 11,
     TargetIsMethod = 12,
@@ -174,7 +169,6 @@ enum class HostFuncId : uint16_t {
     TargetIsAsyncThreadCapable = 19,
     TargetIsClassManageable = 110,
 
-    // Polymorphic contract HostFuncIds
     ContractIsLock = 100,
     ContractSetLock = 101,
     ContractIsNoGc = 102,
@@ -186,7 +180,6 @@ enum class HostFuncId : uint16_t {
     ContractIsClassManage = 108,
     ContractSetClassManage = 109,
 
-    // ClassCompileTarget
     ClassFqn = 20,
     ClassNamespace = 21,
     ClassIsContract = 22,
@@ -213,7 +206,6 @@ enum class HostFuncId : uint16_t {
     ClassAddMethod = 122,
     ClassAddField = 123,
 
-    // FieldCompileTarget
     FieldOwnerClass = 40,
     FieldTypeName = 41,
     FieldIsLock = 42,
@@ -223,7 +215,6 @@ enum class HostFuncId : uint16_t {
     FieldSetLock = 46,
     FieldSetClassManage = 47,
 
-    // MethodCompileTarget
     MethodOwnerClass = 50,
     MethodReturnTypeName = 51,
     MethodUnifier = 52,
@@ -248,7 +239,6 @@ enum class HostFuncId : uint16_t {
     MethodPrependBody = 126,
     MethodAppendBody = 127,
 
-    // ParamCompileTarget
     ParamOwnerMethod = 70,
     ParamTypeName = 71,
     ParamIsLock = 72,
@@ -257,7 +247,6 @@ enum class HostFuncId : uint16_t {
     ParamSetLock = 75,
     ParamSetAsyncThreadApplicate = 76,
 
-    // VarCompileTarget
     VarTypeName = 80,
     VarIsLock = 81,
     VarIsCheckRequired = 82,
@@ -265,12 +254,10 @@ enum class HostFuncId : uint16_t {
     VarSetLock = 84,
     VarSetCheckRequired = 85,
 
-    // StmtCompileTarget
     StmtIsLoop = 90,
     StmtIsFullSplit = 91,
     StmtSetFullSplit = 92,
 
-    // ProjectCompileTarget (compileFinish)
     ProjectClassCount = 130,
     ProjectGetClasses = 131,
     ProjectClassesWithMark = 132,
@@ -284,7 +271,6 @@ enum class HostFuncId : uint16_t {
     ProjectTemplateBuilder = 140,
     ProjectEnumBuilder = 141,
 
-    // Unified Reflection & Runtime Class / Types / StringCapitalize
     StringCapitalize = 150,
     TargetHasMarkClass = 151,
     TargetGetMarkStr = 152,
@@ -341,7 +327,6 @@ enum class HostFuncId : uint16_t {
 
     VarTypeObj = 220,
 
-    // Class mutators & builders
     ClassSetSealed = 230,
     ClassSetAccess = 231,
     ClassSetMemoryColor = 232,
@@ -358,7 +343,6 @@ enum class HostFuncId : uint16_t {
     ClassDestructorBuilder = 243,
     ClassRegister = 244,
 
-    // Field mutators & select
     FieldSetAccess = 250,
     FieldSetMemoryColor = 251,
     FieldSetType = 252,
@@ -368,7 +352,6 @@ enum class HostFuncId : uint16_t {
     FieldSelectZero = 256,
     FieldRegister = 257,
 
-    // Method mutators
     MethodSetAccess = 260,
     MethodSetUnifier = 261,
     MethodSetReturnType = 262,
@@ -378,11 +361,9 @@ enum class HostFuncId : uint16_t {
     MethodReplaceBody = 266,
     MethodRegister = 267,
 
-    // Param select
     ParamSelect = 270,
     ParamSelectZero = 271,
 
-    // CompileArgument & CompileArgumentBuilder
     ArgBuilderCreate = 280,
     ArgBuilderOfClass = 281,
     ArgBuilderOfClassName = 282,
@@ -406,7 +387,6 @@ enum class HostFuncId : uint16_t {
     ArgSelect = 300,
     ArgSelectZero = 301,
 
-    // CompileMethodBuilder
     MethodBuilderSetName = 310,
     MethodBuilderSetAccess = 311,
     MethodBuilderSetReturnType = 312,
@@ -429,7 +409,6 @@ enum class HostFuncId : uint16_t {
     MethodBuilderBody = 329,
     MethodBuilderBuild = 330,
 
-    // CompileFieldBuilder
     FieldBuilderSetName = 340,
     FieldBuilderSetType = 341,
     FieldBuilderSetAccess = 342,
@@ -442,7 +421,6 @@ enum class HostFuncId : uint16_t {
     FieldBuilderAddMark = 349,
     FieldBuilderBuild = 350,
 
-    // CompileConstructorBuilder & CompileDestructorBuilder
     CtorBuilderSetAccess = 360,
     CtorBuilderSetUnifier = 361,
     CtorBuilderSetNoGc = 362,
@@ -458,7 +436,6 @@ enum class HostFuncId : uint16_t {
     DtorBuilderBody = 372,
     DtorBuilderBuild = 373,
 
-    // CompileClassBuilder
     ClassBuilderSetName = 380,
     ClassBuilderSetNamespace = 381,
     ClassBuilderSetAccess = 382,
@@ -475,10 +452,15 @@ enum class HostFuncId : uint16_t {
     ClassBuilderAddMethod = 393,
     ClassBuilderBuild = 394,
 
-    // Template lambda capture
+    ArgBuilderAddMarkObj = 409,
+    MethodBuilderAddMarkObj = 410,
+    FieldBuilderAddMarkObj = 411,
+    ClassBuilderAddMarkObj = 412,
+    ClassAddMarkObj = 413,
+    FieldAddMarkObj = 414,
+
     CreateCodeTemplate = 400,
 
-    // Concurrency & Thread-Safe Lazy Init (Stage 6.2)
     OnceLockEnter = 420,
     OnceLockExit = 421,
 
@@ -528,13 +510,11 @@ enum class HostFuncId : uint16_t {
     IncomingFree = 493,
     IncomingRetain = 494,
 
-    // Stage 6.3a Runtime Mark Queries & Instantiation
     TypesClassesWithMark = 500,
     ClassFieldsWithMark = 501,
     ClassMethodsWithMark = 502,
     ClassNewInstance = 503,
 
-    // Stage 6.3b RawPointer<T>
     RawPtrAlloc = 510,
     RawPtrFree = 511,
     RawPtrRead = 512,
@@ -543,7 +523,6 @@ enum class HostFuncId : uint16_t {
     RawPtrIsNull = 515,
     RawPtrAddress = 516,
 
-    // Stage 6.3c kinet.io
     FileNew = 520,
     FileFree = 521,
     FilePath = 522,
@@ -561,7 +540,186 @@ enum class HostFuncId : uint16_t {
     FileWriterWrite = 534,
     FileWriterAppend = 535,
     FileWriterFlush = 536,
-    FileWriterClose = 537
+    FileWriterClose = 537,
+
+    HttpClientNew = 540,
+    HttpClientRequest = 541,
+    HttpClientClose = 542,
+    HttpResponseStatus = 543,
+    HttpResponseBody = 544,
+    HttpResponseHeader = 545,
+    HttpResponseFree = 546,
+    HttpServerNew = 547,
+    HttpServerPort = 548,
+    HttpServerRoute = 549,
+    HttpServerRegisterController = 550,
+    HttpServerStart = 551,
+    HttpServerStop = 552,
+    HttpContextMethod = 553,
+    HttpContextPath = 554,
+    HttpContextBody = 555,
+    HttpContextHeader = 556,
+    HttpContextQuery = 557,
+    HttpContextParam = 558,
+    HttpContextStatus = 559,
+    HttpContextSetHeader = 560,
+    HttpContextText = 561,
+    HttpContextJson = 562,
+    HttpContextSend = 563,
+    HttpContextFree = 564,
+
+    ConsoleRead = 570,
+    ConsoleReadLine = 571,
+    ConsoleReadInt = 572,
+    ConsoleReadLong = 573,
+    ConsoleReadDouble = 574,
+    ConsoleReadBool = 575,
+    PrintWriterNew = 576,
+    PrintWriterPrint = 577,
+    PrintWriterPrintln = 578,
+    PrintWriterFlush = 579,
+    PrintWriterClose = 580,
+    ScannerNew = 581,
+    ScannerHasNext = 582,
+    ScannerNext = 583,
+    ScannerNextLine = 584,
+    ScannerNextInt = 585,
+    ScannerNextLong = 586,
+    ScannerNextDouble = 587,
+    ScannerNextBool = 588,
+    ScannerClose = 589,
+    MathAbs = 590,
+    MathAbsDouble = 591,
+    MathMin = 592,
+    MathMax = 593,
+    MathSqrt = 594,
+    MathPow = 595,
+    MathFloor = 596,
+    MathCeil = 597,
+    MathRound = 598,
+    MathSin = 599,
+    MathCos = 600,
+    TimeNowMillis = 601,
+    TimeNowNanos = 602,
+    TimeSleepMillis = 603,
+    JsonIsValid = 604,
+    JsonGetString = 605,
+    JsonGetInt = 606,
+    JsonGetBool = 607,
+    JsonEscape = 608,
+    ListNew = 610,
+    ListFree = 611,
+    ListAdd = 612,
+    ListGet = 613,
+    ListSet = 614,
+    ListRemoveAt = 615,
+    ListSize = 616,
+    ListIsEmpty = 617,
+    ListContains = 618,
+    ListClear = 619,
+    SetNew = 620,
+    SetFree = 621,
+    SetAdd = 622,
+    SetRemove = 623,
+    SetContains = 624,
+    SetSize = 625,
+    SetIsEmpty = 626,
+    SetClear = 627,
+    MapNew = 630,
+    MapFree = 631,
+    MapPut = 632,
+    MapGet = 633,
+    MapGetOrDefault = 634,
+    MapContainsKey = 635,
+    MapRemove = 636,
+    MapSize = 637,
+    MapIsEmpty = 638,
+    MapClear = 639,
+
+    StringCharAt = 640,
+    StringCharCodeAt = 641,
+    StringSubstring = 642,
+    StringIndexOf = 643,
+    StringStartsWith = 644,
+    StringEndsWith = 645,
+    StringTrim = 646,
+    StringToLower = 647,
+    StringToUpper = 648,
+    StringIsEmpty = 649,
+    MathCbrt = 650,
+    MathExp = 651,
+    MathLog = 652,
+    MathLog10 = 653,
+    MathLog2 = 654,
+    MathTan = 655,
+    MathAsin = 656,
+    MathAcos = 657,
+    MathAtan = 658,
+    MathAtan2 = 659,
+    MathHypot = 660,
+    MathRandom = 661,
+    StringIsBlank = 662,
+    StringContains = 663,
+    StringLastIndexOf = 664,
+    StringEqualsIgnoreCase = 665,
+    StringReplace = 666,
+    StringRepeat = 667,
+    StringSplit = 668,
+    QueueOffer = 670,
+    QueuePoll = 671,
+    QueuePeek = 672,
+
+    DbOpenSqlite = 700,
+    DbOpenUrl = 701,
+    DbConnIsOpen = 702,
+    DbConnExecute = 703,
+    DbConnQuery = 704,
+    DbConnPrepare = 705,
+    DbConnBeginTx = 706,
+    DbConnLastInsertId = 707,
+    DbConnChanges = 708,
+    DbConnClose = 709,
+
+    DbStmtBindInt = 710,
+    DbStmtBindLong = 711,
+    DbStmtBindDouble = 712,
+    DbStmtBindBool = 713,
+    DbStmtBindString = 714,
+    DbStmtBindNull = 715,
+    DbStmtClearBindings = 716,
+    DbStmtExecuteUpdate = 717,
+    DbStmtExecuteQuery = 718,
+    DbStmtReset = 719,
+    DbStmtClose = 720,
+
+    DbResultNext = 721,
+    DbResultColCount = 722,
+    DbResultColName = 723,
+    DbResultIsNullIdx = 724,
+    DbResultIsNullName = 725,
+    DbResultGetIntIdx = 726,
+    DbResultGetIntName = 727,
+    DbResultGetLongIdx = 728,
+    DbResultGetLongName = 729,
+    DbResultGetDoubleIdx = 730,
+    DbResultGetDoubleName = 731,
+    DbResultGetBoolIdx = 732,
+    DbResultGetBoolName = 733,
+    DbResultGetStringIdx = 734,
+    DbResultGetStringName = 735,
+    DbResultClose = 736,
+
+    DbTxCommit = 737,
+    DbTxRollback = 738,
+    DbTxClose = 739,
+    DbOpenMysql = 740,
+    ValueHashCode = 675,
+    MutexNew = 680,
+    MutexAcquire = 681,
+    MutexRelease = 682,
+    MutexTryAcquire = 683,
+    MutexFree = 684,
+    ArrayCopy = 685
 };
 
 constexpr uint32_t encodeABC(OpCode op, uint8_t a, uint8_t b = 0, uint8_t c = 0) noexcept {
@@ -651,8 +809,8 @@ struct ClassMetadata {
     std::vector<UnionFieldSlot> unionFieldSlots{};
     std::vector<uint16_t> stringFieldOffsets{};
     std::vector<uint16_t> refFieldOffsets{};
-    std::vector<uint16_t> baseClassIndices{}; // Runtime `as` / IsInstance hierarchy
-    std::vector<uint16_t> vtable{};           // vtableSlot -> funcIdx (0xFFFF = unimplemented)
+    std::vector<uint16_t> baseClassIndices{};
+    std::vector<uint16_t> vtable{};
     uint16_t zeroArgCtorFuncIdx = 0xFFFFu;
 };
 
@@ -675,6 +833,8 @@ struct FunctionChunk {
     uint8_t paramSlots = 0;
     uint8_t returnSlots = 0;
     uint8_t maxRegs = 0;
+    bool isNoGc = false;
+    int8_t entryArgSlot = -1;
     std::vector<uint32_t> code{};
     std::vector<uint32_t> lines{};
     std::vector<uint8_t> refRegSlots{};
@@ -709,7 +869,7 @@ struct CodeTemplateDesc {
 
 struct ReflectMarkFieldVal {
     uint16_t slotOffset = 0;
-    uint8_t kind = 0; // 0=int/bool, 1=float, 2=string
+    uint8_t kind = 0;
     uint64_t rawVal = 0;
     std::string strVal{};
 };
@@ -773,7 +933,7 @@ struct ReflectTypeEntry {
     std::string fqn{};
     std::string namespaceName{};
     uint8_t access = 0;
-    uint8_t kind = 0; // 0=Named, 1=Nullable, 2=Array, 3=Exceptional, 4=Exact, 5=Union, 6=Tuple, 7=BitInt, 8=Phased
+    uint8_t kind = 0;
     uint32_t innerTypeIdx = 0;
     std::vector<uint32_t> elementTypeIndices{};
     uint8_t bitWidth = 0;
@@ -826,7 +986,7 @@ struct BytecodeModule {
     std::vector<ClassMetadata> classes{};
     std::vector<FunctionChunk> functions{};
     std::vector<PhaseCasSpec> phaseSpecs{};
-    std::vector<CodeTemplateDesc> codeTemplates{}; // Compile-time AST quote templates
+    std::vector<CodeTemplateDesc> codeTemplates{};
     std::vector<ReflectTypeEntry> reflectTypes{};
     std::vector<ReflectFieldEntry> reflectFields{};
     std::vector<ReflectMethodEntry> reflectMethods{};
@@ -858,6 +1018,51 @@ struct BytecodeModule {
         return nullptr;
     }
 };
+
+inline std::string resolveEntryPoint(const BytecodeModule& mod,
+                                     std::string_view requestedEntry,
+                                     bool hasArgs) {
+    auto isEntryMethodBase = [](std::string_view fnName, std::string_view requested) -> bool {
+        const size_t hashPos = fnName.find('#');
+        const std::string_view base = (hashPos == std::string_view::npos) ? fnName : fnName.substr(0, hashPos);
+        if (!requested.empty()) {
+            return base == requested;
+        }
+        return base.ends_with("::main") || base.ends_with("::startProgram");
+    };
+
+    if (!requestedEntry.empty()) {
+        std::string noArgMatch;
+        std::string withArgMatch;
+        for (const auto& fn : mod.functions) {
+            if (!isEntryMethodBase(fn.name, requestedEntry)) continue;
+            if (fn.entryArgSlot >= 0) {
+                if (withArgMatch.empty()) withArgMatch = fn.name;
+            } else {
+                if (noArgMatch.empty()) noArgMatch = fn.name;
+            }
+        }
+        if (hasArgs && !withArgMatch.empty()) return withArgMatch;
+        if (!hasArgs && !noArgMatch.empty()) return noArgMatch;
+        if (!noArgMatch.empty()) return noArgMatch;
+        if (!withArgMatch.empty()) return withArgMatch;
+        return std::string(requestedEntry);
+    }
+
+    std::string noArgEntry;
+    std::string withArgEntry;
+    for (const auto& fn : mod.functions) {
+        if (!isEntryMethodBase(fn.name, {})) continue;
+        if (fn.entryArgSlot >= 0) {
+            if (withArgEntry.empty()) withArgEntry = fn.name;
+        } else {
+            if (noArgEntry.empty()) noArgEntry = fn.name;
+        }
+    }
+    if (hasArgs && !withArgEntry.empty()) return withArgEntry;
+    if (!hasArgs && !noArgEntry.empty()) return noArgEntry;
+    return !noArgEntry.empty() ? noArgEntry : withArgEntry;
+}
 
 inline std::string_view opName(OpCode op) noexcept {
     switch (op) {
@@ -954,6 +1159,10 @@ inline std::string_view opName(OpCode op) noexcept {
         case OpCode::PhaseCas:        return "PHASE_CAS";
         case OpCode::CallDyn:         return "CALL_DYN";
         case OpCode::CallExtern:      return "CALL_EXTERN";
+        case OpCode::AddI64Imm:       return "ADD_I64_IMM";
+        case OpCode::SubI64Imm:       return "SUB_I64_IMM";
+        case OpCode::CmpLtI64Imm:     return "CMP_LT_I64_IMM";
+        case OpCode::CmpLeI64Imm:     return "CMP_LE_I64_IMM";
         default:                      return "UNKNOWN";
     }
 }
@@ -1027,4 +1236,4 @@ inline std::string disassemble(const BytecodeModule& mod) {
     return out.str();
 }
 
-} // namespace kinet::ir
+}

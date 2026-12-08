@@ -1,0 +1,146 @@
+namespace kinet.db;
+
+/// Checked exception thrown on database connection, SQL syntax, binding, or query execution errors.
+*no-gc
+public class SqlException {
+    parent this public CheckedException;
+
+    constructor {
+        -arg msg: string = "SqlException";
+        construct CheckedException <- msg;
+    }
+}
+
+/// Stack-allocated value-type configuration for opening MySQL/MariaDB or SQLite connections with zero heap/GC overhead.
+*no-gc
+public frame DbConfig {
+    field host: string = "127.0.0.1";
+    field port: int = 3306;
+    field user: string = "root";
+    field password: string = "";
+    field database: string = "";
+}
+
+*native
+/// Forward-only cursor over rows returned by a SQL query (`Connection.query` or `PreparedStatement.executeQuery`).
+/// Uses `phase Open, Closed` for compile-time use-after-close safety and finalizes in its `destructor`.
+*no-gc
+public scoped class ResultSet {
+    contract this public Closeable;
+    phase Open, Closed;
+
+    public phase Open next (bool) { return false; }
+    public phase Open columnCount (int) { return 0; }
+    public phase Open columnName (string) { -arg index: int; return ""; }
+
+    public phase Open isNull (bool) { -arg index: int; return true; }
+    public phase Open isNull (bool) { -arg column: string; return true; }
+
+    public phase Open getInt (int) { -arg index: int; return 0; }
+    public phase Open getInt (int) { -arg column: string; return 0; }
+
+    public phase Open getLong (long) { -arg index: int; return 0L; }
+    public phase Open getLong (long) { -arg column: string; return 0L; }
+
+    public phase Open getDouble (double) { -arg index: int; return 0.0; }
+    public phase Open getDouble (double) { -arg column: string; return 0.0; }
+
+    public phase Open getBool (bool) { -arg index: int; return false; }
+    public phase Open getBool (bool) { -arg column: string; return false; }
+
+    public phase Open getString (string) { -arg index: int; return ""; }
+    public phase Open getString (string) { -arg column: string; return ""; }
+
+    public phase Open close { phase = Closed; }
+    destructor {}
+}
+
+*native
+/// Precompiled parameterized SQL statement supporting 1-based parameter binding and repeated execution.
+/// Uses `phase Ready, Closed` for compile-time lifecycle safety and releases resources in its `destructor`.
+*no-gc
+public scoped class PreparedStatement {
+    contract this public Closeable;
+    phase Ready, Closed;
+
+    public phase Ready bindInt { -arg index: int; -arg value: int; }
+    public phase Ready bindLong { -arg index: int; -arg value: long; }
+    public phase Ready bindDouble { -arg index: int; -arg value: double; }
+    public phase Ready bindBool { -arg index: int; -arg value: bool; }
+    public phase Ready bindString { -arg index: int; -arg value: string; }
+    public phase Ready bindNull { -arg index: int; }
+    public phase Ready clearBindings {}
+
+    public phase Ready executeUpdate (int~) { return 0; }
+    public phase Ready executeQuery (ResultSet~) { return new ResultSet; }
+    public phase Ready reset {}
+
+    public phase Ready close { phase = Closed; }
+    destructor {}
+}
+
+*native
+/// Deterministic RAII database transaction guard with `phase Active, Finished` compile-time double-commit protection.
+/// Automatically rolls back on scope exit if neither `commit` nor `rollback` was called.
+*no-gc
+public scoped class Transaction {
+    contract this public Closeable;
+    phase Active, Finished;
+
+    public phase Active commit (bool~) { phase = Finished; return true; }
+    public phase Active rollback (bool~) { phase = Finished; return true; }
+    public phase Active close { phase = Finished; }
+    destructor {}
+}
+
+*native
+/// Active SQL database connection (SQLite or MySQL/MariaDB) with `phase Open, Closed` lifecycle safety.
+/// Implements `Closeable` and automatically closes the database connection in its `destructor`.
+*no-gc
+public scoped class Connection {
+    contract this public Closeable;
+    phase Open, Closed;
+
+    public isOpen (bool) { return false; }
+    public phase Open execute (int~) { -arg sql: string; return 0; }
+    public phase Open query (ResultSet~) { -arg sql: string; return new ResultSet; }
+    public phase Open prepare (PreparedStatement~) { -arg sql: string; return new PreparedStatement; }
+    public phase Open beginTransaction (Transaction~) { return new Transaction; }
+    public phase Open lastInsertId (long) { return 0L; }
+    public phase Open changes (int) { return 0; }
+
+    public phase Open close { phase = Closed; }
+    destructor {}
+}
+
+/// Entry-point factory for opening SQLite and MySQL/MariaDB database connections.
+*no-gc
+public class Database {
+    /// Opens a SQLite database at `path` (use `":memory:"` for an in-memory database).
+    public class-manage openSqlite (Connection~) {
+        -arg path: string = ":memory:";
+        return new Connection;
+    }
+
+    /// Opens a MySQL/MariaDB connection using explicit host, port, user, password, and database name.
+    public class-manage openMysql (Connection~) {
+        -arg host: string = "127.0.0.1";
+        -arg port: int = 3306;
+        -arg user: string = "root";
+        -arg password: string = "";
+        -arg database: string = "";
+        return new Connection;
+    }
+
+    /// Opens a MySQL/MariaDB connection using a stack-allocated `DbConfig` frame.
+    public class-manage openMysql (Connection~) {
+        -arg config: DbConfig;
+        return new Connection;
+    }
+
+    /// Opens a database using a connection URL (`"sqlite://app.db"`, `"mysql://user:pass@host:3306/db"`, or `":memory:"`).
+    public class-manage open (Connection~) {
+        -arg url: string;
+        return new Connection;
+    }
+}

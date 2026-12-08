@@ -3,10 +3,12 @@
 #include "kinet/core/PropsConfig.hpp"
 #include "kinet/core/Span.h"
 #include "kinet/frontend/Ast.hpp"
+#include "kinet/sema/Marks.hpp"
 #include "kinet/sema/Types.hpp"
 
 #include <algorithm>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <cstdint>
 #include <optional>
@@ -47,6 +49,10 @@ struct ParamSig {
     const frontend::Expr* defaultValueExpr = nullptr;
     std::vector<std::string> appliedMarks{};
     std::vector<const frontend::Mark*> appliedMarkAsts{};
+    bool isGenericInstance = false;
+    uint64_t genericOriginId = 0;
+    std::vector<TypeID> genericArgTypes{};
+    TypeID ownerTypeId = kErrorType;
 };
 
 struct MethodSig {
@@ -72,6 +78,7 @@ struct MethodSig {
     uint32_t exitPhaseMask = 0;
     bool hasPhaseTransition = false;
     std::optional<std::string_view> overrideQualifier{};
+    TypeID extensionTargetTypeId = kErrorType;
     std::vector<ParamSig> params;
     TypeID returnType = kNoneType;
     std::vector<std::string> appliedMarks{};
@@ -82,6 +89,10 @@ struct MethodSig {
     std::vector<const frontend::Stmt*> generatedAppends{};
     std::vector<const frontend::DeferStmt*> generatedDefers{};
     std::vector<const frontend::ConstructStmt*> generatedConstructs{};
+    bool isGenericInstance = false;
+    uint64_t genericOriginId = 0;
+    std::vector<TypeID> genericArgTypes{};
+    TypeID ownerTypeId = kErrorType;
 };
 
 struct FieldSig {
@@ -101,6 +112,10 @@ struct FieldSig {
     bool isBitSigned = false;
     std::vector<std::string> appliedMarks{};
     std::vector<const frontend::Mark*> appliedMarkAsts{};
+    bool isGenericInstance = false;
+    uint64_t genericOriginId = 0;
+    std::vector<TypeID> genericArgTypes{};
+    TypeID ownerTypeId = kErrorType;
 };
 
 struct ClassSymbol {
@@ -119,6 +134,9 @@ struct ClassSymbol {
     bool isMark = false;
     bool isRuntimeMark = false;
     bool isMarkProcessor = false;
+    TypeID genericOrigin = kErrorType;
+    std::vector<TypeID> genericArgTypes{};
+    std::unordered_map<std::string, TypeID, TransparentStringHash, std::equal_to<>> genericTypeBindings{};
     bool isSealed = false;
     bool isLock = false;
     bool isAbstract = false;
@@ -131,6 +149,7 @@ struct ClassSymbol {
     std::vector<std::string_view> phases{};
     uint32_t terminalPhaseMask = 0;
     std::vector<TypeID> bases{};
+    std::unordered_map<std::string_view, std::vector<frontend::TypeRef>> genericParamBounds{};
 
     int findPhaseIndex(std::string_view pName) const noexcept {
         for (size_t i = 0; i < phases.size(); ++i) {
@@ -140,7 +159,7 @@ struct ClassSymbol {
     }
     std::unordered_map<std::string_view, FieldSig> fields{};
     std::vector<std::string_view> fieldOrder{};
-    std::vector<MethodSig> methods{};
+    std::deque<MethodSig> methods{};
     std::vector<std::string> appliedMarks{};
     std::vector<const frontend::Mark*> appliedMarkAsts{};
 
@@ -171,12 +190,18 @@ struct LocalSymbol {
     bool isUsed = false;
     bool isCheckRequired = false;
     bool isChecked = false;
+    bool hasExceptionTested = false;
+    bool hasWarnedUnchecked = false;
     uint32_t arenaDepth = 0;
     uint32_t currentPhaseMask = 0;
     uint32_t slotIndex = 0;
     core::Span declSpan;
     std::vector<std::string> appliedMarks{};
     std::vector<const frontend::Mark*> appliedMarkAsts{};
+    bool isGenericInstance = false;
+    uint64_t genericOriginId = 0;
+    std::vector<TypeID> genericArgTypes{};
+    TypeID ownerTypeId = kErrorType;
 };
 
 struct ProvidedBinding {
@@ -192,16 +217,25 @@ struct ExternFuncSig {
     std::vector<TypeID> paramTypes{};
 };
 
+struct ForInIteratorPlan {
+    const MethodSig* iteratorMethod = nullptr;
+    const MethodSig* hasNextMethod = nullptr;
+    const MethodSig* nextMethod = nullptr;
+    TypeID elemType = kErrorType;
+    TypeID iterObjType = kErrorType;
+};
+
 struct SemaContext {
     core::ProjectProps props{};
     TypeRegistry types;
-    std::unordered_map<std::string, ClassSymbol, TransparentStringHash, std::equal_to<>> classes; // key = FQN
+    std::unordered_map<std::string, ClassSymbol, TransparentStringHash, std::equal_to<>> classes;
     std::unordered_map<TypeID, std::string> typeIdToFqn;
     std::unordered_map<const frontend::ClassDecl*, std::string> declToFqn;
 
     std::unordered_map<const frontend::Expr*, TypeID> exprTypes;
     std::unordered_map<const frontend::Expr*, bool> implicitVarDecls;
     std::unordered_map<const frontend::Expr*, const MethodSig*> resolvedCalls;
+    std::unordered_map<const frontend::ForInStmt*, ForInIteratorPlan> resolvedIterators;
     std::unordered_map<const frontend::EnumEntryDecl*, const MethodSig*> resolvedEnumEntries;
     std::unordered_map<const frontend::ConstructStmt*, const MethodSig*> resolvedConstructs;
     std::unordered_map<const frontend::LambdaExpr*, TypeID> lambdaTargets;
@@ -210,6 +244,7 @@ struct SemaContext {
     std::unordered_map<const frontend::Expr*, int64_t> constIntValues;
     std::unordered_map<const frontend::Expr*, std::vector<ProvidedBinding>> providedBindings;
     std::unordered_map<const frontend::BinaryExpr*, uint32_t> phaseTransitions;
+    std::unordered_map<std::string, std::vector<const MethodSig*>> extensionMethods;
     std::unordered_set<const frontend::Expr*> arenaEscapeMoves;
     std::unordered_set<const frontend::Stmt*> fullSplitStmts;
     std::unordered_map<const frontend::Expr*, TypeID> builtinTypeTargets;
@@ -226,6 +261,8 @@ struct SemaContext {
     std::vector<std::unique_ptr<frontend::Mark>> ownedMarks;
     std::vector<ClassSymbol*> generatedClasses;
     uint64_t nextMethodUid = 1;
+    uint32_t dynamicMarkDepth = 0;
+    std::function<void(const frontend::Mark&, MarkTarget, ClassSymbol*, FieldSig*, MethodSig*, ParamSig*)> applyDynamicMark;
     std::vector<SemaDiagnostic> diagnostics;
 
     std::string_view internString(std::string s) {
@@ -234,7 +271,15 @@ struct SemaContext {
     }
 
     const ClassSymbol* findClassByType(TypeID id) const noexcept {
-        const TypeID base = types.unwrapExact(id);
+        TypeID base = types.unwrapExact(id);
+        while (base != kErrorType) {
+            const TypeInfo& info = types.get(base);
+            if (info.kind == TypeKind::NonNull || info.kind == TypeKind::Phased || info.kind == TypeKind::Exact) {
+                base = info.inner;
+            } else {
+                break;
+            }
+        }
         if (auto it = typeIdToFqn.find(base); it != typeIdToFqn.end()) {
             if (auto cit = classes.find(it->second); cit != classes.end()) {
                 return &cit->second;
@@ -267,4 +312,4 @@ struct SemaContext {
     }
 };
 
-} // namespace kinet::sema
+}

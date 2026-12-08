@@ -12,7 +12,7 @@
 
 namespace kinet::ir {
 
-inline constexpr uint32_t kKbcMagic   = 0x0043424Bu; // "KBC\0"
+inline constexpr uint32_t kKbcMagic   = 0x0043424Bu;
 inline constexpr uint32_t kKbcVersion = 8u;
 
 class KbcSerializer {
@@ -24,7 +24,6 @@ public:
         writeU32(out, kKbcMagic);
         writeU32(out, kKbcVersion);
 
-        // ConstantPool
         writeU32(out, static_cast<uint32_t>(mod.constants.ints.size()));
         for (const int64_t v : mod.constants.ints) writeU64(out, static_cast<uint64_t>(v));
 
@@ -38,7 +37,6 @@ public:
         writeU32(out, static_cast<uint32_t>(mod.constants.strings.size()));
         for (const auto& s : mod.constants.strings) writeStr(out, s);
 
-        // Classes
         writeU32(out, static_cast<uint32_t>(mod.classes.size()));
         for (const auto& cls : mod.classes) {
             writeStr(out, cls.name);
@@ -70,20 +68,25 @@ public:
             writeU16(out, cls.zeroArgCtorFuncIdx);
         }
 
-        // PhaseCasSpecs
         writeU32(out, static_cast<uint32_t>(mod.phaseSpecs.size()));
         for (const auto& ps : mod.phaseSpecs) {
             writeU32(out, ps.expectedMask);
             writeU16(out, ps.targetPhase);
         }
 
-        // Functions
         writeU32(out, static_cast<uint32_t>(mod.functions.size()));
         for (const auto& fn : mod.functions) {
             writeStr(out, fn.name);
             writeU8(out, fn.paramSlots);
             writeU8(out, fn.returnSlots);
             writeU8(out, fn.maxRegs);
+            {
+                uint8_t flags = fn.isNoGc ? 1u : 0u;
+                if (fn.entryArgSlot >= 0) {
+                    flags |= static_cast<uint8_t>(2u | ((static_cast<uint8_t>(fn.entryArgSlot) & 0x3Fu) << 2));
+                }
+                writeU8(out, flags);
+            }
 
             writeU32(out, static_cast<uint32_t>(fn.code.size()));
             for (const uint32_t inst : fn.code) writeU32(out, inst);
@@ -112,7 +115,6 @@ public:
             }
         }
 
-        // Module metadata
         writeU16(out, mod.nextVtableSlot);
         writeU16(out, mod.phaseConflictClassIdx);
         writeU16(out, mod.globalSlots);
@@ -120,7 +122,6 @@ public:
         writeU8(out, mod.initFuncIdx.has_value() ? 1u : 0u);
         writeU16(out, mod.initFuncIdx.value_or(0u));
 
-        // Runtime Reflection Tables
         auto writeVecU32 = [&](const std::vector<uint32_t>& v) {
             writeU32(out, static_cast<uint32_t>(v.size()));
             for (const uint32_t x : v) writeU32(out, x);
@@ -245,7 +246,6 @@ public:
             return static_cast<size_t>(count) <= (data.size() - pos) / minElemBytes;
         };
 
-        // ConstantPool
         uint32_t nInts = 0;
         if (!readU32(data, pos, nInts) || !checkCount(nInts, 8)) return fail("Truncated int constant pool");
         mod.constants.ints.reserve(nInts);
@@ -279,7 +279,6 @@ public:
             mod.constants.strings.push_back(std::move(s));
         }
 
-        // Classes
         uint32_t nClasses = 0;
         if (!readU32(data, pos, nClasses) || !checkCount(nClasses, 35)) return fail("Truncated class table");
         mod.classes.resize(nClasses);
@@ -337,7 +336,6 @@ public:
             }
         }
 
-        // PhaseCasSpecs
         uint32_t nPs = 0;
         if (!readU32(data, pos, nPs) || !checkCount(nPs, 6)) return fail("Truncated phase specs");
         mod.phaseSpecs.resize(nPs);
@@ -348,7 +346,6 @@ public:
             }
         }
 
-        // Functions
         uint32_t nFuncs = 0;
         if (!readU32(data, pos, nFuncs) || !checkCount(nFuncs, 27)) return fail("Truncated function table");
         mod.functions.resize(nFuncs);
@@ -359,6 +356,12 @@ public:
                 !readU8(data, pos, fn.returnSlots) ||
                 !readU8(data, pos, fn.maxRegs)) {
                 return fail("Truncated function header");
+            }
+            {
+                uint8_t ng = 0;
+                if (!readU8(data, pos, ng)) return fail("Truncated function header");
+                fn.isNoGc = (ng & 1u) != 0;
+                fn.entryArgSlot = ((ng & 2u) != 0) ? static_cast<int8_t>((ng >> 2) & 0x3Fu) : -1;
             }
             mod.funcIndex.emplace(fn.name, static_cast<uint16_t>(i));
 
@@ -431,7 +434,6 @@ public:
             mod.initFuncIdx = initIdx;
         }
 
-        // Runtime Reflection Tables (optional if at EOF for backwards simplicity, or required in v7)
         if (pos < data.size()) {
             auto readVecU32 = [&](std::vector<uint32_t>& outVec) -> bool {
                 uint32_t len = 0;
@@ -707,4 +709,4 @@ private:
     }
 };
 
-} // namespace kinet::ir
+}

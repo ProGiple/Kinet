@@ -18,24 +18,24 @@ struct ParseError {
 
 enum class Precedence : uint8_t {
     None         = 0,
-    Assign       = 10,  // = += -= *= /= %= <<= >>= ?=
-    Cascade      = 12,  // ..
-    Ternary      = 15,  // cond ? a : b
-    FlowCall     = 20,  // <-
-    NullCoalesce = 25,  // ??
-    Or           = 30,  // ||
-    And          = 40,  // &&
-    BitOr        = 50,  // |
-    BitAnd       = 60,  // &
-    Equality     = 70,  // == !=
-    Comparison   = 80,  // < <= > >=
-    Shift        = 90,  // << >>
-    Term         = 100, // + -
-    Factor       = 110, // * / %
-    Power        = 120, // **
-    Cast         = 125, // as
-    Unary        = 130, // -x !x
-    Postfix      = 140  // . ? [] ^ ++ --
+    Assign       = 10,
+    Cascade      = 12,
+    Ternary      = 15,
+    FlowCall     = 20,
+    NullCoalesce = 25,
+    Or           = 30,
+    And          = 40,
+    BitOr        = 50,
+    BitAnd       = 60,
+    Equality     = 70,
+    Comparison   = 80,
+    Shift        = 90,
+    Term         = 100,
+    Factor       = 110,
+    Power        = 120,
+    Cast         = 125,
+    Unary        = 130,
+    Postfix      = 140
 };
 
 class Parser {
@@ -145,15 +145,17 @@ private:
     ExprPtr parseIndex(ExprPtr object);
     ExprPtr parseMember(ExprPtr object, bool isNullSafe);
     ExprPtr parseArrayLiteral();
+    std::vector<CallArg> parseFieldInitBlock();
     ExprPtr parseBuiltinOp(const Token& nameTok);
 
     const std::vector<Token>& tokens_;
     std::string_view source_;
     uint32_t current_ = 0;
     bool pendingGreater_ = false;
+    bool disallowBraceInit_ = false;
     uint32_t recursionDepth_ = 0;
     static constexpr uint32_t kMaxRecursionDepth = 256;
-    bool inMarkArg_ = false; // Не даёт `*next-mark` на новой строке слиться как умножение
+    bool inMarkArg_ = false;
     std::vector<ParseError> errors_;
 
     struct DepthGuard {
@@ -164,4 +166,4 @@ private:
     };
 };
 
-} // namespace kinet::frontend
+}

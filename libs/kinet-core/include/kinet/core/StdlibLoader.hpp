@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -32,13 +33,13 @@ inline double msSince(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
-inline LoadedUnit loadSource(std::string filename, std::string source) {
+inline LoadedUnit loadSource(std::string filename, std::string source, uint16_t fileId = 0) {
     LoadedUnit unit;
     unit.filename = std::move(filename);
     unit.source = std::move(source);
 
     const auto tLex = std::chrono::steady_clock::now();
-    frontend::Lexer lex(unit.source);
+    frontend::Lexer lex(unit.source, fileId);
     const auto lexRes = lex.tokenize();
     unit.lexMs = msSince(tLex);
     unit.tokenCount = lexRes.tokens.size();
@@ -80,7 +81,7 @@ inline LoadedUnit loadSource(std::string filename, std::string source) {
     return unit;
 }
 
-inline LoadedUnit loadFile(const std::filesystem::path& path) {
+inline LoadedUnit loadFile(const std::filesystem::path& path, uint16_t fileId = 0) {
     std::ifstream in(path);
     if (!in) {
         LoadedUnit unit;
@@ -99,10 +100,12 @@ inline LoadedUnit loadFile(const std::filesystem::path& path) {
     }
     std::ostringstream buf;
     buf << in.rdbuf();
-    return loadSource(path.filename().string(), buf.str());
+    LoadedUnit unit = loadSource(path.filename().string(), buf.str(), fileId);
+    unit.program.sourcePath = path.string();
+    return unit;
 }
 
-inline std::vector<LoadedUnit> loadCoreStdlib(const std::filesystem::path& dir) {
+inline std::vector<LoadedUnit> loadCoreStdlib(const std::filesystem::path& dir, uint16_t startFileId = 0x8000u) {
     std::vector<std::filesystem::path> files;
     if (std::filesystem::exists(dir) && std::filesystem::is_directory(dir)) {
         for (const auto& entry : std::filesystem::directory_iterator(dir)) {
@@ -115,8 +118,9 @@ inline std::vector<LoadedUnit> loadCoreStdlib(const std::filesystem::path& dir) 
 
     std::vector<LoadedUnit> units;
     units.reserve(files.size());
+    uint16_t fid = startFileId;
     for (const auto& f : files) {
-        units.push_back(loadFile(f));
+        units.push_back(loadFile(f, fid++));
     }
     return units;
 }
@@ -125,13 +129,28 @@ inline bool loadAllStdlib(const std::filesystem::path& stdlibRoot,
                           const DiagnosticRenderer& renderer,
                           std::vector<LoadedUnit>& outUnits,
                           std::vector<const frontend::Program*>& outProgs) {
-    outUnits = loadCoreStdlib(stdlibRoot / "kinet" / "core");
+    uint16_t nextFid = 0x8000u;
+    outUnits = loadCoreStdlib(stdlibRoot / "kinet" / "core", nextFid);
     if (outUnits.empty()) {
         std::cerr << "[FATAL] No core stdlib files found in " << (stdlibRoot / "kinet" / "core") << "\n";
         return false;
     }
-    for (auto& iu : loadCoreStdlib(stdlibRoot / "kinet" / "io")) {
+    nextFid = static_cast<uint16_t>(0x8000u + outUnits.size());
+    for (auto& iu : loadCoreStdlib(stdlibRoot / "kinet" / "io", nextFid)) {
         outUnits.push_back(std::move(iu));
+        ++nextFid;
+    }
+    for (auto& hu : loadCoreStdlib(stdlibRoot / "kinet" / "net" / "http", nextFid)) {
+        outUnits.push_back(std::move(hu));
+        ++nextFid;
+    }
+    for (auto& uu : loadCoreStdlib(stdlibRoot / "kinet" / "util", nextFid)) {
+        outUnits.push_back(std::move(uu));
+        ++nextFid;
+    }
+    for (auto& du : loadCoreStdlib(stdlibRoot / "kinet" / "db", nextFid)) {
+        outUnits.push_back(std::move(du));
+        ++nextFid;
     }
     outProgs.reserve(outUnits.size());
     for (const auto& u : outUnits) {
@@ -146,4 +165,64 @@ inline bool loadAllStdlib(const std::filesystem::path& stdlibRoot,
     return true;
 }
 
-} // namespace kinet::core
+inline std::filesystem::path resolveStdlibDir(const char* argv0,
+                                              const std::filesystem::path& compileTimeFallback = {}) {
+    std::error_code ec;
+    auto isValidStdlib = [&](const std::filesystem::path& p) {
+        return !p.empty() && std::filesystem::is_directory(p / "kinet" / "core", ec);
+    };
+
+    if (const char* envDir = std::getenv("KINET_STDLIB_DIR"); envDir && *envDir) {
+        const std::filesystem::path p(envDir);
+        if (isValidStdlib(p)) return std::filesystem::weakly_canonical(p, ec);
+    }
+
+    std::filesystem::path exePath;
+    const std::filesystem::path procExe("/proc/self/exe");
+    if (std::filesystem::exists(procExe, ec)) {
+        exePath = std::filesystem::read_symlink(procExe, ec);
+    }
+    if (exePath.empty() && argv0 && *argv0) {
+        const std::filesystem::path a0(argv0);
+        if (a0.is_absolute() || a0.has_parent_path()) {
+            exePath = std::filesystem::weakly_canonical(a0, ec);
+        }
+    }
+    if (!exePath.empty()) {
+        const std::filesystem::path exeDir = exePath.parent_path();
+        const std::filesystem::path candidates[] = {
+            exeDir / ".." / "share" / "kinet" / "stdlib",
+            exeDir / ".." / "stdlib",
+            exeDir / ".." / ".." / "stdlib"
+        };
+        for (const auto& cand : candidates) {
+            if (isValidStdlib(cand)) return std::filesystem::weakly_canonical(cand, ec);
+        }
+    }
+
+    if (const char* home = std::getenv("HOME"); home && *home) {
+        const std::filesystem::path homeStdlib = std::filesystem::path(home) / ".kinet" / "stdlib";
+        if (isValidStdlib(homeStdlib)) return std::filesystem::weakly_canonical(homeStdlib, ec);
+    }
+#ifdef _WIN32
+    if (const char* userProfile = std::getenv("USERPROFILE"); userProfile && *userProfile) {
+        const std::filesystem::path winStdlib = std::filesystem::path(userProfile) / ".kinet" / "stdlib";
+        if (isValidStdlib(winStdlib)) return std::filesystem::weakly_canonical(winStdlib, ec);
+    }
+#endif
+
+    const std::filesystem::path sysCandidates[] = {
+        "/usr/local/share/kinet/stdlib",
+        "/usr/share/kinet/stdlib"
+    };
+    for (const auto& cand : sysCandidates) {
+        if (isValidStdlib(cand)) return std::filesystem::weakly_canonical(cand, ec);
+    }
+
+    if (isValidStdlib(compileTimeFallback)) {
+        return std::filesystem::weakly_canonical(compileTimeFallback, ec);
+    }
+    return compileTimeFallback;
+}
+
+}

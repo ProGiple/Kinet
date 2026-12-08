@@ -12,6 +12,7 @@ public lock lambda-contract CodeExpr {
     embody eval (any);
 }
 
+/// Capability contract for compile targets whose `lock` (immutability/sealed) flag can be queried or mutated by mark processors.
 public contract LockableCompileTarget {
     embody isLock (bool);
     embody setLock {
@@ -19,6 +20,7 @@ public contract LockableCompileTarget {
     }
 }
 
+/// Capability contract for compile targets that support `class-manage` (static) semantics.
 public contract ClassManageableCompileTarget {
     embody isClassManage (bool);
     embody setClassManage {
@@ -26,6 +28,7 @@ public contract ClassManageableCompileTarget {
     }
 }
 
+/// Capability contract for compile targets that can be switched into `*no-gc` mode during compilation.
 public contract NoGcCompileTarget {
     embody isNoGc (bool);
     embody setNoGc {
@@ -33,6 +36,7 @@ public contract NoGcCompileTarget {
     }
 }
 
+/// Capability contract for compile targets that can enforce checked-exception (`*check-require`) rules.
 public contract CheckRequireCompileTarget {
     embody isCheckRequired (bool);
     embody setCheckRequired {
@@ -40,6 +44,7 @@ public contract CheckRequireCompileTarget {
     }
 }
 
+/// Capability contract for compile targets that support `*async-thread` execution.
 public contract AsyncThreadCompileTarget {
     embody isAsyncThreadApplicate (bool);
     embody setAsyncThreadApplicate {
@@ -47,334 +52,349 @@ public contract AsyncThreadCompileTarget {
     }
 }
 
+/// Base compile-time AST/sema target passed to `mark-processor` hooks for inspecting names, marks, and reporting errors.
 public class CompileTarget {
     contract this public ReflectTarget;
-    embody targetKind (string);
+    public embody targetKind (string);
 
-    override name (string) { return ""; }
-    override markCount (int) { return 0; }
-    markIndex (int) { return 0; }
-    override hasMark (bool) { -arg markName: string; return false; }
-    override hasMark (bool) { -arg markType: Class; return false; }
-    override getMark (Mark?) { -arg markName: string; return null; }
-    override getMark (Mark?) { -arg markType: Class; return null; }
-    override getMarks (Mark[]) { return []; }
-    override getMarks (Mark[]) { -arg markType: Class; return []; }
+    public override name (string) { return ""; }
+    public override markCount (int) { return 0; }
+    public markIndex (int) { return 0; }
+    public override hasMark (bool) { -arg markName: string; return false; }
+    public override hasMark (bool) { -arg markType: Class; return false; }
+    public override getMark (Mark?) { -arg markName: string; return null; }
+    public override getMark (Mark?) { -arg markType: Class; return null; }
+    public override getMarks (Mark[]) { return []; }
+    public override getMarks (Mark[]) { -arg markType: Class; return []; }
 
-    reportError { -arg message: string; }
-    reportWarning { -arg message: string; }
+    public reportError { -arg message: string; }
+    public reportWarning { -arg message: string; }
 }
 
 public lock class CompileArgumentBuilder {
-    setType (CompileArgumentBuilder) { -arg t: Class; return this; }
-    setName (CompileArgumentBuilder) { -arg n: string; return this; }
-    setDefaultValue (CompileArgumentBuilder) { -arg expr: CodeExpr; return this; }
-    setLock (CompileArgumentBuilder) { -arg enabled: bool; return this; }
-    setLink (CompileArgumentBuilder) { -arg enabled: bool; return this; }
-    setCopy (CompileArgumentBuilder) { -arg enabled: bool; return this; }
-    setProvided (CompileArgumentBuilder) { -arg enabled: bool; return this; }
-    setMemoryColor (CompileArgumentBuilder) { -arg color: MemoryColor; return this; }
-    addMark (CompileArgumentBuilder) { -arg markType: Class; return this; }
-    build (CompileArgument) { return new CompileArgument; }
+    public setType (CompileArgumentBuilder) { -arg t: Class; return this; }
+    public setName (CompileArgumentBuilder) { -arg n: string; return this; }
+    public setDefaultValue (CompileArgumentBuilder) { -arg expr: CodeExpr; return this; }
+    public setLock (CompileArgumentBuilder) { -arg enabled: bool; return this; }
+    public setLink (CompileArgumentBuilder) { -arg enabled: bool; return this; }
+    public setCopy (CompileArgumentBuilder) { -arg enabled: bool; return this; }
+    public setProvided (CompileArgumentBuilder) { -arg enabled: bool; return this; }
+    public setMemoryColor (CompileArgumentBuilder) { -arg color: MemoryColor; return this; }
+    public addMark (CompileArgumentBuilder) { -arg markType: Class; return this; }
+    public addMark (CompileArgumentBuilder) { -arg markObj: Mark; return this; }
+    public build (CompileArgument) { return new CompileArgument; }
 }
 
 public lock class CompileArgument {
-    class-manage builder (CompileArgumentBuilder) { return new CompileArgumentBuilder; }
-    class-manage of (CompileArgumentBuilder) { -arg t: Class; return new CompileArgumentBuilder; }
-    class-manage of (CompileArgumentBuilder) { -arg t: Class; -arg name: string; return new CompileArgumentBuilder; }
+    public class-manage builder (CompileArgumentBuilder) { return new CompileArgumentBuilder; }
+    public class-manage of (CompileArgumentBuilder) { -arg t: Class; return new CompileArgumentBuilder; }
+    public class-manage of (CompileArgumentBuilder) { -arg t: Class; -arg name: string; return new CompileArgumentBuilder; }
 
-    name (string) { return ""; }
-    type (Class) { return classOf(none); }
-    isLock (bool) { return false; }
-    isLink (bool) { return false; }
-    isProvided (bool) { return false; }
-    hasDefault (bool) { return false; }
-    memoryColor (MemoryColor) { return MemoryColor.SAFE; }
+    public name (string) { return ""; }
+    public type (Class) { return classOf(none); }
+    public isLock (bool) { return false; }
+    public isLink (bool) { return false; }
+    public isProvided (bool) { return false; }
+    public hasDefault (bool) { return false; }
+    public memoryColor (MemoryColor) { return MemoryColor.SAFE; }
 
-    select (any) { -arg method: CompileMethod; return null; }
-    select (any) { return null; }
+    public select (any) { -arg method: CompileMethod; return null; }
+    public select (any) { return null; }
 }
 
 public lock class CompileMethodBuilder {
-    setName (CompileMethodBuilder) { -arg n: string; return this; }
-    setAccess (CompileMethodBuilder) { -arg acc: Access; return this; }
-    setReturnType (CompileMethodBuilder) { -arg t: Class; return this; }
-    setUnifier (CompileMethodBuilder) { -arg uni: string; return this; }
-    setNoGc (CompileMethodBuilder) { -arg enabled: bool; return this; }
-    setLock (CompileMethodBuilder) { -arg enabled: bool; return this; }
-    setClassManage (CompileMethodBuilder) { -arg enabled: bool; return this; }
-    setLazy (CompileMethodBuilder) { -arg enabled: bool; return this; }
-    setAsync (CompileMethodBuilder) { -arg enabled: bool; return this; }
-    setEmbody (CompileMethodBuilder) { -arg enabled: bool; return this; }
-    setAutoProviding (CompileMethodBuilder) { -arg enabled: bool; return this; }
-    setOverrideFor (CompileMethodBuilder) { -arg baseType: Class; return this; }
-    requirePhases (CompileMethodBuilder) { -arg phaseNames: string[]; return this; }
-    appendArguments (CompileMethodBuilder) { -arg args: CompileArgument[]; return this; }
-    addArgument (CompileMethodBuilder) { -arg arg: CompileArgument; return this; }
-    addRequire (CompileMethodBuilder) { -arg condition: CodePredicate; return this; }
-    addEnsure (CompileMethodBuilder) { -arg condition: CodePredicate; return this; }
-    addDefer (CompileMethodBuilder) { -arg kind: DeferKind; -arg code: CodeBlock; return this; }
-    addMark (CompileMethodBuilder) { -arg markType: Class; return this; }
-    body (CompileMethodBuilder) { -arg code: CodeBlock; return this; }
-    build (CompileMethod) { return new CompileMethod; }
+    public setName (CompileMethodBuilder) { -arg n: string; return this; }
+    public setAccess (CompileMethodBuilder) { -arg acc: Access; return this; }
+    public setReturnType (CompileMethodBuilder) { -arg t: Class; return this; }
+    public setUnifier (CompileMethodBuilder) { -arg uni: string; return this; }
+    public setNoGc (CompileMethodBuilder) { -arg enabled: bool; return this; }
+    public setLock (CompileMethodBuilder) { -arg enabled: bool; return this; }
+    public setClassManage (CompileMethodBuilder) { -arg enabled: bool; return this; }
+    public setLazy (CompileMethodBuilder) { -arg enabled: bool; return this; }
+    public setAsync (CompileMethodBuilder) { -arg enabled: bool; return this; }
+    public setEmbody (CompileMethodBuilder) { -arg enabled: bool; return this; }
+    public setAutoProviding (CompileMethodBuilder) { -arg enabled: bool; return this; }
+    public setOverrideFor (CompileMethodBuilder) { -arg baseType: Class; return this; }
+    public requirePhases (CompileMethodBuilder) { -arg phaseNames: string[]; return this; }
+    public appendArguments (CompileMethodBuilder) { -arg args: CompileArgument[]; return this; }
+    public addArgument (CompileMethodBuilder) { -arg arg: CompileArgument; return this; }
+    public addRequire (CompileMethodBuilder) { -arg condition: CodePredicate; return this; }
+    public addEnsure (CompileMethodBuilder) { -arg condition: CodePredicate; return this; }
+    public addDefer (CompileMethodBuilder) { -arg kind: DeferKind; -arg code: CodeBlock; return this; }
+    public addMark (CompileMethodBuilder) { -arg markType: Class; return this; }
+    public addMark (CompileMethodBuilder) { -arg markObj: Mark; return this; }
+    public body (CompileMethodBuilder) { -arg code: CodeBlock; return this; }
+    public build (CompileMethod) { return new CompileMethod; }
 }
 
 public lock class CompileFieldBuilder {
-    setName (CompileFieldBuilder) { -arg n: string; return this; }
-    setType (CompileFieldBuilder) { -arg t: Class; return this; }
-    setAccess (CompileFieldBuilder) { -arg acc: Access; return this; }
-    setMemoryColor (CompileFieldBuilder) { -arg color: MemoryColor; return this; }
-    setLock (CompileFieldBuilder) { -arg enabled: bool; return this; }
-    setEmbody (CompileFieldBuilder) { -arg enabled: bool; return this; }
-    setClassManage (CompileFieldBuilder) { -arg enabled: bool; return this; }
-    setInitializer (CompileFieldBuilder) { -arg expr: CodeExpr; return this; }
-    aliasTo (CompileFieldBuilder) { -arg baseType: Class; -arg baseFieldName: string; return this; }
-    addMark (CompileFieldBuilder) { -arg markType: Class; return this; }
-    build (CompileField) { return new CompileField; }
+    public setName (CompileFieldBuilder) { -arg n: string; return this; }
+    public setType (CompileFieldBuilder) { -arg t: Class; return this; }
+    public setAccess (CompileFieldBuilder) { -arg acc: Access; return this; }
+    public setMemoryColor (CompileFieldBuilder) { -arg color: MemoryColor; return this; }
+    public setLock (CompileFieldBuilder) { -arg enabled: bool; return this; }
+    public setEmbody (CompileFieldBuilder) { -arg enabled: bool; return this; }
+    public setClassManage (CompileFieldBuilder) { -arg enabled: bool; return this; }
+    public setInitializer (CompileFieldBuilder) { -arg expr: CodeExpr; return this; }
+    public aliasTo (CompileFieldBuilder) { -arg baseType: Class; -arg baseFieldName: string; return this; }
+    public addMark (CompileFieldBuilder) { -arg markType: Class; return this; }
+    public addMark (CompileFieldBuilder) { -arg markObj: Mark; return this; }
+    public build (CompileField) { return new CompileField; }
 }
 
 public lock class CompileConstructorBuilder {
-    setAccess (CompileConstructorBuilder) { -arg acc: Access; return this; }
-    setUnifier (CompileConstructorBuilder) { -arg uni: string; return this; }
-    setNoGc (CompileConstructorBuilder) { -arg enabled: bool; return this; }
-    setClassManage (CompileConstructorBuilder) { -arg enabled: bool; return this; }
-    appendArguments (CompileConstructorBuilder) { -arg args: CompileArgument[]; return this; }
-    addArgument (CompileConstructorBuilder) { -arg arg: CompileArgument; return this; }
-    addRequire (CompileConstructorBuilder) { -arg condition: CodePredicate; return this; }
-    constructBase (CompileConstructorBuilder) { -arg baseType: Class; return this; }
-    constructBase (CompileConstructorBuilder) { -arg baseType: Class; -arg args: CodeExpr[]; return this; }
-    body (CompileConstructorBuilder) { -arg code: CodeBlock; return this; }
-    build (CompileMethod) { return new CompileMethod; }
+    public setAccess (CompileConstructorBuilder) { -arg acc: Access; return this; }
+    public setUnifier (CompileConstructorBuilder) { -arg uni: string; return this; }
+    public setNoGc (CompileConstructorBuilder) { -arg enabled: bool; return this; }
+    public setClassManage (CompileConstructorBuilder) { -arg enabled: bool; return this; }
+    public appendArguments (CompileConstructorBuilder) { -arg args: CompileArgument[]; return this; }
+    public addArgument (CompileConstructorBuilder) { -arg arg: CompileArgument; return this; }
+    public addRequire (CompileConstructorBuilder) { -arg condition: CodePredicate; return this; }
+    public constructBase (CompileConstructorBuilder) { -arg baseType: Class; return this; }
+    public constructBase (CompileConstructorBuilder) { -arg baseType: Class; -arg args: CodeExpr[]; return this; }
+    public body (CompileConstructorBuilder) { -arg code: CodeBlock; return this; }
+    public build (CompileMethod) { return new CompileMethod; }
 }
 
 public lock class CompileDestructorBuilder {
-    setNoGc (CompileDestructorBuilder) { -arg enabled: bool; return this; }
-    body (CompileDestructorBuilder) { -arg code: CodeBlock; return this; }
-    build (CompileMethod) { return new CompileMethod; }
+    public setNoGc (CompileDestructorBuilder) { -arg enabled: bool; return this; }
+    public body (CompileDestructorBuilder) { -arg code: CodeBlock; return this; }
+    public build (CompileMethod) { return new CompileMethod; }
 }
 
 public lock class CompileClassBuilder {
-    setName (CompileClassBuilder) { -arg n: string; return this; }
-    setNamespace (CompileClassBuilder) { -arg ns: string; return this; }
-    setAccess (CompileClassBuilder) { -arg acc: Access; return this; }
-    setMemoryColor (CompileClassBuilder) { -arg color: MemoryColor; return this; }
-    setSealed (CompileClassBuilder) { -arg enabled: bool; return this; }
-    setLock (CompileClassBuilder) { -arg enabled: bool; return this; }
-    setNoGc (CompileClassBuilder) { -arg enabled: bool; return this; }
-    setPacked (CompileClassBuilder) { -arg enabled: bool; return this; }
-    addParent (CompileClassBuilder) { -arg parentType: Class; return this; }
-    addContract (CompileClassBuilder) { -arg contractType: Class; return this; }
-    addMark (CompileClassBuilder) { -arg markType: Class; return this; }
-    addEnumEntry (CompileClassBuilder) { -arg entryName: string; return this; }
-    addField (CompileClassBuilder) { -arg f: CompileField; return this; }
-    addMethod (CompileClassBuilder) { -arg m: CompileMethod; return this; }
-    build (CompileClass) { return new CompileClass; }
+    public setName (CompileClassBuilder) { -arg n: string; return this; }
+    public setNamespace (CompileClassBuilder) { -arg ns: string; return this; }
+    public setAccess (CompileClassBuilder) { -arg acc: Access; return this; }
+    public setMemoryColor (CompileClassBuilder) { -arg color: MemoryColor; return this; }
+    public setSealed (CompileClassBuilder) { -arg enabled: bool; return this; }
+    public setLock (CompileClassBuilder) { -arg enabled: bool; return this; }
+    public setNoGc (CompileClassBuilder) { -arg enabled: bool; return this; }
+    public setPacked (CompileClassBuilder) { -arg enabled: bool; return this; }
+    public addParent (CompileClassBuilder) { -arg parentType: Class; return this; }
+    public addContract (CompileClassBuilder) { -arg contractType: Class; return this; }
+    public addMark (CompileClassBuilder) { -arg markType: Class; return this; }
+    public addMark (CompileClassBuilder) { -arg markObj: Mark; return this; }
+    public addEnumEntry (CompileClassBuilder) { -arg entryName: string; return this; }
+    public addField (CompileClassBuilder) { -arg f: CompileField; return this; }
+    public addMethod (CompileClassBuilder) { -arg m: CompileMethod; return this; }
+    public build (CompileClass) { return new CompileClass; }
 }
 
+/// Project-wide compile-time view allowing mark processors to query classes by mark and emit project diagnostics.
 public class CompileProject {
     parent this public CompileTarget;
 
-    override targetKind (string) { return "project"; }
+    public override targetKind (string) { return "project"; }
 
-    classCount (int) { return 0; }
-    classes (CompileClass[]) { return []; }
-    findClass (CompileClass?) { -arg nameOrFqn: string; return null; }
-    classesWithMark (CompileClass[]) { -arg markName: string; return []; }
-    classesWithMark (CompileClass[]) { -arg markType: Class; return []; }
-    subtypesOf (CompileClass[]) { -arg baseType: Class; return []; }
+    public classCount (int) { return 0; }
+    public classes (CompileClass[]) { return []; }
+    public findClass (CompileClass?) { -arg nameOrFqn: string; return null; }
+    public classesWithMark (CompileClass[]) { -arg markName: string; return []; }
+    public classesWithMark (CompileClass[]) { -arg markType: Class; return []; }
+    public subtypesOf (CompileClass[]) { -arg baseType: Class; return []; }
 
-    classBuilder (CompileClassBuilder) { return new CompileClassBuilder; }
-    frameBuilder (CompileClassBuilder) { return new CompileClassBuilder; }
-    contractBuilder (CompileClassBuilder) { return new CompileClassBuilder; }
-    lambdaContractBuilder (CompileClassBuilder) { return new CompileClassBuilder; }
-    templateBuilder (CompileClassBuilder) { return new CompileClassBuilder; }
-    enumBuilder (CompileClassBuilder) { return new CompileClassBuilder; }
+    public classBuilder (CompileClassBuilder) { return new CompileClassBuilder; }
+    public frameBuilder (CompileClassBuilder) { return new CompileClassBuilder; }
+    public contractBuilder (CompileClassBuilder) { return new CompileClassBuilder; }
+    public lambdaContractBuilder (CompileClassBuilder) { return new CompileClassBuilder; }
+    public templateBuilder (CompileClassBuilder) { return new CompileClassBuilder; }
+    public enumBuilder (CompileClassBuilder) { return new CompileClassBuilder; }
 }
 
+/// Compile-time representation of a class, frame, contract, or enum, providing typed builders to add fields, methods, constructors, and marks.
 public class CompileClass {
     parent this public CompileTarget;
     contract this public TypeMeta, LockableCompileTarget, NoGcCompileTarget, CheckRequireCompileTarget;
 
-    override targetKind (string) { return "class"; }
+    public override targetKind (string) { return "class"; }
 
-    asClass (Class) { return classOf(none); }
-    override fqn (string) { return ""; }
-    override namespaceName (string) { return ""; }
-    override access (Access) { return Access.PUBLIC; }
+    public asClass (Class) { return classOf(none); }
+    public override fqn (string) { return ""; }
+    public override namespaceName (string) { return ""; }
+    public override access (Access) { return Access.PUBLIC; }
 
-    override isContract (bool) { return false; }
-    override isEnum (bool) { return false; }
-    override isFrame (bool) { return false; }
-    override isSealed (bool) { return false; }
-    override isAbstract (bool) { return false; }
-    override isLock (bool) { return false; }
-    override isNoGc (bool) { return false; }
-    override isCheckRequired (bool) { return false; }
-    override isPacked (bool) { return false; }
-    override isPrimitive (bool) { return false; }
-    override sizeOf (int) { return 0; }
+    public override isContract (bool) { return false; }
+    public override isEnum (bool) { return false; }
+    public override isFrame (bool) { return false; }
+    public override isSealed (bool) { return false; }
+    public override isAbstract (bool) { return false; }
+    public override isLock (bool) { return false; }
+    public override isNoGc (bool) { return false; }
+    public override isCheckRequired (bool) { return false; }
+    public override isPacked (bool) { return false; }
+    public override isPrimitive (bool) { return false; }
+    public override sizeOf (int) { return 0; }
 
-    override fieldCount (int) { return 0; }
-    override methodCount (int) { return 0; }
-    override fields (CompileField[]) { return []; }
-    override methods (CompileMethod[]) { return []; }
-    override constructors (CompileMethod[]) { return []; }
-    override parents (CompileClass[]) { return []; }
-    override contracts (CompileClass[]) { return []; }
+    public override fieldCount (int) { return 0; }
+    public override methodCount (int) { return 0; }
+    public override fields (CompileField[]) { return []; }
+    public override methods (CompileMethod[]) { return []; }
+    public override constructors (CompileMethod[]) { return []; }
+    public override parents (CompileClass[]) { return []; }
+    public override contracts (CompileClass[]) { return []; }
 
-    override hasField (bool) { -arg fieldName: string; return false; }
-    override hasMethod (bool) { -arg methodName: string; return false; }
-    override getField (CompileField?) { -arg fieldName: string; return null; }
-    override getMethod (CompileMethod?) { -arg methodName: string; return null; }
-    override getMethods (CompileMethod[]) { -arg methodName: string; return []; }
+    public override hasField (bool) { -arg fieldName: string; return false; }
+    public override hasMethod (bool) { -arg methodName: string; return false; }
+    public override getField (CompileField?) { -arg fieldName: string; return null; }
+    public override getMethod (CompileMethod?) { -arg methodName: string; return null; }
+    public override getMethods (CompileMethod[]) { -arg methodName: string; return []; }
 
-    override setNoGc { -arg enabled: bool; }
-    override setLock { -arg enabled: bool; }
-    override setCheckRequired { -arg enabled: bool; }
-    setPacked { -arg enabled: bool; }
-    setSealed { -arg enabled: bool; }
-    setAccess { -arg acc: Access; }
-    setMemoryColor { -arg color: MemoryColor; }
-    addMark { -arg markType: Class; }
-    addMark { -arg markName: string; }
+    public override setNoGc { -arg enabled: bool; }
+    public override setLock { -arg enabled: bool; }
+    public override setCheckRequired { -arg enabled: bool; }
+    public setPacked { -arg enabled: bool; }
+    public setSealed { -arg enabled: bool; }
+    public setAccess { -arg acc: Access; }
+    public setMemoryColor { -arg color: MemoryColor; }
+    public addMark { -arg markType: Class; }
+    public addMark { -arg markName: string; }
+    public addMark { -arg markObj: Mark; }
 
-    removeField { -arg fieldName: string; }
-    removeMethod { -arg methodName: string; }
-    removeMethod { -arg method: CompileMethod; }
-    addContract { -arg contractType: Class; }
-    addParent { -arg parentType: Class; }
+    public removeField { -arg fieldName: string; }
+    public removeMethod { -arg methodName: string; }
+    public removeMethod { -arg method: CompileMethod; }
+    public addContract { -arg contractType: Class; }
+    public addParent { -arg parentType: Class; }
 
-    methodBuilder (CompileMethodBuilder) { return new CompileMethodBuilder; }
-    fieldBuilder (CompileFieldBuilder) { return new CompileFieldBuilder; }
-    constructorBuilder (CompileConstructorBuilder) { return new CompileConstructorBuilder; }
-    destructorBuilder (CompileDestructorBuilder) { return new CompileDestructorBuilder; }
-    register (CompileClass) { return this; }
+    public methodBuilder (CompileMethodBuilder) { return new CompileMethodBuilder; }
+    public fieldBuilder (CompileFieldBuilder) { return new CompileFieldBuilder; }
+    public constructorBuilder (CompileConstructorBuilder) { return new CompileConstructorBuilder; }
+    public destructorBuilder (CompileDestructorBuilder) { return new CompileDestructorBuilder; }
+    public register (CompileClass) { return this; }
 }
 
+/// Compile-time representation of a field declaration, supporting type/access mutation and `select` AST binding inside template lambdas.
 public class CompileField {
     parent this public CompileTarget;
     contract this public FieldMeta, LockableCompileTarget, ClassManageableCompileTarget;
 
-    override targetKind (string) { return "field"; }
+    public override targetKind (string) { return "field"; }
 
-    override ownerClass (Class) { return classOf(none); }
-    override type (Class) { return classOf(none); }
-    override typeName (string) { return ""; }
-    override access (Access) { return Access.PUBLIC; }
-    override memoryColor (MemoryColor) { return MemoryColor.SAFE; }
+    public override ownerClass (Class) { return classOf(none); }
+    public override type (Class) { return classOf(none); }
+    public override typeName (string) { return ""; }
+    public override access (Access) { return Access.PUBLIC; }
+    public override memoryColor (MemoryColor) { return MemoryColor.SAFE; }
 
-    override isLock (bool) { return false; }
-    override isEmbody (bool) { return false; }
-    override isClassManage (bool) { return false; }
-    override isChain (bool) { return false; }
-    override hasInitializer (bool) { return false; }
+    public override isLock (bool) { return false; }
+    public override isEmbody (bool) { return false; }
+    public override isClassManage (bool) { return false; }
+    public override isChain (bool) { return false; }
+    public override hasInitializer (bool) { return false; }
 
-    override setLock { -arg enabled: bool; }
-    override setClassManage { -arg enabled: bool; }
-    setAccess { -arg acc: Access; }
-    setMemoryColor { -arg color: MemoryColor; }
-    setType { -arg t: Class; }
-    setInitializer { -arg expr: CodeExpr; }
-    addMark { -arg markType: Class; }
+    public override setLock { -arg enabled: bool; }
+    public override setClassManage { -arg enabled: bool; }
+    public setAccess { -arg acc: Access; }
+    public setMemoryColor { -arg color: MemoryColor; }
+    public setType { -arg t: Class; }
+    public setInitializer { -arg expr: CodeExpr; }
+    public addMark { -arg markType: Class; }
+    public addMark { -arg markObj: Mark; }
 
-    select (any) { -arg method: CompileMethod; return null; }
-    select (any) { return null; }
-    register (CompileField) { return this; }
+    public select (any) { -arg method: CompileMethod; return null; }
+    public select (any) { return null; }
+    public methodBuilder (CompileMethodBuilder) { return new CompileMethodBuilder; }
+    public register (CompileField) { return this; }
 }
 
+/// Compile-time representation of a method declaration, allowing mark processors to inspect parameters and modify signatures, defers, or bodies.
 public class CompileMethod {
     parent this public CompileTarget;
     contract this public MethodMeta, LockableCompileTarget, ClassManageableCompileTarget, NoGcCompileTarget, AsyncThreadCompileTarget;
 
-    override targetKind (string) { return "method"; }
+    public override targetKind (string) { return "method"; }
 
-    override ownerClass (Class) { return classOf(none); }
-    override returnType (Class) { return classOf(none); }
-    override returnTypeName (string) { return ""; }
-    override access (Access) { return Access.PUBLIC; }
-    override unifier (string) { return "0"; }
-    override paramCount (int) { return 0; }
-    override params (CompileParam[]) { return []; }
+    public override ownerClass (Class) { return classOf(none); }
+    public override returnType (Class) { return classOf(none); }
+    public override returnTypeName (string) { return ""; }
+    public override access (Access) { return Access.PUBLIC; }
+    public override unifier (string) { return "0"; }
+    public override paramCount (int) { return 0; }
+    public override params (CompileParam[]) { return []; }
 
-    override isLock (bool) { return false; }
-    override isEmbody (bool) { return false; }
-    override isClassManage (bool) { return false; }
-    override isNoGc (bool) { return false; }
-    override isAsync (bool) { return false; }
-    override isLazy (bool) { return false; }
-    override isConstructor (bool) { return false; }
-    override isDestructor (bool) { return false; }
-    override isAsyncThreadApplicate (bool) { return false; }
-    isAutoProviding (bool) { return false; }
+    public override isLock (bool) { return false; }
+    public override isEmbody (bool) { return false; }
+    public override isClassManage (bool) { return false; }
+    public override isNoGc (bool) { return false; }
+    public override isAsync (bool) { return false; }
+    public override isLazy (bool) { return false; }
+    public override isConstructor (bool) { return false; }
+    public override isDestructor (bool) { return false; }
+    public override isAsyncThreadApplicate (bool) { return false; }
+    public isAutoProviding (bool) { return false; }
 
-    override setNoGc { -arg enabled: bool; }
-    override setLock { -arg enabled: bool; }
-    override setClassManage { -arg enabled: bool; }
-    override setAsyncThreadApplicate { -arg enabled: bool; }
-    setAutoProviding { -arg enabled: bool; }
-    setAccess { -arg acc: Access; }
-    setUnifier { -arg uni: string; }
-    setReturnType { -arg t: Class; }
+    public override setNoGc { -arg enabled: bool; }
+    public override setLock { -arg enabled: bool; }
+    public override setClassManage { -arg enabled: bool; }
+    public override setAsyncThreadApplicate { -arg enabled: bool; }
+    public setAutoProviding { -arg enabled: bool; }
+    public setAccess { -arg acc: Access; }
+    public setUnifier { -arg uni: string; }
+    public setReturnType { -arg t: Class; }
 
-    appendArguments { -arg args: CompileArgument[]; }
-    addArgument { -arg arg: CompileArgument; }
-    addRequire { -arg condition: CodePredicate; }
-    addEnsure { -arg condition: CodePredicate; }
-    addDefer { -arg kind: DeferKind; -arg code: CodeBlock; }
-    prependBody { -arg code: CodeBlock; }
-    appendBody { -arg code: CodeBlock; }
-    replaceBody { -arg code: CodeBlock; }
-    register (CompileMethod) { return this; }
+    public appendArguments { -arg args: CompileArgument[]; }
+    public addArgument { -arg arg: CompileArgument; }
+    public addRequire { -arg condition: CodePredicate; }
+    public addEnsure { -arg condition: CodePredicate; }
+    public addDefer { -arg kind: DeferKind; -arg code: CodeBlock; }
+    public prependBody { -arg code: CodeBlock; }
+    public appendBody { -arg code: CodeBlock; }
+    public replaceBody { -arg code: CodeBlock; }
+    public register (CompileMethod) { return this; }
 }
 
+/// Compile-time representation of a method parameter, supporting `select` binding inside generated method bodies.
 public class CompileParam {
     parent this public CompileTarget;
     contract this public ParamMeta, LockableCompileTarget, AsyncThreadCompileTarget;
 
-    override targetKind (string) { return "param"; }
+    public override targetKind (string) { return "param"; }
 
-    ownerMethod (string) { return ""; }
-    override type (Class) { return classOf(none); }
-    override typeName (string) { return ""; }
-    override memoryColor (MemoryColor) { return MemoryColor.SAFE; }
+    public ownerMethod (string) { return ""; }
+    public override type (Class) { return classOf(none); }
+    public override typeName (string) { return ""; }
+    public override memoryColor (MemoryColor) { return MemoryColor.SAFE; }
 
-    override isLock (bool) { return false; }
-    override isLink (bool) { return false; }
-    override isProvided (bool) { return false; }
-    override hasDefault (bool) { return false; }
-    override isAsyncThreadApplicate (bool) { return false; }
+    public override isLock (bool) { return false; }
+    public override isLink (bool) { return false; }
+    public override isProvided (bool) { return false; }
+    public override hasDefault (bool) { return false; }
+    public override isAsyncThreadApplicate (bool) { return false; }
 
-    override setLock { -arg enabled: bool; }
-    override setAsyncThreadApplicate { -arg enabled: bool; }
+    public override setLock { -arg enabled: bool; }
+    public override setAsyncThreadApplicate { -arg enabled: bool; }
 
-    select (any) { -arg method: CompileMethod; return null; }
-    select (any) { return null; }
+    public select (any) { -arg method: CompileMethod; return null; }
+    public select (any) { return null; }
 }
 
+/// Compile-time representation of a local variable declaration inside a method body.
 public class CompileVar {
     parent this public CompileTarget;
     contract this public LockableCompileTarget, CheckRequireCompileTarget;
 
-    override targetKind (string) { return "var"; }
+    public override targetKind (string) { return "var"; }
 
-    type (Class) { return classOf(none); }
-    typeName (string) { return ""; }
+    public type (Class) { return classOf(none); }
+    public typeName (string) { return ""; }
 
-    override isLock (bool) { return false; }
-    override isCheckRequired (bool) { return false; }
-    isUsed (bool) { return false; }
+    public override isLock (bool) { return false; }
+    public override isCheckRequired (bool) { return false; }
+    public isUsed (bool) { return false; }
 
-    override setLock { -arg enabled: bool; }
-    override setCheckRequired { -arg enabled: bool; }
+    public override setLock { -arg enabled: bool; }
+    public override setCheckRequired { -arg enabled: bool; }
 }
 
+/// Compile-time representation of a statement (such as tuple unpacking or control flow) inspected by statement-level mark processors.
 public class CompileStmt {
     parent this public CompileTarget;
 
-    override targetKind (string) { return "stmt"; }
+    public override targetKind (string) { return "stmt"; }
 
-    isLoop (bool) { return false; }
-    isFullSplit (bool) { return false; }
+    public isLoop (bool) { return false; }
+    public isFullSplit (bool) { return false; }
 
-    setFullSplit { -arg enabled: bool; }
+    public setFullSplit { -arg enabled: bool; }
 }

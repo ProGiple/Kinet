@@ -6,3 +6,4 @@ src/build/
 project.tar
 *.kbc
 *.o
+examples/*

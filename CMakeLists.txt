@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(kinet VERSION 0.6.3 LANGUAGES CXX)
+project(kinet VERSION 1.2.0 LANGUAGES CXX)
 
 find_package(Threads REQUIRED)
 
@@ -12,10 +12,15 @@ target_sources(kinet-core INTERFACE
         ${CMAKE_CURRENT_SOURCE_DIR}/libs/kinet-core/include/kinet/core/Span.h
         ${CMAKE_CURRENT_SOURCE_DIR}/libs/kinet-core/include/kinet/core/Diagnostics.hpp
         ${CMAKE_CURRENT_SOURCE_DIR}/libs/kinet-core/include/kinet/core/PropsConfig.hpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/libs/kinet-core/include/kinet/core/PackageFetcher.hpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/libs/kinet-core/include/kinet/core/ProjectTemplate.hpp
         ${CMAKE_CURRENT_SOURCE_DIR}/libs/kinet-core/include/kinet/core/StdlibLoader.hpp
 )
 target_include_directories(kinet-core INTERFACE
         ${CMAKE_CURRENT_SOURCE_DIR}/libs/kinet-core/include
+)
+target_compile_definitions(kinet-core INTERFACE
+        KINET_VERSION="${PROJECT_VERSION}"
 )
 
 add_library(kinet-frontend STATIC
@@ -63,20 +68,43 @@ add_library(kinet-vm STATIC
         libs/kinet-vm/include/kinet/vm/Heap.hpp
         libs/kinet-vm/include/kinet/vm/Vm.hpp
         libs/kinet-vm/include/kinet/vm/MarkProcessorBridge.hpp
+        libs/kinet-vm/include/kinet/vm/SqliteEngine.hpp
+        libs/kinet-vm/include/kinet/vm/MysqlEngine.hpp
         libs/kinet-vm/src/Vm.cpp
 )
 target_include_directories(kinet-vm PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/libs/kinet-vm/include
 )
-target_link_libraries(kinet-vm PUBLIC kinet-ir Threads::Threads)
+target_link_libraries(kinet-vm PUBLIC kinet-ir Threads::Threads ${CMAKE_DL_LIBS})
+
+add_library(kinet-rt STATIC
+        libs/kinet-rt/include/kinet/rt/KinetRt.h
+        libs/kinet-rt/src/KinetRt.cpp
+)
+target_include_directories(kinet-rt PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/libs/kinet-rt/include
+)
+target_link_libraries(kinet-rt PUBLIC kinet-vm)
+
+add_library(kinet-backend STATIC
+        libs/kinet-backend/include/kinet/backend/JitEngine.hpp
+        libs/kinet-backend/include/kinet/backend/LlvmAotEmitter.hpp
+        libs/kinet-backend/src/JitEngine.cpp
+        libs/kinet-backend/src/LlvmAotEmitter.cpp
+)
+target_include_directories(kinet-backend PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/libs/kinet-backend/include
+)
+target_link_libraries(kinet-backend PUBLIC kinet-rt)
+target_compile_definitions(kinet-backend PRIVATE KINET_RT_LIB_PATH="$<TARGET_FILE:kinet-rt>")
 
 add_executable(kn apps/kinet-cli/src/main.cpp)
-target_link_libraries(kn PRIVATE kinet-vm)
+target_link_libraries(kn PRIVATE kinet-backend)
 target_compile_definitions(kn PRIVATE KINET_STDLIB_DIR="${CMAKE_CURRENT_SOURCE_DIR}/stdlib")
 
 enable_testing()
 add_executable(kn_tests tests/main.cpp)
-target_link_libraries(kn_tests PRIVATE kinet-vm)
+target_link_libraries(kn_tests PRIVATE kinet-backend)
 target_compile_definitions(kn_tests PRIVATE KINET_STDLIB_DIR="${CMAKE_CURRENT_SOURCE_DIR}/stdlib")
 add_test(NAME kinet_suite COMMAND kn_tests)
 
@@ -85,6 +113,12 @@ if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(kinet-sema PRIVATE -Wall -Wextra -Wpedantic)
     target_compile_options(kinet-ir PRIVATE -Wall -Wextra -Wpedantic)
     target_compile_options(kinet-vm PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(kinet-rt PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(kinet-backend PRIVATE -Wall -Wextra -Wpedantic)
     target_compile_options(kn PRIVATE -Wall -Wextra -Wpedantic)
     target_compile_options(kn_tests PRIVATE -Wall -Wextra -Wpedantic)
 endif()
+
+include(GNUInstallDirs)
+install(TARGETS kn RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(DIRECTORY stdlib/ DESTINATION ${CMAKE_INSTALL_DATADIR}/kinet/stdlib)

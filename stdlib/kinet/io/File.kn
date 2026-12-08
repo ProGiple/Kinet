@@ -1,5 +1,6 @@
 namespace kinet.io;
 
+/// Checked exception thrown on filesystem open, read, write, or delete failures.
 *no-gc
 public class IOException {
     parent this public CheckedException;
@@ -10,52 +11,102 @@ public class IOException {
     }
 }
 
+*native
+/// Deterministic `scoped` reader for streaming text from a file on disk.
+/// Implements `Closeable` and automatically closes the underlying file descriptor in its `destructor`.
 *no-gc
 public scoped class FileReader {
-    read (string~) {
+    contract this public Closeable;
+    
+    public read (string~) {
         -arg maxBytes: int = 4096;
         return "";
     }
 
-    readAll (string~) {
+    public readAll (string~) {
         return "";
     }
 
-    close {}
+    public close {}
     destructor {}
 }
 
+*native
+/// Deterministic `scoped` writer for writing or appending UTF-8 text to a file on disk.
+/// Implements `Closeable` and `Flushable`, releasing the OS handle automatically on scope exit.
 *no-gc
 public scoped class FileWriter {
-    write (bool~) {
+    contract this public Closeable, Flushable;
+    public write (bool~) {
         -arg data: string;
         return true;
     }
 
-    append (bool~) {
+    public append (bool~) {
         -arg data: string;
         return true;
     }
 
-    flush {}
-    close {}
+    public flush {}
+    public close {}
     destructor {}
 }
 
+*native
+/// Represents a filesystem path handle with convenience methods to query existence/size, read/write text, or open readers/writers.
 *no-gc
 public scoped class File {
     constructor {
         -arg path: string;
     }
 
-    path (string) { return ""; }
-    exists (bool) { return false; }
-    size (long~) { return 0 as long; }
-    readAll (string~) { return ""; }
-    write (bool~) { -arg content: string; return true; }
-    append (bool~) { -arg content: string; return true; }
-    remove (bool~) { return true; }
-    openReader (FileReader~) { return new FileReader; }
-    openWriter (FileWriter~) { -arg append: bool = false; return new FileWriter; }
+    public path (string) { return ""; }
+    public exists (bool) { return false; }
+    public size (long~) { return 0L; }
+    public readAll (string~) { return ""; }
+    public write (bool~) { -arg content: string; return true; }
+    public append (bool~) { -arg content: string; return true; }
+    public remove (bool~) { return true; }
+    public openReader (FileReader~) { return new FileReader; }
+    public openWriter (FileWriter~) { -arg append: bool = false; return new FileWriter; }
+    destructor {}
+}
+
+*native
+/// Buffered text writer supporting `print`, `println`, `flush`, and deterministic `close` in its `destructor`.
+*no-gc
+public scoped class PrintWriter {
+    contract this public Closeable, Flushable;
+    constructor {
+        -arg path: string;
+        -arg append: bool = false;
+    }
+
+    public print { -arg value: any; }
+    public println { -arg value: any = ""; }
+    public flush {}
+    public close {}
+    destructor {}
+}
+
+*native
+/// Token-based and line-based text scanner implementing `Iterable<string>` and `Closeable`.
+/// Can scan either an in-memory string or a file on disk and closes file resources automatically when leaving scope.
+*no-gc
+public scoped class Scanner {
+    contract this public Iterator<string>, Closeable;
+    constructor {
+        -arg source: string = "";
+        -arg fromFile: bool = false;
+    }
+
+    public hasNext (bool) { return false; }
+    public next (string) { return ""; }
+    public nextLine (string) { return ""; }
+    public nextInt (int) { return 0; }
+    public nextLong (long) { return 0L; }
+    public nextDouble (double) { return 0.0; }
+    public nextBool (bool) { return false; }
+    public close {}
     destructor {}
 }

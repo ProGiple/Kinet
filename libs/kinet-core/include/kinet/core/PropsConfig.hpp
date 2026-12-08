@@ -2,18 +2,28 @@
 
 #include <cstdint>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
 namespace kinet::core {
 
-struct ProjectProps {
-    int32_t maxStructuresPerFile = -1; // -1 = unlimited
-    bool disableGC = false;
-    bool checkInfiniteLoops = true;
-    std::vector<std::string> depends{};
-    std::vector<std::string> plugins{};
-    std::unordered_set<std::string> bannedAccessModifiers{};
+enum class TargetMode : uint8_t {
+    VM = 0,
+    JIT = 1,
+    AOT = 2,
 };
 
-} // namespace kinet::core
+struct ProjectProps {
+    int32_t maxStructuresPerFile = -1;
+    bool disableGC = false;
+    bool checkInfiniteLoops = true;
+    bool strictWarnings = false;
+    bool strictUnknownMarks = true;
+    TargetMode targetMode = TargetMode::VM;
+    std::string entry{};
+    std::string output{};
+    std::vector<std::string> depends{};
+    std::vector<std::string> plugins{};
+    std::vector<std::string> repositories{};
+};
+
+}

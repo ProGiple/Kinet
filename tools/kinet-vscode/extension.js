@@ -405,7 +405,7 @@ function computeSemanticTokens(sourceText, symbolIndex = []) {
         }
 
         // Skip namespace/import lines separately as namespace tokens.
-        const nsMatch = /^(\s*)(namespace|import)\s+([A-Za-z_][A-Za-z0-9_.*#]*)/.exec(line);
+        const nsMatch = /^(\s*)(namespace|import)\s+([A-Za-z_][A-Za-z0-9_.*#!]*)/.exec(line);
         if (nsMatch && !inBlockComment) {
             const nsCol = nsMatch[1].length + nsMatch[2].length + 1;
             const rawPath = nsMatch[3].replace(/(\.\*|\*)$/, '');
@@ -587,12 +587,17 @@ function computeAutoImportEdit(sourceText, typeSym, style = 'explicit') {
     if (typeSym.namespace === 'kinet.core') return null;
 
     const lines = sourceText.split(/\r?\n/);
-    const explicitImport = `import ${typeSym.fqn};`;
+    const fileStem = typeSym.filePath ? path.basename(typeSym.filePath, '.kn') : typeSym.name;
+    const fileImport = `import ${typeSym.namespace}.${fileStem};`;
+    const explicitImport = fileStem === typeSym.name
+        ? fileImport
+        : `import ${typeSym.namespace}.${fileStem}#!${typeSym.name};`;
     const wildcardImport = `import ${typeSym.namespace}.*;`;
+    const recursiveImport = `import ${typeSym.namespace}.*.*;`;
 
     for (const ln of lines) {
         const t = ln.trim();
-        if (t === explicitImport || t === wildcardImport) return null;
+        if (t === explicitImport || t === fileImport || t === wildcardImport || t === recursiveImport) return null;
         if (t === `namespace ${typeSym.namespace};`) return null;
     }
 
@@ -791,7 +796,11 @@ function activate(context) {
             }
             const combined = `${stdout || ''}\n${stderr || ''}`;
             const parsed = parseDiagnosticsOutput(combined);
-            const diags = parsed.map(d => {
+            const docBase = path.basename(doc.uri.fsPath);
+            const targetBase = path.basename(targetFile);
+            const diags = parsed
+                .filter(d => !d.file || path.basename(d.file) === docBase || path.basename(d.file) === targetBase)
+                .map(d => {
                 const lineIdx = Math.max(0, d.line - 1);
                 const colIdx = Math.max(0, d.column - 1);
                 const lineLen = lineIdx < doc.lineCount ? doc.lineAt(lineIdx).text.length : colIdx + 1;
@@ -824,14 +833,25 @@ function activate(context) {
         }
         const doc = editor.document;
         const doExec = () => {
-            const { compiler, stdlib, root } = resolveCompilerAndStdlib();
+            const { compiler, stdlib } = resolveCompilerAndStdlib();
+            let runDir = path.dirname(doc.uri.fsPath);
+            let curDir = runDir;
+            for (let up = 0; up < 8 && curDir; up++) {
+                if (fs.existsSync(path.join(curDir, 'props.kn'))) {
+                    runDir = curDir;
+                    break;
+                }
+                const parentDir = path.dirname(curDir);
+                if (!parentDir || parentDir === curDir) break;
+                curDir = parentDir;
+            }
             const termName = 'Kinet';
             let term = vscode.window.terminals.find(t => t.name === termName);
-            if (!term) term = vscode.window.createTerminal({ name: termName, cwd: root || path.dirname(doc.uri.fsPath) });
+            if (!term) term = vscode.window.createTerminal({ name: termName, cwd: runDir });
             term.show(true);
             const envPrefix = stdlib ? `KINET_STDLIB_DIR="${stdlib}" ` : '';
             const quotedArgs = args.map(a => `"${a}"`).join(' ');
-            term.sendText(`${envPrefix}"${compiler}" ${quotedArgs}`);
+            term.sendText(`cd "${runDir}" && ${envPrefix}"${compiler}" ${quotedArgs}`);
         };
         if (doc.isDirty) doc.save().then(doExec);
         else doExec();

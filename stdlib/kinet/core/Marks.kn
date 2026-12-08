@@ -1,5 +1,6 @@
 namespace kinet.core;
 
+/// Target kinds to which a Kinet `*mark` can be restricted via `*applicate`.
 *no-gc
 public enum Application {
     CLASS;
@@ -19,61 +20,91 @@ public enum Application {
     ANY;
 }
 
+/// Restricts which AST targets (`Application` values) a mark may be applied to.
 *applicate <- Application.MARK
 public mark Applicate {
     field targets: Application[];
 }
 
+/// Allows a mark to be applied multiple times to the same target and enables batch processor execution.
 *applicate <- Application.MARK
 public mark Repeatable {}
 
+/// Retains a mark's metadata at runtime for inspection via `Class` reflection.
 *applicate <- Application.MARK
 public mark Runtime {}
 
+/// Controls execution priority ordering between multiple mark processors (lower values run first).
 *applicate <- Application.MARK, Application.MARK_PROCESSOR
 public mark Order {
     field priority: int;
 }
 
+/// Disables garbage collection within the annotated class or method, defaulting local variables to `scoped`.
 *applicate <- Application.TYPE_DECL, Application.METHOD
 public mark NoGc {}
 
+/// Indicates that a stdlib class or method is implemented natively by the Kinet VM runtime.
+*applicate <- Application.TYPE_DECL, Application.METHOD
+public mark Native {}
+
+/// Marks an exception class or local variable as requiring explicit handling in `try` or `T~` propagation.
 *applicate <- Application.CLASS, Application.VAR
 public mark CheckRequire {}
 
+/// Packs frame bit-fields (`bit[N]`, `sbit[N]`, `bool`, integers) linearly with zero padding.
 *applicate <- Application.FRAME
 public mark Packed {}
 
+/// Generates boilerplate data-class helpers (such as field setters) on the annotated class or frame.
 *applicate <- Application.CLASS, Application.FRAME
 public mark Data {}
 
+/// Requests generation of a constructor accepting all fields of the annotated class or frame.
 *applicate <- Application.CLASS, Application.FRAME
 public mark AllArgsConstructor {}
 
+/// Generates `set<FieldName>` mutator methods for non-`lock` fields on the target field or class.
 *applicate <- Application.FIELD, Application.CLASS, Application.FRAME
 public mark Setter {}
 
+/// Generates `get<FieldName>` accessor methods for fields on the target field or class.
+*applicate <- Application.FIELD, Application.CLASS, Application.FRAME
+public mark Getter {}
+
+/// Marks a generic type parameter as covariant (producer-only).
 *applicate <- Application.GENERIC_PARAM
 public mark Out {}
 
+/// Marks a generic type parameter as contravariant (consumer-only).
 *applicate <- Application.GENERIC_PARAM
 public mark In {}
 
+/// Enforces exact arity matching when unpacking tuples into variables.
 *applicate <- Application.VAR, Application.STMT
 public mark FullSplit {}
 
+/// Configures a method or parameter to execute on an asynchronous worker thread.
 *applicate <- Application.METHOD, Application.PARAM
 public mark AsyncThread {
     field executor: any = null;
 }
 
+/// Automatically forwards matching `provided` context variables from caller to callee.
 *applicate <- Application.METHOD
 public mark AutoProviding {}
 
+/// Enables debug tracing metadata for the annotated declaration or statement.
 *applicate <- Application.TYPE_DECL, Application.METHOD, Application.STMT
+*runtime
 public mark Debug {}
 
+/// Associates a method with a project `props.kn` configuration path.
 *applicate <- Application.METHOD
 public mark Props {
     field path: string;
+}
+
+*applicate <- Application.TYPE_DECL, Application.METHOD, Application.FIELD, Application.STMT, Application.VAR
+public mark Utility {
 }

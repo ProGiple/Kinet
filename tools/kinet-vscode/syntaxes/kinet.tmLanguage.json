@@ -119,7 +119,7 @@
     "declarations": {
       "patterns": [
         {
-          "match": "\\b(namespace|import)\\s+([A-Za-z_][A-Za-z0-9_.*#]*)",
+          "match": "\\b(namespace|import)\\s+([A-Za-z_][A-Za-z0-9_.*#!]*)",
           "captures": {
             "1": {
               "name": "keyword.control.import.kinet"

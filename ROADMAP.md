@@ -1,7 +1,7 @@
 # Kinet Development Roadmap
 
-## Completed (Stages 1 – 6.4a, 178/178 tests passing)
-- **Frontend & Core:** Lexer, Pratt Parser, `props.kn` loader (`maxStructuresPerFile`, `disableGC`, `manageAccess`), `import` (`*`, `#`), strict numeric typing, `as` smart-casting, prohibition of variable shadowing.
+## Completed (Stages 1 – 7, 193/193 tests passing)
+- **Frontend & Core:** Lexer, Pratt Parser, `props.kn` loader (`maxStructuresPerFile`, `disableGC`), `import` (`*`, `#`), strict numeric typing, `as` smart-casting, prohibition of variable shadowing.
 - **OOP & Type System:** Family Tree extending (no class diamonds + secondary base vtable specialization), `chain field`, `contract`, `embody`, `sealed`, `lambda-contract`, `template` (duck typing), `enum`, `frame` algebra (`+`/`-`), `*packed` frames (`bit[N]`/`sbit[N]` + `sizeOf`), zero-alloc union types (`||`), `when`/`that` exhaustiveness, `provide`/`provided`/`*auto-providing`, compile-time `phase` & atomic `shared phase` (`PhaseCas`).
 - **Memory & Exceptions:** Tri-color incremental Mark-and-Sweep GC + `SlabAllocator`, chunked `arena` + escape analysis, stack-unwinding `throw`/`try` + LIFO `defer` (`always`/`return`/`exception`) + zero-alloc `Exceptional<T>` (`T~`), 24B SSO/Static/Heap `StringFrame` + `$[expr]` interpolation.
 - **Compiler & Metaprogramming:** AST constant folding, dead branch elimination, static `arena` pre-sizing, peephole bytecode optimizer (jump-threading + dead-code elimination), binary `.kbc` serializer (`kn build` / `kn run file.kbc`), `lazy` methods (`Lazy<T>`) & `lazy class-manage` locals, `mark-processor` with child target navigation, lambda AST templates, meta-mark composition, `compileFinish`, unified `ReflectTarget`/`TypeMeta`/`FieldMeta`/`MethodMeta`/`ParamMeta` reflection, runtime `Class`/`Types`, typed builders (`CompileArgument`, `methodBuilder`, `fieldBuilder`, `constructorBuilder`, `destructorBuilder`, `classBuilder`), return-type auto-inference, and in-place AST mutations.
@@ -32,7 +32,7 @@
 ### Stage 6.2 — Concurrency & Multithreading
 - [x] `scoped class Thread` (explicit `.start`, deterministic `join` in `destructor`, `*no-gc` execution without GC safepoints).
 - [x] `Channel<T>` (thread-safe MPMC queue enforcing move semantics for `scoped` and `phase` objects + compile-time `use-after-move`).
-- [x] `AtomicInt`, `AtomicBool`, `Shared<T>` (atomic ref-counted pointer for `*no-gc`), thread-safe `lazy class-manage` (`OnceLock`).
+- [x] `AtomicInt`, `AtomicBool`, `Shared<T>` (atomic ref-counted pointer for `*no-gc`), thread-safe `lazy class-manage` (`OnceLock`), `contract Lock` (`acquire`, `release`, `tryAcquire`), pure-Kinet `SpinLock`, and `*native` `MutexLock` (`std::mutex` with RAII destructor).
 - [x] `Tasks.scope` (structured concurrency allowing safe zero-copy `link` borrows across child tasks) and `async` / `wait` (`Incoming<T>`).
 
 ### Stage 6.3a — `*runtime` Marks & `runtimeExecute`
@@ -53,13 +53,20 @@
 - [x] Monomorphize fields, constructors, methods, layouts, and vtables for concrete instantiations (`Box<int>`, `Box<string>`, `Pair<K, V>`, nested `Box<Pair<int, string>>`, `T[]`, `T?`) with zero collisions and zero leaks.
 
 ### Stage 6.4b — `kinet.net.http`
-- [ ] Non-blocking TCP/HTTP engine (`epoll`/`poll` + zero-copy parser over 24B `StringFrame`).
-- [ ] `scoped class HttpClient` (keep-alive pool) & `scoped class HttpServer` with reusable per-request `arena`.
-- [ ] Both routing styles: minimalist (`server.get <- "/ping", ([ctx] => { ... });`) and declarative controllers via `mark-processor` (`*controller`, `*get`, `*post`, `*path`, `*body`).
+- [x] Non-blocking TCP/HTTP engine (`epoll`/`poll` + zero-copy parser over 24B `StringFrame`).
+- [x] `scoped class HttpClient` (keep-alive pool) & `scoped class HttpServer` with reusable per-request `arena`.
+- [x] Both routing styles: minimalist (`server.get <- "/ping", ([ctx] => { ... });`) and declarative controllers via `mark-processor` (`*controller`, `*get`, `*post`, `*path`, `*body`).
 
 ### Stage 6.5 — Core Standard Library & Release v1.0
-- [ ] `Console.readLine`, `Console.readInt`, `Console.readDouble`, `Console.readBool`.
-- [ ] Java-style standard library (`kinet.util`): `List<T>`, `HashMap<K, V>`, `Set<T>`, `Math`, `Time`, `Json`.
+- [x] `*native` mark (`Marks.kn`) for stdlib types/methods backed by native VM `HostCall`s.
+- [x] `Console.read` (whitespace-delimited like `std::cin`), `Console.readLine` (`std::getline`), `Console.readInt`, `Console.readLong`, `Console.readDouble`, `Console.readBool` (whitespace-delimited).
+- [x] `kinet.io`: `scoped class PrintWriter` (`print`, `println`, `flush`, `close`) & `scoped class Scanner` (`hasNext`, `next`, `nextLine`, `nextInt`, `nextLong`, `nextDouble`, `nextBool`, `close`) with auto-close in destructors.
+- [x] Java-style standard library (`kinet.util` split into `Collections.kn`, `Math.kn`, `Time.kn`, `Json.kn`):
+  - `Collections.kn`: 100% pure-Kinet collections (zero `*native`) over `new T[size]`, `hashCode`, `equals`, `Iterable<T>` & `Iterator<T>`: contracts `Collection<T>`, `List<T>`, `Set<T>`, `Queue<T>`, `Map<K, V>`; single-threaded `ArrayList<T>`, `HashSet<T>`, `HashMap<K, V>`, `ArrayDeque<T>`, `Stack<T>`; thread-safe `ConcurrentList<T>`, `ConcurrentSet<T>`, `ConcurrentMap<K, V>`, `ConcurrentQueue<T>` guarded by `MutexLock`.
+  - `Math.kn`: constants (`PI`, `E`, `TAU`, `LN2`, `LN10`, `SQRT2`, `DEG_TO_RAD`, `RAD_TO_DEG`), pure-Kinet utilities (`abs*`, `min*`, `max*`, `clamp*`, `sign*`, `toRadians`, `toDegrees`, `lerp`, `isEven`, `isOdd`, `gcd`, `lcm`, `factorial`), and `*native` libm/RNG (`sqrt`, `cbrt`, `pow`, `exp`, `log*`, `floor`, `ceil`, `round`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `hypot`, `random`).
+  - `Time.kn`: pure-Kinet `Duration`, `Instant`, `Stopwatch` + `*native` clock/sleep (`Time.nowMillis`, `Time.nowNanos`, `Time.sleepMillis`).
+  - `Json.kn`: 100% pure-Kinet recursive-descent JSON validator/scanner/escaper (`JsonType`, `Json.isValid`, `Json.getString`, `Json.getInt`, `Json.getBool`, `Json.escape`) over `string` (`charAt`, `charCodeAt`, `substring`, `indexOf`, `startsWith`, `endsWith`, `trim`).
 
-### Stage 7 (Post-v1.0) — Dual JIT + AOT Backend
-- [ ] Extract `libkinet-rt` C-ABI runtime + LLVM/Cranelift backend selectable via `props.kn` (`targetMode = VM | JIT | AOT`) and `kn build --aot`.
+### Stage 7 (v1.0) — Dual JIT + AOT Backend
+- [x] Extract `libkinet-rt` C-ABI runtime (`libs/kinet-rt`) + native x86-64 JIT (`JitEngine`) + LLVM IR `.ll` AOT compiler & standalone ELF builder (`LlvmAotEmitter`) selectable via `props.kn` (`targetMode = TargetMode.VM | TargetMode.JIT | TargetMode.AOT`) and CLI flags (`--vm`, `--jit`, `--aot`, `--emit-llvm`, `kn build --aot`).
+- [x] CMake presets (`CMakePresets.json`: `debug`, `release`, `relwithdebinfo`) and first standalone Kinet console app (`examples/kinet_cli_app.kn`).

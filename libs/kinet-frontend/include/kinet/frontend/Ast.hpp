@@ -21,25 +21,23 @@ using ExprPtr = std::unique_ptr<Expr>;
 using StmtPtr = std::unique_ptr<Stmt>;
 using DeclPtr = std::unique_ptr<Decl>;
 
-// ==================== Types ====================
-
 struct TypeRef {
     core::Span span{};
     std::string_view name{};
     std::vector<TypeRef> typeArgs{};
     bool isTuple = false;
-    bool isUnion = false;                    // A || B
+    bool isUnion = false;
     bool isArray = false;
+    bool elemNullable = false;
+    bool elemNonNull = false;
     bool isNullable = false;
     bool isNonNull = false;
     bool isExceptional = false;
-    bool isExactType = false;                // lock Type (запрет полиморфизма)
-    uint8_t bitWidth = 0;                    // bit[N] / sbit[N] (1..64)
-    std::vector<std::string_view> phaseNames{}; // Obj@Opened or Obj@(Opened || Active)
-    std::optional<TokenKind> memoryColor{};  // safe / manual / scoped на типе
+    bool isExactType = false;
+    uint8_t bitWidth = 0;
+    std::vector<std::string_view> phaseNames{};
+    std::optional<TokenKind> memoryColor{};
 };
-
-// ==================== Expressions ====================
 
 struct LiteralExpr {
     TokenKind kind = TokenKind::Eof;
@@ -84,13 +82,14 @@ struct IndexExpr {
 };
 
 struct CallArg {
-    std::optional<std::string_view> name{}; // Именованный аргумент `timeout: 5000`
+    std::optional<std::string_view> name{};
     ExprPtr value{};
     core::Span span{};
 };
 
 struct CallExpr {
     ExprPtr callee{};
+    std::vector<TypeRef> genericArgs{};
     std::vector<CallArg> args{};
     bool isFlowCall = true;
 };
@@ -98,6 +97,8 @@ struct CallExpr {
 struct NewExpr {
     TypeRef type{};
     std::optional<std::string_view> unifier{};
+    ExprPtr arraySize{};
+    std::vector<CallArg> fieldInits{};
 };
 
 struct UnifierExpr {
@@ -108,15 +109,19 @@ struct UnifierExpr {
 struct CastExpr {
     ExprPtr expr{};
     TypeRef targetType{};
-    std::optional<std::string_view> binding{}; // x as Type alias
+    std::optional<std::string_view> binding{};
 };
 
 struct ArrayLiteralExpr {
     std::vector<ExprPtr> elements{};
 };
 
+struct TupleExpr {
+    std::vector<ExprPtr> elements{};
+};
+
 struct BuiltinOpExpr {
-    std::string_view opName{}; // classOf / wordOf / nameOf / sizeOf
+    std::string_view opName{};
     std::string_view target{};
     std::optional<TypeRef> targetType{};
 };
@@ -141,7 +146,7 @@ struct WhenBranch {
     std::vector<ExprPtr> patterns{};
     std::optional<TypeRef> typePattern{};
     std::optional<std::string_view> typeBinding{};
-    std::optional<std::string_view> phasePattern{}; // as @Opened
+    std::optional<std::string_view> phasePattern{};
     ExprPtr guard{};
     StmtPtr body{};
     ExprPtr exprBody{};
@@ -154,6 +159,7 @@ struct WhenExpr {
 
 struct CopyExpr {
     ExprPtr operand{};
+    std::vector<CallArg> fieldInits{};
 };
 
 struct WaitExpr {
@@ -199,6 +205,7 @@ using ExprNode = std::variant<
     UnifierExpr,
     CastExpr,
     ArrayLiteralExpr,
+    TupleExpr,
     BuiltinOpExpr,
     FunExpr,
     LoopExpr,
@@ -216,14 +223,11 @@ struct Expr {
     ExprNode node;
 };
 
-// Метки используют CallArg (позиционные, именованные и T[]-варарги — как у методов)
 struct Mark {
     core::Span span{};
     std::string_view name{};
     std::vector<CallArg> args{};
 };
-
-// ==================== Statements ====================
 
 struct BlockStmt {
     std::vector<StmtPtr> statements{};
@@ -399,8 +403,6 @@ struct Stmt {
     StmtNode node;
 };
 
-// ==================== Declarations ====================
-
 struct GenericParam {
     core::Span span{};
     std::vector<Mark> marks{};
@@ -456,9 +458,11 @@ struct MethodDecl {
     bool isDestructor = false;
     std::string externLib{};
 
-    std::vector<std::string_view> requiredPhases{}; // phase Opened || Active method
+    std::vector<std::string_view> requiredPhases{};
     std::optional<std::string_view> overrideQualifier{};
+    std::optional<TypeRef> extensionTargetType{};
     std::string_view name{};
+    std::vector<GenericParam> genericParams{};
     std::optional<std::string_view> unifier{};
     std::vector<TypeRef> returnTypes{};
 
@@ -478,7 +482,7 @@ struct MethodDecl {
     };
 
     struct FrameAlgebraOp {
-        bool isAdd = false; // true = '+', false = '-'
+        bool isAdd = false;
         std::string_view name{};
         core::Span span{};
     };
@@ -514,6 +518,7 @@ struct ImportDecl {
     std::vector<std::string_view> path{};
     std::optional<std::string_view> symbol{};
     bool isWildcard = false;
+    bool isRecursiveWildcard = false;
     bool isForeign = false;
     std::string foreignHeader{};
     std::string foreignLib{};
@@ -531,6 +536,7 @@ struct Decl {
 };
 
 struct Program {
+    std::string sourcePath{};
     std::vector<std::string_view> namespacePath{};
     std::vector<ImportDecl> imports{};
     std::vector<DeclPtr> declarations{};
@@ -561,4 +567,4 @@ DeclPtr makeDecl(core::Span span, T&& node) {
     });
 }
 
-} // namespace kinet::frontend
+}

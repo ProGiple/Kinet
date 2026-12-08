@@ -42,7 +42,6 @@ private:
             if (n == 0) return;
             bool changed = false;
 
-            // 1. Jump-to-jump threading
             for (size_t i = 0; i < n; ++i) {
                 const uint32_t inst = fn.code[i];
                 const OpCode op = decodeOp(inst);
@@ -69,7 +68,6 @@ private:
                 }
             }
 
-            // 2. Collect all branch / exception handler targets
             std::vector<uint8_t> isTarget(n, 0u);
             isTarget[0] = 1u;
             for (size_t i = 0; i < n; ++i) {
@@ -87,7 +85,6 @@ private:
                 if (eh.tryEnd < n)    isTarget[eh.tryEnd] = 1u;
             }
 
-            // 3. Dead code + local peepholes
             std::vector<uint8_t> keep(n, 1u);
             bool dead = false;
             for (size_t i = 0; i < n; ++i) {
@@ -112,6 +109,32 @@ private:
                 } else if (op == OpCode::Jmp && decodeSBx(inst) == 0) {
                     keep[i] = 0u;
                     ++stats.removedZeroJumps;
+                } else if (op == OpCode::LoadI16 && i + 1 < n && !isTarget[i + 1]) {
+                    const int16_t imm = decodeSBx(inst);
+                    const uint8_t litReg = decodeA(inst);
+                    const uint32_t nextInst = fn.code[i + 1];
+                    const OpCode nextOp = decodeOp(nextInst);
+                    if (imm >= -128 && imm <= 127 &&
+                        (nextOp == OpCode::AddI64 || nextOp == OpCode::SubI64 ||
+                         nextOp == OpCode::CmpLtI64 || nextOp == OpCode::CmpLeI64) &&
+                        decodeC(nextInst) == litReg && decodeB(nextInst) != litReg) {
+                        bool litDead = (decodeA(nextInst) == litReg);
+                        if (!litDead && i + 2 < n && !isTarget[i + 2]) {
+                            const OpCode n2 = decodeOp(fn.code[i + 2]);
+                            if (n2 == OpCode::Ret || n2 == OpCode::Jmp) litDead = true;
+                            else if ((n2 == OpCode::JmpIfFalse || n2 == OpCode::JmpIfTrue) && decodeA(fn.code[i + 2]) != litReg) litDead = true;
+                        }
+                        if (litDead) {
+                            OpCode immOp = OpCode::AddI64Imm;
+                            if (nextOp == OpCode::SubI64) immOp = OpCode::SubI64Imm;
+                            else if (nextOp == OpCode::CmpLtI64) immOp = OpCode::CmpLtI64Imm;
+                            else if (nextOp == OpCode::CmpLeI64) immOp = OpCode::CmpLeI64Imm;
+                            keep[i] = 0u;
+                            fn.code[i + 1] = encodeABC(immOp, decodeA(nextInst), decodeB(nextInst),
+                                                       static_cast<uint8_t>(static_cast<int8_t>(imm)));
+                            changed = true;
+                        }
+                    }
                 }
 
                 if (keep[i] && isUnconditionalTerminator(op)) {
@@ -119,7 +142,6 @@ private:
                 }
             }
 
-            // Compute oldIp -> newIp mapping
             std::vector<uint32_t> remap(n + 1, 0u);
             uint32_t newCount = 0;
             for (size_t i = 0; i < n; ++i) {
@@ -166,4 +188,4 @@ private:
     }
 };
 
-} // namespace kinet::ir
+}

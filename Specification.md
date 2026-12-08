@@ -50,10 +50,11 @@ Kinet строится по строгому структурному принц
 
 В одном `.kn`-файле может располагаться от `1` до `N` структур (по умолчанию `N = -1` — без ограничений; лимит задаётся в `props.kn`). Пакет `kinet.core` (стандартная библиотека `Prelude`) подключается автоматически во все файлы.
 
-**Импорты поддерживают 4 формы:**
-* `import a.b.c.File;` — импорт всех публичных структур файла `File` или класса `File`.
-* `import a.b.c.File#Structure;` — точечный импорт конкретной структуры `Structure` из файла `File`.
-* `import a.b.c.*;` — импорт всех публичных структур пакета `a.b.c`.
+**Импорты поддерживают 5 форм:**
+* `import a.b.c.File;` — импорт всех публичных структур файла `File` (или класса `File`).
+* `import a.b.c.File#!Structure;` — точечный импорт конкретной структуры `Structure` из файла `File`.
+* `import a.b.c.*;` — импорт всех публичных структур всех файлов неймспейса `a.b.c`.
+* `import a.b.c.*.*;` — рекурсивный импорт всех публичных структур всех файлов в `a.b.c` и его поднеймспейсах.
 * `import *;` — глобальный импорт.
 
 **Ключевая особенность синтаксиса — потоковые вызовы `<-` и запрет `()` на вызовах:**
@@ -64,7 +65,7 @@ Kinet строится по строгому структурному принц
 namespace com.example.service;
 
 import com.example.models.User;
-import com.example.models.Entities#Order;
+import com.example.models.Entities#!Order;
 import com.example.util.*;
 
 public lock class OrderProcessor<T, U> {
@@ -114,7 +115,7 @@ public lock class OrderProcessor<T, U> {
   2. ограничения дженериков (`parent` / `contract` / `extend`);
   3. предусловия `require`;
   4. исполняемое тело метода.
-* **Разрешение конфликтов импорта:** если два wildcard-импорта (`import a.*;` и `import b.*;`) содержат тип с одинаковым именем, компилятор выдаёт ошибку неоднозначности. Явный импорт `import a.File#Item;` всегда имеет высший приоритет и снимает конфликт.
+* **Разрешение конфликтов импорта:** если два wildcard-импорта (`import a.*;` и `import b.*;`) содержат тип с одинаковым именем, компилятор выдаёт ошибку неоднозначности. Явный импорт `import a.File#!Item;` всегда имеет высший приоритет и снимает конфликт.
 
 ### Ограничения и нюансы
 * `lock` на классе запрещает наследование от него (аналог `final` в Java).
@@ -277,7 +278,7 @@ CLI (`kn run app.kn`) автоматически ищет метод `::main` и
 ## Глава 3. Пропсы (`props.kn`) и режим `*no-gc`
 
 ### Описание
-Файл `props.kn` задаёт декларативно-императивную конфигурацию сборки на самом Kinet: лимит структур на файл, зависимости, плагины, кастомные модификаторы доступа (`manageAccess`) и глобальный флаг `disableGC`.
+Файл `props.kn` задаёт декларативно-императивную конфигурацию сборки на самом Kinet: лимит структур на файл, зависимости, плагины и глобальный флаг `disableGC`. Модификаторы доступа фиксированы в языке: `public`, `private` (по умолчанию для членов класса), `protected`, `package-protected`, `project-protected`, `api-protected`.
 
 ### Пример кода
 ```kinet
@@ -924,10 +925,25 @@ frame RoleInfo { field role: string = "admin"; }
 frame UserDTO = UserEntity - password - email + RoleInfo {
     field active: bool = true;
 }
+
+// Если новых полей добавлять не нужно, допустима краткая запись с ';':
+*no-gc
+frame PublicUser = UserEntity - password - email;
 ```
+
+### Инициализация полей при создании и копировании (`new { ... }` и `copy { ... }`)
+Для `frame` и `class` поддерживается блок инициализации полей прямо при создании (`new`) или копировании (`copy`):
+```kinet
+u1: UserDTO = new UserDTO { username = "Alex", role = "owner", active = true };
+u2: UserDTO = copy u1 { role = "viewer", active = false };
+```
+* Разделителем внутри `{ ... }` может служить `,` или `;` (допускается завершающий разделитель).
+* `copy expr { ... }` создаёт независимую копию `expr` и применяет указанные поля только к новой копии.
+* Внутри условий `if` / `else-if` для выражения `copy x { ... }` используйте скобки: `if (copy flag { ... }) { ... }`.
 
 ### Ограничения и нюансы
 * Если при `+` или `-` двух фреймов одноимённые поля имеют конфликтующие типы (`int` vs `string`) — **ошибка компиляции**.
+* Статические (`class-manage`) поля нельзя задавать в блоке `{ ... }`.
 
 ---
 
@@ -1302,6 +1318,51 @@ class ApiServer {
             ctx.send <- 200, "pong";
         });
         server.listen;
+    }
+}
+```
+
+---
+
+## Глава 34. CLI-инструмент `kn`, режимы исполнения (`VM` / `JIT` / `AOT`) и профили сборки
+
+### 1. Профили сборки CMake (`CMakePresets.json`)
+Сборка проекта и тестового набора (`193/193` тестов) выполняется через пресеты:
+* **Release (`build/release/`):**
+  `cmake --preset release && cmake --build --preset release -j$(nproc)`
+* **Debug (`build/debug/`):**
+  `cmake --preset debug && cmake --build --preset debug -j$(nproc)`
+* **RelWithDebInfo (`build/relwithdebinfo/`):**
+  `cmake --preset relwithdebinfo && cmake --build --preset relwithdebinfo -j$(nproc)`
+* **Прогон тестов:**
+  `./build/release/kn_tests` или `ctest --preset release`
+
+### 2. Команды CLI `kn`
+* `kn run <files...> [flags]` (или сокращённо `kn <file.kn|file.kbc>`) — скомпилировать и выполнить программу.
+* `kn build <files...> [flags]` — собрать `.kbc` байткод, `.ll` (LLVM IR) или автономный нативный ELF-бинарник.
+* `kn check <files...> [--no-color]` — выполнить только лексический, синтаксический и семантический анализ.
+* `kn bind <header.hpp> [--lib lib.so] [--out-dir dir]` — сгенерировать C++ FFI-мост и `scoped`-обёртку на Kinet.
+* `kn --explain <E-code>` — показать справку по коду ошибки.
+
+### 3. Флаги режимов исполнения и отладки
+* `--vm` — принудительный запуск на байткод-ВМ (по умолчанию).
+* `--jit` — нативный x86-64 JIT-движок (`JitEngine`) с автоматическим переключением на ВМ при использовании полного рантайма.
+* `--aot` — компиляция в автономный нативный ELF-бинарник (LLVM IR `.ll` через `clang++` + `libkinet-rt.a` для числовых модулей или встроенный `.kbc` + `libkinet-rt.a` для полных программ).
+* `--emit-llvm` — выгрузить сгенерированный LLVM IR в `.ll` файл (используется с `kn build`).
+* `-o <path>` / `--out <path>` — задать путь выходного файла при `kn build`.
+* `--entry Class::method` — указать точку входа (если отличается от `main`).
+* `--disasm` — вывести дизассемблированный байткод.
+* `--debug` — включить пошаговая трассировку ВМ и расширенный тайминг.
+* `-q` / `--quiet` — скрыть табличку с этапами компиляции/выполнения (`LEX / PARSE / SEMA / IR / VM`).
+* `--diag=compact|normal|learn` — режим форматирования диагностик.
+* `--no-color` — отключить ANSI-цвета в выводе.
+
+### 4. Выбор режима по умолчанию в `props.kn`
+```kinet
+props ProjectProps {
+    prop targetMode {
+        link -arg m: any;
+        m = TargetMode.AOT; // TargetMode.VM | TargetMode.JIT | TargetMode.AOT
     }
 }
 ```

@@ -45,13 +45,13 @@ inline constexpr TypeID kUbyteType        = 9;
 inline constexpr TypeID kFloatType        = 10;
 inline constexpr TypeID kDoubleType       = 11;
 inline constexpr TypeID kBoolType         = 12;
-inline constexpr TypeID kStringType       = 13; // Immutable 24B value-frame (SSO / Static / Owned)
+inline constexpr TypeID kStringType       = 13;
 inline constexpr TypeID kAnyType          = 14;
 inline constexpr TypeID kNullType         = 15;
 inline constexpr TypeID kUntypedIntType   = 16;
 inline constexpr TypeID kUntypedFloatType = 17;
-inline constexpr TypeID kLoopResultType   = 18; // Цикл-выражение: bool (дефолт) или int
-inline constexpr TypeID kEmptyArrayType   = 19; // Литерал `[]`, приводится к любому T[]
+inline constexpr TypeID kLoopResultType   = 18;
+inline constexpr TypeID kEmptyArrayType   = 19;
 
 enum class TypeKind : uint8_t {
     Error,
@@ -77,7 +77,8 @@ enum class TypeKind : uint8_t {
     Channel,
     Shared,
     Incoming,
-    RawPointer
+    RawPointer,
+    GenericParam
 };
 
 enum class MemoryColor : uint8_t {
@@ -164,6 +165,19 @@ public:
         return std::nullopt;
     }
 
+    TypeID getOrCreateGenericParam(std::string_view name) {
+        std::string key(name);
+        if (auto it = genericParamCache_.find(key); it != genericParamCache_.end()) return it->second;
+        const auto id = static_cast<TypeID>(types_.size());
+        types_.push_back(TypeInfo{
+            .id = id,
+            .kind = TypeKind::GenericParam,
+            .name = key
+        });
+        genericParamCache_.emplace(std::move(key), id);
+        return id;
+    }
+
     TypeID getOrCreateBitInt(uint8_t width, bool isSigned) {
         const uint16_t key = static_cast<uint16_t>((isSigned ? 0x100u : 0u) | width);
         if (auto it = bitIntCache_.find(key); it != bitIntCache_.end()) {
@@ -228,6 +242,9 @@ public:
     TypeID getOrCreateNullable(TypeID inner) {
         if (inner == kErrorType || get(inner).kind == TypeKind::Nullable) {
             return inner;
+        }
+        if (get(inner).kind == TypeKind::NonNull) {
+            inner = get(inner).inner;
         }
         return internWrapper(TypeKind::Nullable, inner, "?", nullableCache_);
     }
@@ -424,7 +441,7 @@ public:
 
         if (t.kind == TypeKind::Phased) {
             if (s.kind == TypeKind::Phased) return isAssignable(t.inner, s.inner) && ((s.phaseMask & ~t.phaseMask) == 0);
-            return isAssignable(t.inner, source);
+            return false;
         }
         if (s.kind == TypeKind::Phased) return isAssignable(target, s.inner);
 
@@ -477,7 +494,13 @@ public:
         if (s.kind == TypeKind::Lazy) {
             return isAssignable(target, s.inner);
         }
+        if (t.kind == TypeKind::NonNull) {
+            return s.kind == TypeKind::NonNull && isAssignable(t.inner, s.inner);
+        }
         if (s.kind == TypeKind::NonNull) {
+            return isAssignable(target, s.inner);
+        }
+        if (s.kind == TypeKind::Nullable) {
             return isAssignable(target, s.inner);
         }
 
@@ -518,9 +541,11 @@ public:
             return true;
         }
 
+        if (from == kNullType && t.kind == TypeKind::Nullable) return true;
         if (f.kind == TypeKind::Nullable && isExplicitCastAllowed(f.inner, to)) return true;
         if (t.kind == TypeKind::Nullable && isExplicitCastAllowed(from, t.inner)) return true;
         if (f.kind == TypeKind::NonNull && isExplicitCastAllowed(f.inner, to))  return true;
+        if (t.kind == TypeKind::NonNull && isExplicitCastAllowed(from, t.inner))  return true;
         if (f.kind == TypeKind::Exceptional && isExplicitCastAllowed(f.inner, to)) return true;
         return false;
     }
@@ -630,6 +655,7 @@ private:
     std::unordered_map<std::string, TypeID> tupleCache_;
     std::unordered_map<std::string, TypeID> unionCache_;
     std::unordered_map<std::string, TypeID> intersectionCache_;
+    std::unordered_map<std::string, TypeID> genericParamCache_;
 };
 
-} // namespace kinet::sema
+}

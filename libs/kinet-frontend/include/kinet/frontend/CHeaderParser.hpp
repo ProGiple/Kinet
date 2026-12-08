@@ -52,14 +52,12 @@ public:
 
     static std::string mapCTypeToKinet(std::string_view raw) {
         std::string s = trim(raw);
-        // Count pointer stars
         int stars = 0;
         while (!s.empty() && s.back() == '*') {
             ++stars;
             s.pop_back();
             s = trim(s);
         }
-        // Tokenize base words, dropping qualifiers
         std::vector<std::string> words;
         for (size_t i = 0; i < s.size();) {
             if (std::isspace(static_cast<unsigned char>(s[i]))) { ++i; continue; }
@@ -113,7 +111,6 @@ public:
         const std::string clean = stripCommentsAndPreproc(src);
         std::vector<CFuncProto> out;
 
-        // Collect top-level ';' statements, skipping '{ ... }' bodies (except extern "C" { ... })
         std::vector<std::string> decls;
         std::string cur;
         int braceDepth = 0;
@@ -159,7 +156,6 @@ public:
             if (lp == std::string::npos || rp == std::string::npos || rp < lp) continue;
 
             std::string before = trim(d.substr(0, lp));
-            // Extract function name (last identifier in `before`)
             size_t endId = before.size();
             while (endId > 0 && std::isspace(static_cast<unsigned char>(before[endId - 1]))) --endId;
             size_t startId = endId;
@@ -188,7 +184,6 @@ public:
                         std::string p = trim(paramsStr.substr(pStart, i - pStart));
                         pStart = i + 1;
                         if (p.empty() || p == "...") continue;
-                        // Strip optional trailing param name if not a type keyword/star
                         size_t pe = p.size();
                         while (pe > 0 && std::isspace(static_cast<unsigned char>(p[pe - 1]))) --pe;
                         size_t ps = pe;
@@ -217,4 +212,4 @@ public:
     }
 };
 
-} // namespace kinet::frontend
+}

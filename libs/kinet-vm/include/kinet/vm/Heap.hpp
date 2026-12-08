@@ -14,6 +14,7 @@
 #include <limits>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace kinet::vm {
@@ -43,14 +44,13 @@ inline constexpr uint8_t kHdrFlagFreed      = 0x20u;
 inline constexpr uint8_t kSlabClassNone     = 0xFFu;
 inline constexpr uint32_t kStringTypeId     = 13u;
 
-// 32-byte intrusive header: zero extra malloc for GC, Owned, or Slab tracking
 struct alignas(8) ObjectHeader {
     uint32_t classIdx   = 0;
     uint16_t phaseState = 0;
     uint8_t  kind       = 0;
     uint8_t  color      = 0;
     uint8_t  flags      = 0;
-    uint8_t  slabClass  = kSlabClassNone; // 0..5 = slab size class, 0xFF = OS malloc
+    uint8_t  slabClass  = kSlabClassNone;
     ObjectHeader* prev  = nullptr;
     ObjectHeader* next  = nullptr;
 
@@ -80,13 +80,11 @@ enum class GcPhase : uint8_t {
     Sweep = 2
 };
 
-// Lazy Go-style mspan Slab Allocator for small objects (<= 256B).
-// Pages are allocated on demand, so unused size classes consume 0 bytes.
 class SlabAllocator {
 public:
     static constexpr size_t kNumClasses = 6;
     static constexpr std::array<size_t, kNumClasses> kClassSizes = {48, 64, 96, 128, 192, 256};
-    static constexpr size_t kPageBytes = 16384; // 16KB per slab page
+    static constexpr size_t kPageBytes = 16384;
 
     ~SlabAllocator() { releaseAllPages(); }
 
@@ -710,19 +708,21 @@ private:
         return promoteRec(promoteRec, src);
     }
 
-    static void linkNode(ObjectHeader*& head, ObjectHeader* node) noexcept {
+    void linkNode(ObjectHeader*& head, ObjectHeader* node) noexcept {
         node->prev = nullptr;
         node->next = head;
         if (head) head->prev = node;
         head = node;
+        livePtrs_.insert(node);
     }
 
-    static void unlinkNode(ObjectHeader*& head, ObjectHeader* node) noexcept {
+    void unlinkNode(ObjectHeader*& head, ObjectHeader* node) noexcept {
         if (node->prev) node->prev->next = node->next;
         else if (head == node) head = node->next;
         if (node->next) node->next->prev = node->prev;
         node->prev = nullptr;
         node->next = nullptr;
+        livePtrs_.erase(node);
     }
 
     void shadeGray(ObjectHeader* obj) noexcept {
@@ -847,6 +847,15 @@ private:
     size_t gcObjectsCollected_ = 0;
 
     ArenaState mainArena_{};
+    std::unordered_set<const ObjectHeader*> livePtrs_{};
+
+public:
+    bool isLiveObjectPtr(const ObjectHeader* ptr) const noexcept {
+        if (!ptr || reinterpret_cast<uintptr_t>(ptr) < 0x10000u || (reinterpret_cast<uintptr_t>(ptr) & 7u) != 0) {
+            return false;
+        }
+        return livePtrs_.contains(ptr);
+    }
 };
 
-} // namespace kinet::vm
+}

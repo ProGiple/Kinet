@@ -20,9 +20,22 @@ public:
             if (auto it = subst.find(src.name); it != subst.end()) {
                 TypeRef res = cloneTypeRef(it->second, {});
                 res.span = src.span;
-                res.isArray       = res.isArray || src.isArray;
-                res.isNullable    = res.isNullable || src.isNullable;
-                res.isNonNull     = res.isNonNull || src.isNonNull;
+                if (src.isArray && !it->second.isArray) {
+                    res.elemNullable = it->second.isNullable;
+                    res.elemNonNull  = it->second.isNonNull;
+                    res.isArray      = true;
+                    res.isNullable   = src.isNullable;
+                    res.isNonNull    = src.isNonNull;
+                } else {
+                    res.isArray      = res.isArray || src.isArray;
+                    if (src.isNullable) {
+                        res.isNullable = true;
+                        res.isNonNull  = false;
+                    } else if (src.isNonNull) {
+                        res.isNonNull  = true;
+                        res.isNullable = false;
+                    }
+                }
                 res.isExceptional = res.isExceptional || src.isExceptional;
                 res.isExactType   = res.isExactType || src.isExactType;
                 if (src.memoryColor) res.memoryColor = src.memoryColor;
@@ -94,12 +107,18 @@ public:
             } else if constexpr (std::is_same_v<T, CallExpr>) {
                 CallExpr ce;
                 ce.callee = cloneExpr(node.callee.get(), subst);
+                ce.genericArgs.reserve(node.genericArgs.size());
+                for (const auto& ga : node.genericArgs) ce.genericArgs.push_back(cloneTypeRef(ga, subst));
                 ce.isFlowCall = node.isFlowCall;
                 ce.args.reserve(node.args.size());
                 for (const auto& a : node.args) ce.args.push_back(cloneCallArg(a, subst));
                 return makeExpr(sp, std::move(ce));
             } else if constexpr (std::is_same_v<T, NewExpr>) {
-                return makeExpr(sp, NewExpr{cloneTypeRef(node.type, subst), node.unifier});
+                NewExpr ne{cloneTypeRef(node.type, subst), node.unifier,
+                    node.arraySize ? cloneExpr(node.arraySize.get(), subst) : nullptr};
+                ne.fieldInits.reserve(node.fieldInits.size());
+                for (const auto& a : node.fieldInits) ne.fieldInits.push_back(cloneCallArg(a, subst));
+                return makeExpr(sp, std::move(ne));
             } else if constexpr (std::is_same_v<T, UnifierExpr>) {
                 return makeExpr(sp, UnifierExpr{cloneExpr(node.target.get(), subst), node.unifier});
             } else if constexpr (std::is_same_v<T, CastExpr>) {
@@ -109,6 +128,11 @@ public:
                 ae.elements.reserve(node.elements.size());
                 for (const auto& e : node.elements) ae.elements.push_back(cloneExpr(e.get(), subst));
                 return makeExpr(sp, std::move(ae));
+            } else if constexpr (std::is_same_v<T, TupleExpr>) {
+                TupleExpr te;
+                te.elements.reserve(node.elements.size());
+                for (const auto& e : node.elements) te.elements.push_back(cloneExpr(e.get(), subst));
+                return makeExpr(sp, std::move(te));
             } else if constexpr (std::is_same_v<T, BuiltinOpExpr>) {
                 BuiltinOpExpr bo;
                 bo.opName = node.opName;
@@ -127,7 +151,10 @@ public:
                 for (const auto& b : node.branches) we.branches.push_back(cloneWhenBranch(b, subst));
                 return makeExpr(sp, std::move(we));
             } else if constexpr (std::is_same_v<T, CopyExpr>) {
-                return makeExpr(sp, CopyExpr{cloneExpr(node.operand.get(), subst)});
+                CopyExpr ce{cloneExpr(node.operand.get(), subst)};
+                ce.fieldInits.reserve(node.fieldInits.size());
+                for (const auto& a : node.fieldInits) ce.fieldInits.push_back(cloneCallArg(a, subst));
+                return makeExpr(sp, std::move(ce));
             } else if constexpr (std::is_same_v<T, WaitExpr>) {
                 return makeExpr(sp, WaitExpr{cloneExpr(node.operand.get(), subst)});
             } else if constexpr (std::is_same_v<T, LambdaExpr>) {
@@ -279,7 +306,6 @@ public:
         out->isSharedPhase = src.isSharedPhase;
         out->phases = src.phases;
         out->name = newName;
-        // genericParams intentionally cleared on monomorphized specialization
         out->frameBase = src.frameBase;
         out->frameOps = src.frameOps;
 
@@ -309,55 +335,69 @@ public:
         }
 
         for (const auto& m : src.methods) {
-            MethodDecl nm;
-            for (const auto& mk : m.marks) nm.marks.push_back(cloneMark(mk, subst));
-            nm.accessModifier = m.accessModifier;
-            nm.isClassManage = m.isClassManage;
-            nm.isLock = m.isLock;
-            nm.isOverride = m.isOverride;
-            nm.isEmbody = m.isEmbody;
-            nm.isAsync = m.isAsync;
-            nm.isLazy = m.isLazy;
-            nm.isProp = m.isProp;
-            nm.isExtern = m.isExtern;
-            nm.isConstructor = m.isConstructor;
-            nm.isDestructor = m.isDestructor;
-            nm.externLib = m.externLib;
-            nm.requiredPhases = m.requiredPhases;
-            nm.overrideQualifier = m.overrideQualifier;
-            nm.name = m.name;
-            nm.unifier = m.unifier;
-            for (const auto& rt : m.returnTypes) nm.returnTypes.push_back(cloneTypeRef(rt, subst));
-            for (const auto& p : m.params) {
-                ParamDecl np;
-                np.span = p.span;
-                for (const auto& mk : p.marks) np.marks.push_back(cloneMark(mk, subst));
-                np.name = p.name;
-                np.type = cloneTypeRef(p.type, subst);
-                np.defaultValue = cloneExpr(p.defaultValue.get(), subst);
-                np.isLock = p.isLock;
-                np.isLink = p.isLink;
-                np.isCopy = p.isCopy;
-                np.isProvided = p.isProvided;
-                np.memoryColor = p.memoryColor;
-                nm.params.push_back(std::move(np));
-            }
-            for (const auto& gc : m.genericConstraints) {
-                InheritanceDecl ng;
-                ng.span = gc.span;
-                ng.kind = gc.kind;
-                ng.target = gc.target;
-                ng.accessModifier = gc.accessModifier;
-                for (const auto& b : gc.bases) ng.bases.push_back(cloneTypeRef(b, subst));
-                nm.genericConstraints.push_back(std::move(ng));
-            }
-            for (const auto& req : m.requireExprs) nm.requireExprs.push_back(cloneExpr(req.get(), subst));
-            nm.body = cloneStmt(m.body.get(), subst);
-            out->methods.push_back(std::move(nm));
+            out->methods.push_back(cloneMethodDecl(m, subst));
         }
 
         return out;
     }
+
+    static MethodDecl cloneMethodDecl(const MethodDecl& m, const TypeSubstMap& subst, bool keepGenericParams = true) {
+        MethodDecl nm;
+        for (const auto& mk : m.marks) nm.marks.push_back(cloneMark(mk, subst));
+        nm.accessModifier = m.accessModifier;
+        nm.isClassManage = m.isClassManage;
+        nm.isLock = m.isLock;
+        nm.isOverride = m.isOverride;
+        nm.isEmbody = m.isEmbody;
+        nm.isAsync = m.isAsync;
+        nm.isLazy = m.isLazy;
+        nm.isProp = m.isProp;
+        nm.isExtern = m.isExtern;
+        nm.isConstructor = m.isConstructor;
+        nm.isDestructor = m.isDestructor;
+        nm.externLib = m.externLib;
+        nm.requiredPhases = m.requiredPhases;
+        nm.overrideQualifier = m.overrideQualifier;
+        if (m.extensionTargetType) nm.extensionTargetType = cloneTypeRef(*m.extensionTargetType, subst);
+        nm.name = m.name;
+        if (keepGenericParams) {
+            for (const auto& gp : m.genericParams) {
+                GenericParam ngp;
+                ngp.span = gp.span;
+                for (const auto& mk : gp.marks) ngp.marks.push_back(cloneMark(mk, subst));
+                ngp.name = gp.name;
+                nm.genericParams.push_back(std::move(ngp));
+            }
+        }
+        nm.unifier = m.unifier;
+        for (const auto& rt : m.returnTypes) nm.returnTypes.push_back(cloneTypeRef(rt, subst));
+        for (const auto& p : m.params) {
+            ParamDecl np;
+            np.span = p.span;
+            for (const auto& mk : p.marks) np.marks.push_back(cloneMark(mk, subst));
+            np.name = p.name;
+            np.type = cloneTypeRef(p.type, subst);
+            np.defaultValue = cloneExpr(p.defaultValue.get(), subst);
+            np.isLock = p.isLock;
+            np.isLink = p.isLink;
+            np.isCopy = p.isCopy;
+            np.isProvided = p.isProvided;
+            np.memoryColor = p.memoryColor;
+            nm.params.push_back(std::move(np));
+        }
+        for (const auto& gc : m.genericConstraints) {
+            InheritanceDecl ng;
+            ng.span = gc.span;
+            ng.kind = gc.kind;
+            ng.target = gc.target;
+            ng.accessModifier = gc.accessModifier;
+            for (const auto& b : gc.bases) ng.bases.push_back(cloneTypeRef(b, subst));
+            nm.genericConstraints.push_back(std::move(ng));
+        }
+        for (const auto& req : m.requireExprs) nm.requireExprs.push_back(cloneExpr(req.get(), subst));
+        nm.body = cloneStmt(m.body.get(), subst);
+        return nm;
+    }
 };
 
-} // namespace kinet::frontend
+}

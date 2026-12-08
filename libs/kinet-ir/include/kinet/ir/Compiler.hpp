@@ -55,6 +55,13 @@ private:
         std::optional<uint16_t> destroyFuncIdx{};
     };
 
+    struct LazyExprInfo {
+        uint16_t funcIdx = 0;
+        uint16_t flagGlobal = 0;
+        uint16_t valGlobal = 0;
+        std::vector<std::pair<uint8_t, uint8_t>> captureRegSlots{};
+    };
+
     struct LocalVar {
         std::string_view name{};
         sema::TypeID type = sema::kErrorType;
@@ -66,6 +73,8 @@ private:
         bool isGlobalStatic = false;
         uint16_t globalSlot = 0;
         const sema::MethodSig* lazyMethodSig = nullptr;
+        std::optional<LazyExprInfo> lazyExpr{};
+        uint32_t initIp = 0;
     };
 
     struct LazyMethodSlots {
@@ -84,7 +93,7 @@ private:
     };
 
     static std::string mangleMethod(std::string_view clsName, const sema::MethodSig& sig);
-    static std::string vtableKey(const sema::MethodSig& sig);
+    std::string vtableKey(const sema::MethodSig& sig) const;
     uint8_t slotWidth(sema::TypeID type) const noexcept;
     bool isHeapRefType(sema::TypeID type) const noexcept;
     sema::TypeID exprType(const frontend::Expr& expr) const noexcept;
@@ -97,6 +106,7 @@ private:
     void compileDefaultConstructor(const sema::ClassSymbol& cls, const ClassLayout& layout, uint16_t funcIdx);
     void compileDestroyWrapper(const sema::ClassSymbol& cls, const ClassLayout& layout, uint16_t funcIdx);
     void emitDestroyAndFree(uint8_t objReg, sema::TypeID objType, uint32_t line);
+    void emitFrameClone(uint8_t dstReg, uint8_t srcReg, sema::TypeID frameType, bool allocOwned, uint32_t line);
     void compileEnumInit(const std::vector<const frontend::Program*>& programs, uint16_t funcIdx);
     void compileMethod(const sema::ClassSymbol& cls, const sema::MethodSig& sig, uint16_t funcIdx, uint8_t thisFieldOffset = 0);
     void populateVtables(const std::vector<const frontend::Program*>& programs);
@@ -132,7 +142,7 @@ private:
                         bool allocOwned = false);
     uint8_t compileLiteral(const frontend::LiteralExpr& expr, uint8_t dst, sema::TypeID targetType, core::Span span);
     uint8_t compileUnary(const frontend::UnaryExpr& expr, uint8_t dst, core::Span span);
-    uint8_t compileBinary(const frontend::BinaryExpr& expr, uint8_t dst, sema::TypeID expectedType, core::Span span);
+    uint8_t compileBinary(const frontend::Expr& exprNode, const frontend::BinaryExpr& expr, uint8_t dst, sema::TypeID expectedType, core::Span span);
     uint8_t compileCall(const frontend::CallExpr& expr,
                         uint8_t dst,
                         sema::TypeID callResultType,
@@ -150,8 +160,12 @@ private:
                                 sema::TypeID arrType,
                                 bool allocOwned,
                                 core::Span span);
+    uint8_t compileTupleExpr(const frontend::TupleExpr& expr,
+                             uint8_t dst,
+                             sema::TypeID expectedType,
+                             core::Span span);
     static bool isHandleClass(std::string_view clsName) noexcept;
-    uint8_t compileCast(const frontend::CastExpr& expr, uint8_t dst, sema::TypeID expectedType, core::Span span);
+    uint8_t compileCast(const frontend::Expr& fullExpr, const frontend::CastExpr& expr, uint8_t dst, sema::TypeID expectedType, core::Span span);
     uint16_t registerExternFunc(std::string_view symbolName,
                                 std::string_view libPath,
                                 sema::TypeID retType,
@@ -191,6 +205,7 @@ private:
                            core::Span span);
     uint8_t compileLambdaExpr(const frontend::LambdaExpr& expr, uint8_t dst, bool allocOwned, core::Span span);
     uint8_t compileCopyExpr(const frontend::CopyExpr& expr, uint8_t dst, bool allocOwned, core::Span span);
+    void compileFieldInits(sema::TypeID targetType, uint8_t objReg, const std::vector<frontend::CallArg>& inits, core::Span span);
     uint8_t compileConcurrencyCall(sema::TypeID objType,
                                    std::string_view methodName,
                                    const frontend::Expr* objExpr,
@@ -257,6 +272,8 @@ private:
     uint32_t arenaDepth_ = 0;
     std::optional<uint8_t> deferCounterReg_{};
     uint32_t nextDeferOrder_ = 0;
+    uint32_t currentActiveDeferOrder_ = 0;
+    std::vector<uint32_t> scopeDeferBaseOrder_{};
     std::vector<std::pair<uint32_t, const frontend::DeferStmt*>> methodUnwindDefers_{};
     std::vector<std::unordered_map<std::string_view, sema::TypeID>> narrowedUnionRegs_{};
 
@@ -282,4 +299,4 @@ private:
     const sema::ClassSymbol* outerThisCaptureClass_ = nullptr;
 };
 
-} // namespace kinet::ir
+}

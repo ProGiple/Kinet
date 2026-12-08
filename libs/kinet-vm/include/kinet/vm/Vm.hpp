@@ -11,6 +11,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <utility>
 #include <ostream>
 #include <string>
 #include <string_view>
@@ -22,12 +23,16 @@ struct VmConfig {
     bool debugTrace = false;
     bool skipValidation = false;
     std::ostream* traceOut = nullptr;
+    std::ostream* stdoutStream = nullptr;
+    std::istream* stdinStream = nullptr;
+    std::vector<std::string> programArgs{};
     std::function<void(VmHeap&, const ir::BytecodeModule&, uint64_t* regs)> initRegs{};
 };
 
 struct VmResult {
     bool ok = true;
     std::string error{};
+    std::string hint{};
     std::vector<uint64_t> returnSlots{};
     std::vector<std::string> output{};
     std::vector<std::string> stackTrace{};
@@ -61,6 +66,9 @@ public:
     void setHostHandler(HostCallHandler handler) noexcept {
         hostHandler_ = std::move(handler);
     }
+    HostCallHandler takeHostHandler() noexcept {
+        return std::exchange(hostHandler_, HostCallHandler{});
+    }
 
     const std::vector<uint64_t>& globals() const noexcept { return globals_; }
 
@@ -92,6 +100,7 @@ private:
         const ir::FunctionChunk* entryFn = nullptr;
         bool ok = true;
         std::string error{};
+        std::string errorHint{};
         std::vector<uint64_t> returnSlots{};
         std::vector<std::string> stackTrace{};
         std::string throwFnName{};
@@ -136,7 +145,11 @@ private:
     std::unique_ptr<ConcurrencyRuntime> rt_{};
     std::unordered_map<std::string, void*> dlHandles_{};
     std::vector<std::string>* activeOutput_ = nullptr;
+    const VmConfig* activeConfig_ = nullptr;
+    std::istream* activeInput_ = nullptr;
     std::mutex outputMutex_{};
+    mutable std::mutex activeCtxMutex_{};
+    std::vector<const ExecContext*> activeCtxs_{};
 };
 
-} // namespace kinet::vm
+}

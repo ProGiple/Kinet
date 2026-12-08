@@ -1,4 +1,7 @@
+#include "kinet/backend/JitEngine.hpp"
+#include "kinet/backend/LlvmAotEmitter.hpp"
 #include "kinet/core/Diagnostics.hpp"
+#include "kinet/core/PackageFetcher.hpp"
 #include "kinet/core/StdlibLoader.hpp"
 #include "kinet/frontend/Lexer.hpp"
 #include "kinet/frontend/Parser.hpp"
@@ -8,6 +11,7 @@
 #include "kinet/ir/Serializer.hpp"
 #include "kinet/sema/TypeChecker.hpp"
 #include "kinet/vm/MarkProcessorBridge.hpp"
+#include "kinet/vm/HttpEngine.hpp"
 #include "kinet/vm/Vm.hpp"
 
 #include <chrono>
@@ -27,6 +31,7 @@ using namespace kinet::frontend;
 using namespace kinet::sema;
 using namespace kinet::ir;
 using namespace kinet::vm;
+using namespace kinet::backend;
 
 class TestSuite {
 public:
@@ -116,16 +121,18 @@ public:
     void expectVmOutput(std::string_view name,
                         std::string_view src,
                         std::string_view entry,
-                        const std::vector<std::string>& expected) {
-        expectVmOutputMulti(name, {src}, entry, expected);
+                        const std::vector<std::string>& expected,
+                        std::istream* stdinStream = nullptr) {
+        expectVmOutputMulti(name, {src}, entry, expected, stdinStream);
     }
 
     void expectVmOutputMulti(std::string_view name,
                              const std::vector<std::string_view>& sources,
                              std::string_view entry,
-                             const std::vector<std::string>& expected) {
+                             const std::vector<std::string>& expected,
+                             std::istream* stdinStream = nullptr) {
         ++total_;
-        const VmResult res = compileAndRunMulti(sources, entry);
+        const VmResult res = compileAndRunMulti(sources, entry, stdinStream);
         if (!res.ok) {
             fail(name, res.error);
             return;
@@ -235,7 +242,8 @@ public:
 
 private:
     VmResult compileAndRunMulti(const std::vector<std::string_view>& sources,
-                                std::string_view entry) {
+                                std::string_view entry,
+                                std::istream* stdinStream = nullptr) {
         VmResult err;
         err.ok = false;
 
@@ -284,7 +292,9 @@ private:
         }
 
         VirtualMachine vm;
-        return vm.execute(compiled.module, entry);
+        VmConfig cfg;
+        cfg.stdinStream = stdinStream;
+        return vm.execute(compiled.module, entry, cfg);
     }
 
     void pass(std::string_view name, std::string_view note = {}) {
@@ -573,7 +583,7 @@ contract IList {
     embody size (int);
 }
 class MyBox {
-    tag (string) { return "box"; }
+    public tag (string) { return "box"; }
 }
 class SmartCastDemo {
     test {
@@ -644,8 +654,8 @@ class Player {
     t.expectVmOutput("22. VM: inheritance fields & base methods", R"kn(
 *no-gc
 class Entity {
-    field id: int = 7;
-    getId (int) { return id; }
+    public field id: int = 7;
+    public getId (int) { return id; }
 }
 class Boss {
     parent this public Entity;
@@ -876,17 +886,17 @@ class BadIO {
     t.expectSemaMulti("36. Imports: explicit FQN, file#Structure, and pkg.*", {
         R"kn(
 namespace app.models;
-public class User { field id: int = 1; }
-public class Role { field rank: int = 2; }
+public class User { public field id: int = 1; }
+public class Role { public field rank: int = 2; }
 )kn",
         R"kn(
 namespace app.util;
-public class Helper { class-manage ping (int) { return 7; } }
+public class Helper { public class-manage ping (int) { return 7; } }
 )kn",
         R"kn(
 namespace app.main;
 import app.models.User;
-import app.models.Models#Role;
+import app.models.Models#!Role;
 import app.util.*;
 
 class Runner {
@@ -923,19 +933,19 @@ class Bad {
         R"kn(
 namespace app.a;
 *no-gc
-public class Item { field v: int = 10; }
+public class Item { public field v: int = 10; }
 )kn",
         R"kn(
 namespace app.b;
 *no-gc
-public class Item { field v: int = 99; }
+public class Item { public field v: int = 99; }
 *no-gc
-public class Extra { field e: int = 32; }
+public class Extra { public field e: int = 32; }
 )kn",
         R"kn(
 namespace app.main;
 import *;
-import app.a.Items#Item;
+import app.a.Items#!Item;
 
 *no-gc
 class App {
@@ -947,7 +957,6 @@ class App {
 }
 )kn"
     }, "App::main", {"42"});
-
 
     t.expectSema("39. Mark: *repeatable batch processor (Tag[]) + CompileClass metadata", R"kn(
 namespace demo.meta;
@@ -1123,7 +1132,6 @@ class FastRunner {
 }
 )kn", false);
 
-
     t.expectVmOutput("46. VM 5A: scoped class + scoped field composition destructors in reverse order (0 leaks)", R"kn(
 *no-gc
 scoped class Handle {
@@ -1201,14 +1209,14 @@ sealed class Shape {}
 *no-gc
 class Circle {
     parent this public Shape;
-    field r: int = 5;
+    public field r: int = 5;
 }
 
 *no-gc
 class Rect {
     parent this public Shape;
-    field w: int = 3;
-    field h: int = 4;
+    public field w: int = 3;
+    public field h: int = 4;
 }
 
 *no-gc
@@ -1373,7 +1381,6 @@ class TypoDemo {
 }
 )kn", true);
 
-
     t.expectVmOutput("59. VM 5A: manual field explicit delete in destructor & via member (0 leaks)", R"kn(
 *no-gc
 class Buffer {
@@ -1391,9 +1398,9 @@ class Buffer {
 *no-gc
 scoped class Pool {
     manual field primary: Buffer = new Buffer <- 1;
-    manual field secondary: Buffer? = null;
+    public manual field secondary: Buffer? = null;
 
-    initSecondary {
+    public initSecondary {
         secondary = new Buffer <- 2;
     }
 
@@ -1430,7 +1437,7 @@ class Holder {
     t.expectVmOutput("61. VM 5A: manual class defaults to manual alloc & requires explicit delete (0 leaks)", R"kn(
 *no-gc
 manual class RawHandle {
-    field fd: int = 7;
+    public field fd: int = 7;
     destructor {
         Console.log <- "closed-fd:" + fd;
     }
@@ -1456,9 +1463,6 @@ class BadManualSafe {
     }
 }
 )kn", true);
-
-
-    // ==================== Stage 5B & Technical Debt Fixes ====================
 
     t.expectSema("63. Debt: mark-processor reads materialized mark fields (m.prefix & m.minLen)", R"kn(
 *applicate <- Application.VAR
@@ -1510,8 +1514,8 @@ class ApiController {}
 
     t.expectVmOutput("65. Debt: `copy expr` deep-clones object across memory colors (0 leaks)", R"kn(
 class Item {
-    field tag: string = "orig";
-    field n: int = 10;
+    public field tag: string = "orig";
+    public field n: int = 10;
     constructor {
         -arg t: string;
         -arg v: int;
@@ -1539,8 +1543,8 @@ class CopyDemo {
     t.expectVmOutput("66. Debt: null-coalescing ??, ?= and null-safe obj?member", R"kn(
 *no-gc
 class Node {
-    field val: int = 77;
-    getVal (int) { return val; }
+    public field val: int = 77;
+    public getVal (int) { return val; }
 }
 
 *no-gc
@@ -1560,7 +1564,7 @@ class NullOpsDemo {
     t.expectVmOutput("67. Debt: overwriting scoped field destroys old object before storing new (0 leaks)", R"kn(
 *no-gc
 scoped class Res {
-    field id: int = 0;
+    public field id: int = 0;
     constructor {
         -arg i: int;
         id = i;
@@ -1574,7 +1578,7 @@ scoped class Res {
 *no-gc
 scoped class Holder {
     scoped field r: Res = new Res <- 1;
-    replace {
+    public replace {
         r = new Res <- 2;
     }
 }
@@ -1623,7 +1627,7 @@ class BadSplit {
 *no-gc
 class Mover {
     field speed: int = 10;
-    boost (int) {
+    public boost (int) {
         speed += 5;
         return speed;
     }
@@ -1632,7 +1636,7 @@ class Mover {
 *no-gc
 class Fighter {
     field dmg: int = 20;
-    strike (int) {
+    public strike (int) {
         return dmg * 2;
     }
 }
@@ -1720,7 +1724,7 @@ class Merged {
     t.expectVmOutput("75. VM 5B: construct Base <- args in Family Tree constructor", R"kn(
 *no-gc
 class BaseA {
-    field a: int = 0;
+    public field a: int = 0;
     constructor {
         -arg x: int;
         a = x;
@@ -1729,7 +1733,7 @@ class BaseA {
 
 *no-gc
 class BaseB {
-    field b: int = 0;
+    public field b: int = 0;
     constructor {
         -arg y: int;
         b = y * 10;
@@ -1758,12 +1762,12 @@ class ChildAB {
     t.expectVmOutput("76. VM 5B: chain field aliases secondary base slot with zero extra storage", R"kn(
 *no-gc
 class First {
-    field code: int = 11;
+    public field code: int = 11;
 }
 
 *no-gc
 class Second {
-    field code: int = 22;
+    public field code: int = 22;
 }
 
 *no-gc
@@ -1902,13 +1906,10 @@ class TemplateDemo {
 }
 )kn", "TemplateDemo::main", {"Meow", "Beep"});
 
-
-    // ==================== Stage 5C.1: Tri-Color Incremental GC + Chunked Arena ====================
-
     t.expectVmCheck("81. VM 5C.1: Tri-color Mark-and-Sweep GC collects unreachable cycles & preserves live roots", R"kn(
 class Node {
-    field id: int = 0;
-    field next: Node? = null;
+    public field id: int = 0;
+    public field next: Node? = null;
     constructor {
         -arg i: int;
         id = i;
@@ -1946,7 +1947,7 @@ class GcCycleDemo {
 
     t.expectVmCheck("82. VM 5C.1: Incremental GC auto-triggers on high allocation volume & traces ref arrays", R"kn(
 class Box {
-    field v: int = 0;
+    public field v: int = 0;
     constructor {
         -arg x: int;
         v = x;
@@ -1972,8 +1973,8 @@ class GcAutoDemo {
     t.expectVmCheck("83. VM 5C.1: Chunked arena with dynamic size & chunk overflow (zero pointer invalidation)", R"kn(
 *no-gc
 class Item {
-    field x: int = 0;
-    field tag: string = "";
+    public field x: int = 0;
+    public field tag: string = "";
     constructor {
         -arg v: int;
         -arg t: string;
@@ -2003,8 +2004,8 @@ class ArenaDemo {
 
     t.expectVmOutput("84. VM 5C.1: Arena escape via copy (to outer safe) & move (to outer scoped, 0 leaks)", R"kn(
 class Packet {
-    field code: int = 0;
-    field payload: string = "";
+    public field code: int = 0;
+    public field payload: string = "";
     constructor {
         -arg c: int;
         -arg p: string;
@@ -2057,9 +2058,6 @@ class BadArenaMove {
     }
 }
 )kn", true);
-
-
-    // ==================== Stage 5C.2: Real Exceptions, Stack Unwinding, defer exception, T~ ====================
 
     t.expectVmOutput("87. VM 5C.2: throw / try with multi-frame stack unwinding, typed catch (as), and after", R"kn(
 *no-gc
@@ -2228,14 +2226,11 @@ class UncaughtDemo {
 }
 )kn", "UncaughtDemo::main", "Unhandled exception: IllegalStateException");
 
-
-    // ==================== Stage 5C.3: Slab/Arena Perf, *packed, Unions, provide/provided ====================
-
     t.expectVmCheck("93. VM 5C.3: Slab allocator (0 GC overhead in *no-gc) & Arena chunk freelist reuse", R"kn(
 *no-gc
 class SmallObj {
-    field a: int = 1;
-    field b: int = 2;
+    public field a: int = 1;
+    public field b: int = 2;
 }
 
 *no-gc
@@ -2335,14 +2330,14 @@ class UnionValDemo {
     t.expectVmOutput("97. VM 5C.3: Union of classes calls common method directly & specific method after `as`", R"kn(
 *no-gc
 class Dog {
-    speak (string) { return "woof"; }
-    fetch (string) { return "ball"; }
+    public speak (string) { return "woof"; }
+    public fetch (string) { return "ball"; }
 }
 
 *no-gc
 class Cat {
-    speak (string) { return "meow"; }
-    climb (string) { return "tree"; }
+    public speak (string) { return "meow"; }
+    public climb (string) { return "tree"; }
 }
 
 *no-gc
@@ -2454,13 +2449,10 @@ class ManualProvideArg {
 }
 )kn", true);
 
-
-    // ==================== Stage 5C.4a: Memory Safety, Leak & Optimization Audit Regression Tests ====================
-
     t.expectVmOutput("102. Audit 5C.4a: Move from arena to manual + array move + return from arena + break/throw unwind", R"kn(
 *no-gc
 class Box {
-    field v: int = 0;
+    public field v: int = 0;
     field s: string = "";
     constructor {
         -arg x: int;
@@ -2522,7 +2514,7 @@ class ArenaEdgeDemo {
     t.expectVmOutput("103. Audit 5C.4a: MoveScoped parameter transfers ownership cleanly (no double-free) & ExprStmt runs dtor", R"kn(
 *no-gc
 scoped class Res {
-    field id: int = 0;
+    public field id: int = 0;
     constructor {
         -arg i: int;
         id = i;
@@ -2554,7 +2546,7 @@ class MoveParamDemo {
 
     t.expectVmCheck("104. Audit 5C.4a: GC traces live objects inside Union (A || B) and Tuple (A, int) roots", R"kn(
 class Tag {
-    field code: int = 0;
+    public field code: int = 0;
     constructor {
         -arg c: int;
         code = c;
@@ -2585,30 +2577,27 @@ class GcUnionTupleDemo {
         return r.liveGcAfterRun == 2 && r.gcObjectsCollected >= 100;
     });
 
-
-    // ==================== Stage 5C.4b: Phase State Graphs & Shared Phase ====================
-
     t.expectVmOutput("105. VM 5C.4b: phase state graph (Opened -> Active -> Committed/RolledBack) + if/else merge + when @Phase", R"kn(
 *no-gc
 class SqlTransaction {
     phase Opened, Active, Committed, RolledBack;
 
-    phase Opened begin {
+    public phase Opened begin {
         phase = Active;
         Console.log <- "tx:begin";
     }
 
-    phase Active execute {
+    public phase Active execute {
         -arg sql: string;
         Console.log <- "tx:exec:" + sql;
     }
 
-    phase Active commit {
+    public phase Active commit {
         phase = Committed;
         Console.log <- "tx:commit";
     }
 
-    phase Opened || Active rollback {
+    public phase Opened || Active rollback {
         phase = RolledBack;
         Console.log <- "tx:rollback";
     }
@@ -2651,9 +2640,9 @@ class PhaseDemo {
     t.expectSema("106. Sema 5C.4b: Calling phase-restricted method in wrong phase rejected", R"kn(
 class Tx {
     phase Opened, Active, Closed;
-    phase Opened open { phase = Active; }
-    phase Active query { Console.log <- 1; }
-    phase Active close { phase = Closed; }
+    public phase Opened open { phase = Active; }
+    public phase Active query { Console.log <- 1; }
+    public phase Active close { phase = Closed; }
 }
 class BadPhaseCall {
     test {
@@ -2666,8 +2655,8 @@ class BadPhaseCall {
     t.expectSema("107. Sema 5C.4b: Scoped phased object leaving scope in non-terminal phase rejected", R"kn(
 class Tx {
     phase Opened, Active, Closed;
-    phase Opened open { phase = Active; }
-    phase Active close { phase = Closed; }
+    public phase Opened open { phase = Active; }
+    public phase Active close { phase = Closed; }
 }
 class BadTerminalPhase {
     test {
@@ -2680,8 +2669,8 @@ class BadTerminalPhase {
     t.expectSema("108. Sema 5C.4b: Loop phase invariant violation (irreversible transition inside loop) rejected", R"kn(
 class Tx {
     phase Opened, Active, Closed;
-    phase Opened open { phase = Active; }
-    phase Active close { phase = Closed; }
+    public phase Opened open { phase = Active; }
+    public phase Active close { phase = Closed; }
 }
 class BadLoopPhase {
     test {
@@ -2699,7 +2688,7 @@ class BadLoopPhase {
 class SharedTx {
     shared phase Opened, Committed;
 
-    phase Opened commit (bool~) {
+    public phase Opened commit (bool~) {
         phase = Committed;
         return true;
     }
@@ -2736,9 +2725,6 @@ class BadSharedTx {
 }
 )kn", true);
 
-
-    // ==================== Stage 6.1: Core Contracts, Optimizer, .kbc, props.kn, lazy ====================
-
     t.expectSema("111. Core 6.1: Custom mark-processor uses LockableCompileTarget contract polymorphically across var & field", R"kn(
 *applicate <- Application.VAR, Application.FIELD
 public mark Freeze {}
@@ -2767,10 +2753,10 @@ class FreezeDemo {
     t.expectVmCheck("112. Opt 6.1: Constant folding (60 * 1000L, 2 ** 10), dead branch elimination & static arena pre-sizing", R"kn(
 *no-gc
 class BigItem {
-    field a: int = 1;
+    public field a: int = 1;
     field b: int = 2;
     field c: int = 3;
-    field d: int = 4;
+    public field d: int = 4;
 }
 
 *no-gc
@@ -2848,19 +2834,31 @@ class BadGcVar {
 )kn"
     }, true);
 
-    t.expectSemaMulti("116. Props 6.1: props.kn manageAccess bans PublicAccess on classes", {
+    t.expectSemaMulti("116. Sema: package-protected, project-protected, api-protected & unknown modifier rejected", {
         R"kn(
-props ProjectProps {
-    prop manageAccess {
-        link -arg arr: any;
-        arr.remove <- classOf(PublicAccess);
-    }
+namespace app.core;
+*no-gc
+public class Service {
+    package-protected field pkgSecret: int = 1;
+    project-protected field projVal: int = 2;
+    api-protected field apiVal: int = 3;
+    public selfCheck (int) { return apiVal; }
 }
 )kn",
         R"kn(
-public class ForbiddenPublic {}
+namespace other.mod;
+import app.core.*;
+*no-gc
+class ExternalClient {
+    test {
+        s: Service = new Service;
+        Console.log <- s.selfCheck;
+        Console.log <- s.projVal; // allowed (same user project)
+        Console.log <- s.apiVal;  // rejected (same project, different class -> api-protected!)
+    }
+}
 )kn"
-    }, true);
+    }, true, "Cannot access api-protected member");
 
     t.expectVmOutput("117. VM 6.1: Method-local `class-manage` & `lazy class-manage` persist across calls (initialized once)", R"kn(
 *no-gc
@@ -2918,9 +2916,6 @@ class LazyDemo {
 }
 )kn", "LazyDemo::main", {"0", "100", "100", "1", "200", "2"});
 
-
-    // ==================== Stage 6.1b: Child CompileTarget Navigation, Handles & ClassManageableCompileTarget ====================
-
     t.expectVmOutput("120. Core 6.1b: *utility processor traverses cls.fields & cls.methods, sets isClassManage & executes statically", R"kn(
 *applicate <- Application.CLASS
 public mark Utility {}
@@ -2944,9 +2939,9 @@ public mark-processor UtilityProcessor {
 *no-gc
 *utility
 class MathUtil {
-    field factor: int = 10;
+    public field factor: int = 10;
 
-    scale (int) {
+    public scale (int) {
         -arg x: int;
         return x * factor;
     }
@@ -3011,9 +3006,6 @@ class StrictService {
     }
 }
 )kn", true);
-
-
-    // ==================== Stage 6.1c: Lambda-Based Codegen, AOP, Mark Composition & compileFinish ====================
 
     t.expectVmOutput("123. Meta 6.1c: Typed AST codegen (*setter stdlib + custom *getter via methodBuilder)", R"kn(
 *applicate <- Application.CLASS
@@ -3240,8 +3232,6 @@ class BadSetLock {
 }
 )kn", true);
 
-    // ==================== Phase 1 Audit Regression Tests ====================
-
     t.expectVmOutput("130. Audit: GC with non-zero primitive class-manage fields & Kinet.gc", R"kn(
 class GcGlobalHost {
     class-manage field counter: int = 42;
@@ -3334,19 +3324,16 @@ class UnwindInnerDemo {
 }
 )kn", "UnwindInnerDemo::main", {"dtor:99", "caught"});
 
-    // 136. Audit: Malformed .kbc with huge count rejected safely without OOM
     {
         std::vector<uint8_t> badKbc = {
-            0x4B, 0x42, 0x43, 0x00, // "KBC\0"
-            0x07, 0x00, 0x00, 0x00, // version 7
-            0xFF, 0xFF, 0xFF, 0x7F  // nInts = 2147483647
+            0x4B, 0x42, 0x43, 0x00,
+            0x07, 0x00, 0x00, 0x00,
+            0xFF, 0xFF, 0xFF, 0x7F
         };
         std::string err;
         auto res = KbcSerializer::deserialize(badKbc, &err);
         t.expectBool("136. Audit: Malformed .kbc rejected safely", !res.has_value() && !err.empty(), err);
     }
-
-    // ==================== Stage 6.1d: Unified Reflection Hierarchy & Typed Builders ====================
 
     t.expectKbcRoundTrip("137. Reflect 6.1d: Runtime classOf(primitives & classes), TypeMeta/FieldMeta/MethodMeta/ParamMeta + getMark + .kbc round-trip", R"kn(
 namespace demo.refl;
@@ -3541,6 +3528,7 @@ public mark-processor WithFieldsProcessor {
         fb1: CompileFieldBuilder = cls.fieldBuilder;
         fb1.setName <- "counter";
         fb1.setType <- classOf(int);
+        fb1.setAccess <- Access.PUBLIC;
         fb1.setClassManage <- true;
         fb1.setInitializer <- ([] => 77);
         fb1.build.register;
@@ -3548,6 +3536,7 @@ public mark-processor WithFieldsProcessor {
         fb2: CompileFieldBuilder = cls.fieldBuilder;
         fb2.setName <- "aliased";
         fb2.setType <- classOf(int);
+        fb2.setAccess <- Access.PUBLIC;
         fb2.aliasTo <- classOf(BaseData), "secret";
         fb2.build.register;
     }
@@ -3555,7 +3544,7 @@ public mark-processor WithFieldsProcessor {
 
 *no-gc
 class BaseData {
-    field secret: int = 55;
+    public field secret: int = 55;
 }
 
 *no-gc
@@ -3608,7 +3597,7 @@ public mark-processor AutoLifecycleProcessor {
 
 *no-gc
 class BaseBox {
-    field baseVal: int = 0;
+    public field baseVal: int = 0;
     constructor {
         -arg x: int;
         baseVal = x;
@@ -3805,13 +3794,13 @@ class Box {
     public field val: int = 0;
     public field tag: string = "init";
 
-    add (int) {
+    public add (int) {
         -arg d: int;
         val += d;
         return val;
     }
 
-    bump {
+    public bump {
         val += 1;
     }
 }
@@ -3954,7 +3943,7 @@ class HandleArgDemo {
 }
 )kn", "HandleArgDemo::main", {"Item", "price"});
 
-    t.expectVmOutput("149. Stdlib 6.2: Functional.kn (*no-gc lambda-contracts Action/Predicate/UnaryOp/BinaryOp/Consumer/Supplier)", R"kn(
+    t.expectVmOutput("149. Stdlib 6.2: Functional.kn (*no-gc lambda-contracts Action/Predicate/UnaryOperator/BinaryOperator/Consumer/Supplier)", R"kn(
 *no-gc
 class FunctionalDemo {
     runAction {
@@ -3971,8 +3960,8 @@ class FunctionalDemo {
     mapAndFold (int) {
         -arg a: int;
         -arg b: int;
-        -arg unary: UnaryOp<int>;
-        -arg bin: BinaryOp<int>;
+        -arg unary: UnaryOperator<int>;
+        -arg bin: BinaryOperator<int>;
         return bin.apply <- (unary.apply <- a), (unary.apply <- b);
     }
 
@@ -4023,15 +4012,15 @@ class CowStringDemo {
         fn.name = "Opt::main";
         fn.maxRegs = 4;
         fn.code = {
-            encodeAsBx(OpCode::LoadI16, 1, 42),        // 0: r1 = 42
-            encodeAsBx(OpCode::Jmp, 0, 2),             // 1: jmp -> 4 (jumps over dead code)
-            encodeAsBx(OpCode::LoadI16, 1, 99),        // 2: dead!
-            encodeAsBx(OpCode::LoadI16, 1, 100),       // 3: dead!
-            encodeAsBx(OpCode::Jmp, 0, 1),             // 4: jmp -> 6 (threaded target)
-            encodeAsBx(OpCode::LoadI16, 1, 77),        // 5: dead!
-            encodeABC(OpCode::PrintI64, 1),            // 6: print r1
-            encodeABC(OpCode::Ret, 0, 0),              // 7: ret
-            encodeAsBx(OpCode::LoadI16, 1, 123)        // 8: dead after Ret!
+            encodeAsBx(OpCode::LoadI16, 1, 42),
+            encodeAsBx(OpCode::Jmp, 0, 2),
+            encodeAsBx(OpCode::LoadI16, 1, 99),
+            encodeAsBx(OpCode::LoadI16, 1, 100),
+            encodeAsBx(OpCode::Jmp, 0, 1),
+            encodeAsBx(OpCode::LoadI16, 1, 77),
+            encodeABC(OpCode::PrintI64, 1),
+            encodeABC(OpCode::Ret, 0, 0),
+            encodeAsBx(OpCode::LoadI16, 1, 123)
         };
         fn.lines = std::vector<uint32_t>(fn.code.size(), 1u);
         optMod.functions.push_back(std::move(fn));
@@ -4295,12 +4284,12 @@ class SharedAcc {
     scoped field total: AtomicInt = new AtomicInt <- 0;
     public field factor: int = 10;
 
-    addScaled {
+    public addScaled {
         -arg n: int;
         this.total.add <- n * this.factor;
     }
 
-    value (int) {
+    public value (int) {
         return this.total.get;
     }
 }
@@ -4651,14 +4640,14 @@ public:
         t.expectSema("170c. FFI 6.3b: generated Kinet bridge wrapper passes type-checking", gen.kinetSource, false);
     }
 
-    t.expectVmOutput("171. Generics 6.3c: generic lambda-contracts Predicate<T>/Consumer<T>/Supplier<T>/BinaryOp<T>/Function<T,R>", R"kn(
+    t.expectVmOutput("171. Generics 6.3c: generic lambda-contracts Predicate<T>/Consumer<T>/Supplier<T>/BinaryOperator<T>/Function<T,R>", R"kn(
 *no-gc
 class GenericFuncApp {
     main {
         isEven: Predicate<int> = ([n] => n % 2 == 0);
         nonEmpty: Predicate<string> = ([s] => s.len > 0);
         toTag: Function<int, string> = ([n] => "v=" + n);
-        addD: BinaryOp<double> = ([a, b] => a + b);
+        addD: BinaryOperator<double> = ([a, b] => a + b);
         sup: Supplier<int> = ([] => 42);
         con: Consumer<string> = ([msg] => { Console.log <- msg; });
 
@@ -4727,14 +4716,14 @@ class Box<T> {
         val = initial;
     }
 
-    get (T) { return val; }
-    set { -arg v: T; val = v; }
+    public get (T) { return val; }
+    public set { -arg v: T; val = v; }
 }
 
 *no-gc
 class Pair<K, V> {
-    field first: K;
-    field second: V;
+    public field first: K;
+    public field second: V;
 
     constructor {
         -arg k: K;
@@ -4746,9 +4735,9 @@ class Pair<K, V> {
 
 class Holder<T> {
     field items: T[] = [];
-    field last: T? = null;
+    public field last: T? = null;
 
-    setAll {
+    public setAll {
         -arg arr: T[];
         items = arr;
         if arr.len > 0 {
@@ -4756,7 +4745,7 @@ class Holder<T> {
         }
     }
 
-    count (int) { return items.len; }
+    public count (int) { return items.len; }
 }
 
 class GenericMonoApp {
@@ -4782,11 +4771,1839 @@ class GenericMonoApp {
 }
 )kn", "GenericMonoApp::main", {"42", "monomorphized-cow-string-over-23-bytes", "score:99", "2", "13"});
 
+    t.expectVmOutput("179. HTTP 6.4b: HttpServer minimalist routing + HttpClient keep-alive pool (0 leaks)", R"kn(
+import kinet.net.http.*;
+
+*no-gc
+class HttpMinimalApp {
+    main {
+        srv: HttpServer = new HttpServer <- 0, "127.0.0.1";
+        srv.get <- "/ping", ([ctx] => {
+            ctx.text <- "pong";
+        });
+        srv.get <- "/users/:id", ([ctx] => {
+            idVal: string = ctx.param <- "id";
+            qVal: string = ctx.query <- "q";
+            ctx.setHeader <- "X-User", idVal;
+            ctx.text <- idVal + ":" + qVal;
+        });
+        srv.post <- "/echo", ([ctx] => {
+            ctx.send <- 201, ctx.body;
+        });
+        srv.start;
+
+        cli: HttpClient = new HttpClient <- 3000;
+        baseUrl: string = "http://127.0.0.1:" + srv.port;
+
+        r1: HttpResponse~ = cli.get <- baseUrl + "/ping";
+        if !r1.hasException {
+            Console.log <- r1.status + ":" + r1.body;
+        }
+
+        r2: HttpResponse~ = cli.get <- baseUrl + "/users/42?q=hello";
+        if !r2.hasException {
+            Console.log <- r2.status + ":" + r2.body + ":" + (r2.header <- "X-User");
+        }
+
+        r3: HttpResponse~ = cli.post <- baseUrl + "/echo", "payload-over-23-bytes-cow-string", "text/plain";
+        if !r3.hasException {
+            Console.log <- r3.status + ":" + r3.body;
+        }
+
+        r4: HttpResponse~ = cli.get <- baseUrl + "/missing";
+        if !r4.hasException {
+            Console.log <- r4.status;
+        }
+
+        cli.close;
+        srv.stop;
+    }
+}
+)kn", "HttpMinimalApp::main", {"200:pong", "200:42:hello:42", "201:payload-over-23-bytes-cow-string", "404"});
+
+    t.expectVmOutput("180. HTTP 6.4b: Declarative *controller / *get / *post / *path / *body routing (0 leaks)", R"kn(
+import kinet.net.http.*;
+
+*no-gc
+*controller <- "/api"
+class ApiController {
+    *get <- "/items/:id"
+    getItem (string) {
+        *path <- "id"
+        -arg id: int;
+        return "item-" + (id + 1);
+    }
+
+    *post <- "/items"
+    createItem (string) {
+        *body
+        -arg payload: string;
+        return "created:" + payload;
+    }
+}
+
+*no-gc
+class HttpControllerApp {
+    main {
+        srv: HttpServer = new HttpServer <- 0, "127.0.0.1";
+        ctrl: ApiController = new ApiController;
+        srv.registerController <- ctrl;
+        srv.start;
+
+        cli: HttpClient = new HttpClient <- 3000;
+        baseUrl: string = "http://127.0.0.1:" + srv.port;
+
+        r1: HttpResponse~ = cli.get <- baseUrl + "/api/items/99";
+        if !r1.hasException {
+            Console.log <- r1.status + ":" + r1.body;
+        }
+
+        r2: HttpResponse~ = cli.post <- baseUrl + "/api/items", "widget", "text/plain";
+        if !r2.hasException {
+            Console.log <- r2.status + ":" + r2.body;
+        }
+
+        cli.close;
+        srv.stop;
+    }
+}
+)kn", "HttpControllerApp::main", {"200:item-100", "200:created:widget"});
+
+    t.expectVmOutput("181. HTTP 6.4b: HttpClient error returns HttpResponse~ with HttpException (0 leaks)", R"kn(
+import kinet.net.http.*;
+
+*no-gc
+class HttpErrApp {
+    main {
+        cli: HttpClient = new HttpClient <- 500;
+        r: HttpResponse~ = cli.get <- "ftp://invalid-scheme";
+        Console.log <- r.hasException;
+        if r.hasException {
+            r.suppress;
+        }
+        cli.close;
+    }
+}
+)kn", "HttpErrApp::main", {"true"});
+
+    {
+        std::istringstream fakeIn("hello world 42 9000000000 3.5 true\nrest of line\n");
+        t.expectVmOutput("182. Stdlib 6.5: Console.read (whitespace), readLine, readInt, readLong, readDouble, readBool (0 leaks)", R"kn(
+*native
+*no-gc
+class InputApp {
+    main {
+        w1: string = Console.read;
+        w2: string = Console.read;
+        n: int = Console.readInt;
+        lg: long = Console.readLong;
+        d: double = Console.readDouble;
+        b: bool = Console.readBool;
+        ln: string = Console.readLine;
+        Console.log <- w1 + "|" + w2 + "|" + n + "|" + lg + "|" + d + "|" + b + "|" + ln;
+    }
+}
+)kn", "InputApp::main", {"hello|world|42|9000000000|3.5|true|rest of line"}, &fakeIn);
+    }
+
+    t.expectVmOutput("183. IO 6.5: PrintWriter + Scanner (file & string, auto-close in destructor, 0 leaks)", R"kn(
+import kinet.io.*;
+
+*no-gc
+class PrintScanApp {
+    main {
+        {
+            pw: PrintWriter = new PrintWriter <- "/tmp/kinet_pw_scan.txt", false;
+            pw.print <- "alpha ";
+            pw.println <- 123;
+            pw.println <- "beta-long-string-over-23-bytes";
+            pw.flush;
+        }
+        {
+            sc: Scanner = new Scanner <- "/tmp/kinet_pw_scan.txt", true;
+            Console.log <- sc.hasNext;
+            Console.log <- sc.next;
+            Console.log <- sc.nextInt;
+            Console.log <- sc.nextLine;
+        }
+        s2: Scanner = new Scanner <- "true 7.25", false;
+        Console.log <- s2.nextBool;
+        Console.log <- s2.nextDouble;
+        f: File = new File <- "/tmp/kinet_pw_scan.txt";
+        rm: bool~ = f.remove;
+        rm.suppress;
+    }
+}
+)kn", "PrintScanApp::main", {"true", "alpha", "123", "beta-long-string-over-23-bytes", "true", "7.25"});
+
+    t.expectVmOutput("184. Util 6.5: Collections hierarchy, Concurrent*, Math, Time, pure-Kinet Json (0 leaks)", R"kn(
+import kinet.util.*;
+
+*no-gc
+class UtilApp {
+    main {
+        nums: ArrayList<int> = new ArrayList<int>;
+        nums.add <- 10;
+        nums.add <- 20;
+        nums.set <- 1, 99;
+        Console.log <- nums.size + ":" + (nums.get <- 0) + ":" + (nums.get <- 1) + ":" + (nums.contains <- 99);
+
+        st: Stack<int> = new Stack<int>;
+        st.push <- 5;
+        st.push <- 8;
+        Console.log <- st.peek + ":" + st.pop + ":" + st.size;
+
+        dq: ArrayDeque<int> = new ArrayDeque<int>;
+        dq.offer <- 11;
+        dq.offer <- 22;
+        p1: int? = dq.peek;
+        p2: int? = dq.poll;
+        if p1 != null && p2 != null {
+            Console.log <- p1 + ":" + p2 + ":" + dq.size;
+        }
+
+        tags: HashSet<string> = new HashSet<string>;
+        Console.log <- tags.add <- "alpha";
+        Console.log <- tags.add <- "alpha";
+        Console.log <- tags.contains <- "alpha";
+        Console.log <- tags.size;
+
+        scores: HashMap<string, int> = new HashMap<string, int>;
+        scores.put <- "alice", 100;
+        scores.put <- "bob", 250;
+        Console.log <- scores.getOrDefault <- "alice", 0;
+        Console.log <- scores.getOrDefault <- "charlie", -1;
+        Console.log <- scores.containsKey <- "bob";
+
+        cmap: ConcurrentMap<string, int> = new ConcurrentMap<string, int>;
+        cmap.put <- "k", 77;
+        cq: ConcurrentQueue<int> = new ConcurrentQueue<int>;
+        cq.offer <- 33;
+        Console.log <- (cmap.getOrDefault <- "k", 0) + ":" + cq.poll;
+
+        Console.log <- (Math.abs <- -7) + ":" + (Math.clamp <- 15, 0, 10) + ":" + (Math.gcd <- 24, 18) + ":" + (Math.factorial <- 5) + ":" + (Math.sqrt <- 16.0);
+        Console.log <- (Math.PI > 3.14) && (Math.TAU > 6.28);
+
+        d: Duration = Duration.ofSeconds <- 2L;
+        sw: Stopwatch = new Stopwatch;
+        sw.start;
+        sw.stop;
+        Console.log <- d.toMillis + ":" + (sw.elapsedNanos >= 0L);
+
+        raw: string = "  {\"user\":\"progiple\",\"level\":65,\"active\":true}  ";
+        Console.log <- (Json.isValid <- raw) + ":" + (Json.isValid <- "{bad") + ":" + (Json.getString <- raw, "user") + ":" + (Json.getInt <- raw, "level") + ":" + (Json.getBool <- raw, "active");
+        Console.log <- ("  hi  ".trim) + ":" + ("abcdef".substring <- 1, 4);
+    }
+}
+)kn", "UtilApp::main", {"2:10:99:true", "8:8:1", "11:11:1", "true", "false", "true", "1", "100", "-1", "true", "77:33", "7:10:6:120:4", "true", "2000:true", "true:false:progiple:65:true", "hi:bcd"});
+
+    t.expectVmOutput("185. Util 6.5: for-in over Iterable<T> & Iterator<T> (ArrayList, Stack, ListIterator, 0 leaks)", R"kn(
+import kinet.util.*;
+
+*no-gc
+class IterApp {
+    main {
+        nums: ArrayList<int> = new ArrayList<int>;
+        nums.add <- 1;
+        nums.add <- 2;
+        nums.add <- 3;
+        sum: int = 0;
+        for x in nums {
+            sum = sum + x;
+        }
+        Console.log <- sum;
+
+        st: Stack<int> = new Stack<int>;
+        st.push <- 10;
+        st.push <- 20;
+        stSum: int = 0;
+        for v in st {
+            stSum = stSum + v;
+        }
+        Console.log <- stSum;
+
+        it: ListIterator<int> = new ListIterator<int> <- nums;
+        itSum: int = 0;
+        for y in it {
+            itSum = itSum + y;
+        }
+        Console.log <- itSum;
+    }
+}
+)kn", "IterApp::main", {"6", "30", "6"});
+
+    t.expectSema("186. Sema: 'parent' on contract is rejected (must use 'contract' or 'extend')", R"kn(
+contract Greeter {
+    embody greet;
+}
+class BadImpl {
+    parent this public Greeter;
+    greet {}
+}
+)kn", true);
+
+    t.expectVmOutput("187. Lang: dynamic array allocation new T[size] + universal hashCode & equals (0 leaks)", R"kn(
+*no-gc
+class Point {
+    field x: int;
+    field y: int;
+
+    constructor {
+        -arg px: int;
+        -arg py: int;
+        x = px;
+        y = py;
+    }
+
+    public hashCode (long) {
+        return ((x * 31) + y) as long;
+    }
+
+    public equals (bool) {
+        -arg other: Point;
+        return x == other.x && y == other.y;
+    }
+}
+
+*no-gc
+class DynBuffer<T> {
+    field data: T[];
+
+    constructor {
+        -arg cap: int;
+        data = new T[cap];
+    }
+
+    public len (int) { return data.len; }
+}
+
+*no-gc
+class DynArrHashApp {
+    main {
+        n: int = 4;
+        arr: int[] = new int[n];
+        arr[0] = 10;
+        arr[3] = 40;
+        Console.log <- arr.len + ":" + arr[0] + ":" + arr[3];
+
+        strs: string[] = new string[2];
+        strs[0] = "hello-cow-string-over-23-bytes";
+        Console.log <- strs.len + ":" + strs[0];
+
+        buf: DynBuffer<int> = new DynBuffer<int> <- 5;
+        Console.log <- buf.len;
+
+        s1: string = "kinet";
+        s2: string = "kinet";
+        Console.log <- (s1.hashCode == s2.hashCode) + ":" + (s1.equals <- s2) + ":" + (42.equals <- 42);
+
+        p1: Point = new Point <- 3, 4;
+        p2: Point = new Point <- 3, 4;
+        Console.log <- p1.hashCode + ":" + (p1.equals <- p2);
+    }
+}
+)kn", "DynArrHashApp::main", {"4:10:40", "2:hello-cow-string-over-23-bytes", "5", "true:true:true", "97:true"});
+
+    t.expectVmOutput("188. Concurrency: contract Lock + SpinLock (pure Kinet) & MutexLock (0 leaks)", R"kn(
+*no-gc
+class LockApp {
+    testLock {
+        link -arg lk: Lock;
+        lk.acquire;
+        Console.log <- lk.tryAcquire;
+        lk.release;
+        Console.log <- lk.tryAcquire;
+        lk.release;
+    }
+
+    main {
+        sp: SpinLock = new SpinLock;
+        testLock <- sp;
+        mx: MutexLock = new MutexLock;
+        testLock <- mx;
+    }
+}
+)kn", "LockApp::main", {"false", "true", "false", "true"});
+
+    t.expectSema("189. Sema: class fields and methods default to private", R"kn(
+*no-gc
+class SecretBox {
+    field secret: int = 42;
+    hidden (int) { return secret; }
+}
+
+*no-gc
+class AccessTest {
+    main {
+        b: SecretBox = new SecretBox;
+        Console.log <- b.secret;
+        Console.log <- b.hidden;
+    }
+}
+)kn", true, "Cannot access private member");
+
+    {
+        auto parseAndCheckProps = [&](std::string_view src, TargetMode expected) -> bool {
+            Lexer lex(src);
+            const auto lr = lex.tokenize();
+            if (!lr.errors.empty()) return false;
+            Parser parser(lr.tokens, src);
+            Program prog = parser.parseProgram();
+            if (parser.hasErrors()) return false;
+            std::vector<const Program*> allProgs = coreProgs;
+            allProgs.push_back(&prog);
+            TypeChecker checker;
+            checker.marks().setStrictUnknownMarks(true);
+            attachNativeMarkProcessors(checker);
+            SemaContext sema = checker.analyze(allProgs);
+            return !sema.hasErrors() && sema.props.targetMode == expected;
+        };
+        const bool okJit = parseAndCheckProps(
+            "props ProjectProps { prop targetMode { link -arg m: any; m = TargetMode.JIT; } }\n*no-gc class App { main {} }\n",
+            TargetMode::JIT);
+        const bool okAot = parseAndCheckProps(
+            "props ProjectProps { prop targetMode { link -arg m: any; m = TargetMode.AOT; } }\n*no-gc class App { main {} }\n",
+            TargetMode::AOT);
+        const bool okVm = parseAndCheckProps(
+            "props ProjectProps { prop targetMode { link -arg m: any; m = TargetMode.VM; } }\n*no-gc class App { main {} }\n",
+            TargetMode::VM);
+        t.expectBool("190. Props 7: props.kn targetMode = TargetMode.JIT / AOT / VM",
+                     okJit && okAot && okVm,
+                     okJit && okAot && okVm ? "" : "targetMode mismatch");
+    }
+
+    {
+        const std::string src = R"kn(
+*no-gc
+class JitFib {
+    fib (int) {
+        -arg n: int;
+        if n <= 1 { return n; }
+        return (fib <- n - 1) + (fib <- n - 2);
+    }
+
+    main {
+        Console.log <- fib <- 10;
+        sum: int = 0;
+        for i in 1 .. 5 {
+            sum += i * 2;
+        }
+        Console.log <- sum;
+        Console.log <- 2 ** 8;
+        Console.log <- (10 > 3);
+    }
+}
+)kn";
+        Lexer lex(src);
+        const auto lr = lex.tokenize();
+        Parser parser(lr.tokens, src);
+        Program prog = parser.parseProgram();
+        std::vector<const Program*> allProgs = coreProgs;
+        allProgs.push_back(&prog);
+        TypeChecker checker;
+        checker.marks().setStrictUnknownMarks(true);
+        attachNativeMarkProcessors(checker);
+        SemaContext sema = checker.analyze(allProgs);
+        Compiler comp;
+        CompileResult cr = comp.compile(std::vector<const Program*>{&prog}, sema);
+        JitEngine jit;
+        const bool canJit = cr.ok() && jit.canJitModule(cr.module, "JitFib::main");
+        const JitResult jr = jit.execute(cr.module, "JitFib::main");
+        const std::vector<std::string> expected{"55", "30", "256", "true"};
+        const bool pass = canJit && jr.ok && jr.usedNativeJit && jr.output == expected && jr.liveOwnedAfterRun == 0;
+        t.expectBool("191. JIT 7: Native x86-64 JIT compiles & runs recursive Fibonacci + loops (0 leaks) -> " +
+                         std::to_string(jr.codeBytes) + "B",
+                     pass,
+                     pass ? "" : ("ok=" + std::to_string(jr.ok) + " native=" + std::to_string(jr.usedNativeJit) + " err=" + jr.error));
+    }
+
+    {
+        const std::string src = R"kn(
+*no-gc
+class AotMath {
+    fact (int) {
+        -arg n: int;
+        if n <= 1 { return 1; }
+        return n * (fact <- n - 1);
+    }
+
+    main {
+        Console.log <- fact <- 6;
+        Console.log <- 3 ** 4;
+    }
+}
+)kn";
+        Lexer lex(src);
+        const auto lr = lex.tokenize();
+        Parser parser(lr.tokens, src);
+        Program prog = parser.parseProgram();
+        std::vector<const Program*> allProgs = coreProgs;
+        allProgs.push_back(&prog);
+        TypeChecker checker;
+        checker.marks().setStrictUnknownMarks(true);
+        attachNativeMarkProcessors(checker);
+        SemaContext sema = checker.analyze(allProgs);
+        Compiler comp;
+        CompileResult cr = comp.compile(std::vector<const Program*>{&prog}, sema);
+        const std::filesystem::path exePath = std::filesystem::temp_directory_path() / "kinet_aot_test_192";
+        const std::filesystem::path outTxt = std::filesystem::temp_directory_path() / "kinet_aot_test_192.txt";
+        AotBuildOptions opts;
+        const AotBuildResult ar = LlvmAotEmitter::buildExecutable(cr.module, "AotMath::main", exePath, opts);
+        std::string captured;
+        int rc = -1;
+        if (ar.ok) {
+            rc = std::system(("'" + exePath.string() + "' > '" + outTxt.string() + "'").c_str());
+            std::ifstream ifs(outTxt);
+            captured.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+        }
+        std::error_code ec;
+        std::filesystem::remove(exePath, ec);
+        std::filesystem::remove(outTxt, ec);
+        const bool pass = ar.ok && ar.usedLlvmNative && rc == 0 && captured == "720\n81\n";
+        t.expectBool("192. AOT 7: LLVM IR (.ll) compiles native ELF binary via clang++ + libkinet-rt & runs",
+                     pass,
+                     pass ? "" : ("ok=" + std::to_string(ar.ok) + " err=" + ar.error + " out=" + captured));
+    }
+
+    {
+        const std::string src = R"kn(
+import kinet.util.*;
+
+*no-gc
+class AotFullApp {
+    main {
+        scoped list: ArrayList<string> = new ArrayList<string>;
+        list.add <- "alpha-long-string-for-cow-test";
+        list.add <- "beta";
+        scoped map: HashMap<string, int> = new HashMap<string, int>;
+        map.put <- "count", list.size;
+        raw: string = "{\"lang\":\"Kinet\",\"ver\":1}";
+        Console.log <- list.get <- 0;
+        Console.log <- map.getOrDefault <- "count", 0;
+        Console.log <- Json.getString <- raw, "lang";
+    }
+}
+)kn";
+        Lexer lex(src);
+        const auto lr = lex.tokenize();
+        Parser parser(lr.tokens, src);
+        Program prog = parser.parseProgram();
+        std::vector<const Program*> allProgs = coreProgs;
+        allProgs.push_back(&prog);
+        TypeChecker checker;
+        checker.marks().setStrictUnknownMarks(true);
+        attachNativeMarkProcessors(checker);
+        SemaContext sema = checker.analyze(allProgs);
+        Compiler comp;
+        CompileResult cr = comp.compile(std::vector<const Program*>{&prog}, sema);
+        const std::filesystem::path exePath = std::filesystem::temp_directory_path() / "kinet_aot_test_193";
+        const std::filesystem::path outTxt = std::filesystem::temp_directory_path() / "kinet_aot_test_193.txt";
+        const AotBuildResult ar = LlvmAotEmitter::buildExecutable(cr.module, "AotFullApp::main", exePath);
+        std::string captured;
+        int rc = -1;
+        if (ar.ok) {
+            rc = std::system(("'" + exePath.string() + "' > '" + outTxt.string() + "'").c_str());
+            std::ifstream ifs(outTxt);
+            captured.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+        }
+        std::error_code ec;
+        std::filesystem::remove(exePath, ec);
+        std::filesystem::remove(outTxt, ec);
+        const bool pass = ar.ok && rc == 0 && captured == "alpha-long-string-for-cow-test\n2\nKinet\n";
+        t.expectBool("193. AOT 7: Full Kinet program (ArrayList, HashMap, Json) compiles to standalone native ELF binary",
+                     pass,
+                     pass ? "" : ("ok=" + std::to_string(ar.ok) + " err=" + ar.error + " out=" + captured));
+    }
+
+    t.expectVmOutput("194. Stdlib: Console.print + Scanner Iterator<string> + Closeable/Flushable (0 leaks)", R"kn(
+import kinet.io.*;
+
+*no-gc
+class StdHierarchyApp {
+    closeResource {
+        link -arg c: Closeable;
+        c.close;
+    }
+
+    main {
+        Console.print <- "A:";
+        Console.print <- 42;
+        Console.log <- ":ok";
+
+        scoped sc: Scanner = new Scanner <- "one two three";
+        for tok in sc {
+            Console.print <- tok + ",";
+        }
+        Console.log <- "end";
+        closeResource <- sc;
+    }
+}
+)kn", "StdHierarchyApp::main", {"A:42:ok", "one,two,three,end"});
+
+    t.expectSema("195. Sema: Exceptional<T> with only .hasException (no suppress/reassign) rejected", R"kn(
+*no-gc
+class BadExCheck {
+    main {
+        n: int~ = Console.readInt~;
+        if n.hasException {
+            Console.log <- "oops";
+        }
+    }
+}
+)kn", true, "Required check missing");
+
+    t.expectVmOutput("196. VM: frame value-copy semantics (assign + pass-by-value, 0 leaks)", R"kn(
+*no-gc
+frame Vec2 {
+    public field x: int = 0;
+    public field y: int = 0;
+    public constructor { -arg ax: int; -arg ay: int; x = ax; y = ay; }
+}
+*no-gc
+class FrameCopyTest {
+    bump {
+        -arg v: Vec2;
+        v.x += 100;
+    }
+    main {
+        a: Vec2 = new Vec2 <- 3, 4;
+        b: Vec2 = a;
+        b.x = 99;
+        bump <- a;
+        Console.log <- "$[a.x]:$[a.y]:$[b.x]";
+    }
+}
+)kn", "FrameCopyTest::main", {"3:4:99"});
+
+    t.expectSema("197a. Sema: implicit var decl enforces check-required on T~", R"kn(
+*no-gc
+class ImplCheck {
+    main {
+        n = Console.readInt~;
+    }
+}
+)kn", true, "Required check missing");
+
+    t.expectSema("197b. Sema: implicit var decl enforces terminal phase check", R"kn(
+*no-gc
+class Tx {
+    phase Opened, Closed;
+    public phase Opened close { phase = Closed; }
+}
+*no-gc
+class ImplPhase {
+    main {
+        tx = new Tx;
+    }
+}
+)kn", true, "non-terminal phase");
+
+    t.expectSema("198. Sema: checked exception inside while loop rejected", R"kn(
+class MyErr { parent this public CheckedException; }
+class LoopThrow {
+    main {
+        i: int = 0;
+        while i < 1 do {
+            i += 1;
+            MyErr.throw;
+        }
+    }
+}
+)kn", true, "Unhandled check-required exception");
+
+    t.expectSema("199. Sema: unphased field/param cannot bypass @Phase parameter", R"kn(
+class Tx {
+    phase Opened, Closed;
+    public phase Opened close { phase = Closed; }
+}
+class PhaseBypass {
+    needClosed { -arg tx: Tx@Closed; }
+    bad {
+        -arg unknownStateTx: Tx;
+        needClosed <- unknownStateTx;
+    }
+}
+)kn", true);
+
+    t.expectSema("200. Sema: mutable array invariance rejects Dog[] -> Animal[]", R"kn(
+class Animal {}
+class Dog { parent this public Animal; }
+class ArrInv {
+    take { -arg a: Animal[]; }
+    main {
+        dogs: Dog[] = [new Dog];
+        take <- dogs;
+    }
+}
+)kn", true);
+
+    t.expectVmOutput("201. VM: Math.sqrt(int) & Math.pow(int, int) overloads", R"kn(
+import kinet.util.*;
+class MathOverloadApp {
+    main {
+        n16: int = 16;
+        r: double = Math.sqrt <- n16;
+        p: double = Math.pow <- 2, 10;
+        Console.log <- "$[r as int]:$[p as int]";
+    }
+}
+)kn", "MathOverloadApp::main", {"4:1024"});
+
+    t.expectVmOutput("202. VM: import *; & single-class import kinet.util.Json;", R"kn(
+import *;
+class ImportAllApp {
+    main {
+        ok: bool = Json.isValid <- "{\"a\":1}";
+        Console.log <- "$[ok]";
+    }
+}
+)kn", "ImportAllApp::main", {"true"});
+
+    t.expectVmOutput("203. VM: *auto-providing order-independent (main above relay)", R"kn(
+*no-gc
+frame Cfg { public field v: int = 7; }
+class AutoProvOrder {
+    compute (int) {
+        -arg x: int;
+        provided -arg cfg: Cfg;
+        return x + cfg.v;
+    }
+    main {
+        cfg: Cfg = new Cfg;
+        provide cfg {
+            Console.log <- relay <- 35;
+        }
+    }
+    *auto-providing
+    relay (int) {
+        -arg x: int;
+        return compute <- x;
+    }
+}
+)kn", "AutoProvOrder::main", {"42"});
+
+    t.expectVmOutput("204. VM: nested defer always inside inner block", R"kn(
+class NestedDeferApp {
+    main {
+        flag: bool = true;
+        if flag {
+            defer always { Console.log <- "inner-defer"; }
+            Console.log <- "inside";
+        }
+        Console.log <- "after";
+    }
+}
+)kn", "NestedDeferApp::main", {"inside", "inner-defer", "after"});
+
+    {
+        BytecodeModule badMod;
+        FunctionChunk fn;
+        fn.name = "Bad::main";
+        fn.maxRegs = 2;
+        fn.code.push_back(encodeAsBx(OpCode::LoadI16, 99, 1));
+        fn.code.push_back(encodeABC(OpCode::Ret, 0, 0));
+        badMod.functions.push_back(std::move(fn));
+        badMod.funcIndex["Bad::main"] = 0;
+        std::string vErr;
+        t.expectBool("205. Security: .kbc validator rejects out-of-bounds register",
+                     !VirtualMachine::validateModule(badMod, vErr));
+    }
+
+    {
+        auto lexRes = Lexer("class Div0 { main { a: int = 10; b: int = 0; Console.log <- a / b; } }").tokenize();
+        Parser p(lexRes.tokens, "");
+        auto prog = p.parseProgram();
+        std::vector<const Program*> progs = coreProgs;
+        progs.push_back(&prog);
+        TypeChecker tc;
+        attachNativeMarkProcessors(tc);
+        auto sema = tc.analyze(progs);
+        Compiler comp;
+        auto cr = comp.compile(progs, sema);
+        JitEngine jit;
+        auto jr = jit.execute(cr.module, "Div0::main");
+        t.expectBool("206a. Security: JIT division by zero traps cleanly",
+                     !jr.ok && jr.error.find("ArithmeticException") != std::string::npos);
+
+        auto lexRes2 = Lexer("class RecOvf { f { f; } main { f; } }").tokenize();
+        Parser p2(lexRes2.tokens, "");
+        auto prog2 = p2.parseProgram();
+        std::vector<const Program*> progs2 = coreProgs;
+        progs2.push_back(&prog2);
+        TypeChecker tc2;
+        attachNativeMarkProcessors(tc2);
+        auto sema2 = tc2.analyze(progs2);
+        Compiler comp2;
+        auto cr2 = comp2.compile(progs2, sema2);
+        auto jr2 = jit.execute(cr2.module, "RecOvf::main");
+        t.expectBool("206b. Security: JIT recursion stack overflow traps cleanly",
+                     !jr2.ok && jr2.error.find("StackOverflowError") != std::string::npos);
+    }
+
+    {
+        http::HttpRequestView req;
+        size_t consumed = 0;
+        const std::string raw = "POST / HTTP/1.1\r\nContent-Length: 18446744073709551615\r\n\r\nhi";
+        const auto st = http::parseHttpRequest(raw, req, consumed);
+        t.expectBool("207. Security: HttpEngine rejects Content-Length overflow",
+                     st == http::ParseStatus::Error);
+    }
+
+    t.expectVmOutput("208. Perf: Json.escape large string with escapes (0 leaks)", R"kn(
+import kinet.util.*;
+class JsonPerfApp {
+    main {
+        s: string = "\"hello\nworld\t\\test\"";
+        big: string = "";
+        for i in 0 ..< 50 { big = big + s; }
+        esc: string = Json.escape <- big;
+        Console.log <- "$[esc.len > big.len]";
+    }
+}
+)kn", "JsonPerfApp::main", {"true"});
+
+    t.expectSema("209a. Sema: concrete class missing embody method rejected", R"kn(
+contract Greeter { embody greet (string); }
+class BadGreeter { contract this public Greeter; }
+)kn", true, "must implement 'embody'");
+
+    t.expectSema("209b. Sema: inheriting from lock class rejected", R"kn(
+lock class SealedBase {}
+class BadChild { parent this public SealedBase; }
+)kn", true, "Cannot inherit from 'lock'");
+
+    t.expectSema("210a. Sema: safe color on frame rejected", R"kn(
+frame Pt { public field x: int = 0; }
+class BadFrameSafe { main { safe p: Pt = new Pt; } }
+)kn", true, "frame");
+
+    t.expectSema("210b. Sema: nameOf unknown identifier rejected", R"kn(
+class BadNameOf { main { s: string = nameOf(nonExistentSym); } }
+)kn", true, "Unknown symbol");
+
+    t.expectVmOutput("211. Mark: *setter on field & *data on class", R"kn(
+class FieldSetterApp {
+    *setter
+    public field age: int = 10;
+    public field locked: int = 99;
+    main {
+        app: FieldSetterApp = new FieldSetterApp;
+        app.setAge <- 25;
+        Console.log <- "$[app.age]";
+    }
+}
+)kn", "FieldSetterApp::main", {"25"});
+
+    t.expectSema("212. Sema: generic constraint on T rejects non-conforming type", R"kn(
+contract Printable { embody show (string); }
+class Box<T> {
+    contract T public Printable;
+    public field val: T;
+}
+class BadBoxUser {
+    main {
+        b: Box<int> = new Box<int>;
+    }
+}
+)kn", true, "does not satisfy constraint");
+
+    t.expectVmOutput("213. VM: link -arg primitive writeback", R"kn(
+class LinkWritebackApp {
+    addTen {
+        link -arg x: int;
+        x += 10;
+    }
+    main {
+        n: int = 5;
+        addTen <- n;
+        Console.log <- "$[n]";
+    }
+}
+)kn", "LinkWritebackApp::main", {"15"});
+
+    t.expectVmOutput("214. VM: operator overloading (operator+, operator[])", R"kn(
+*no-gc
+frame Vec {
+    public field x: int = 0;
+    public field y: int = 0;
+    public constructor { -arg ax: int; -arg ay: int; x = ax; y = ay; }
+    public operator+ (Vec) {
+        -arg o: Vec;
+        return new Vec <- (x + o.x), (y + o.y);
+    }
+    public operator[] (int) {
+        -arg idx: int;
+        if idx == 0 { return x; }
+        return y;
+    }
+}
+*no-gc
+class OpApp {
+    main {
+        a: Vec = new Vec <- 1, 2;
+        b: Vec = new Vec <- 3, 4;
+        c: Vec = a + b;
+        Console.log <- "$[c[0]]:$[c[1]]";
+    }
+}
+)kn", "OpApp::main", {"4:6"});
+
+    t.expectVmOutput("215. VM: extension methods (int:doubled, string:shout)", R"kn(
+class ExtHelpers {
+    public int:doubled (int) { return this * 2; }
+    public string:shout (string) { return this + "!"; }
+}
+class ExtApp {
+    main {
+        x: int = 21;
+        s: string = "kinet";
+        Console.log <- "$[x.doubled]:$[s.shout]";
+    }
+}
+)kn", "ExtApp::main", {"42:kinet!"});
+
+    {
+        auto lr = Lexer(R"kn(
+class CustomConfigException {
+    parent this public RuntimeException;
+    constructor {
+        -arg msg: string;
+        construct RuntimeException <- msg, "Check your config.kn file.";
+    }
+}
+class CustomHintApp {
+    main {
+        ex: CustomConfigException = new CustomConfigException <- "Missing port";
+        ex.throw;
+    }
+}
+)kn").tokenize();
+        Parser p(lr.tokens, "");
+        auto prog = p.parseProgram();
+        std::vector<const Program*> progs = coreProgs;
+        progs.push_back(&prog);
+        TypeChecker tc;
+        attachNativeMarkProcessors(tc);
+        auto sema = tc.analyze(progs);
+        Compiler comp;
+        auto cr = comp.compile(progs, sema);
+        VirtualMachine vm;
+        auto vr = vm.execute(cr.module, "CustomHintApp::main");
+        t.expectBool("216. VM: custom exception hint propagated to VmResult.hint",
+                     !vr.ok && vr.hint == "Check your config.kn file." && vr.liveOwnedAfterRun == 0);
+    }
+
+    {
+        const std::string src217 = R"kn(
+class DualEntryApp {
+    main {
+        Console.log <- "no-args";
+    }
+    main {
+        -arg args: string[];
+        Console.log <- "$[args.len]:$[args[0]]:$[args[1]]";
+    }
+}
+class OnlyArgsApp {
+    main {
+        -arg args: string[];
+        Console.log <- "only-args:$[args.len]";
+    }
+}
+)kn";
+        auto lr = Lexer(src217).tokenize();
+        Parser p(lr.tokens, src217);
+        auto prog = p.parseProgram();
+        std::vector<const Program*> progs = coreProgs;
+        progs.push_back(&prog);
+        TypeChecker tc;
+        attachNativeMarkProcessors(tc);
+        auto sema = tc.analyze(progs);
+        Compiler comp;
+        auto cr = comp.compile(progs, sema);
+        const auto kbcBytes = KbcSerializer::serialize(cr.module);
+        std::string deserErr;
+        const auto loadedOpt = KbcSerializer::deserialize(kbcBytes, &deserErr);
+
+        bool ok = cr.ok() && loadedOpt.has_value();
+        if (ok) {
+            VirtualMachine vm;
+            const std::string e1 = resolveEntryPoint(*loadedOpt, "DualEntryApp::main", false);
+            auto r1 = vm.execute(*loadedOpt, e1);
+            ok = ok && r1.ok && r1.output.size() == 1 && r1.output[0] == "no-args" && r1.liveOwnedAfterRun == 0;
+
+            VmConfig cfg;
+            cfg.programArgs = {"alpha", "beta-very-long-heap-string-over-23-bytes"};
+            const std::string e2 = resolveEntryPoint(*loadedOpt, "DualEntryApp::main", !cfg.programArgs.empty());
+            auto r2 = vm.execute(*loadedOpt, e2, cfg);
+            ok = ok && r2.ok && r2.output.size() == 1 &&
+                 r2.output[0] == "2:alpha:beta-very-long-heap-string-over-23-bytes" && r2.liveOwnedAfterRun == 0;
+
+            const std::string e3 = resolveEntryPoint(*loadedOpt, "OnlyArgsApp::main", false);
+            auto r3 = vm.execute(*loadedOpt, e3);
+            ok = ok && r3.ok && r3.output.size() == 1 && r3.output[0] == "only-args:0" && r3.liveOwnedAfterRun == 0;
+        }
+        t.expectBool("217. VM: dual entry points main() and main(string[]) + .kbc roundtrip (0 leaks)", ok);
+    }
+
+    {
+        const std::string src218 = R"kn(
+class InterpErrApp {
+    main {
+        n: int = 2;
+        x: int = n + 1;
+        Console.log <- "val=$[n ** -1]";
+    }
+}
+)kn";
+        auto lr = Lexer(src218).tokenize();
+        Parser p(lr.tokens, src218);
+        auto prog = p.parseProgram();
+        std::vector<const Program*> progs = coreProgs;
+        progs.push_back(&prog);
+        TypeChecker tc;
+        attachNativeMarkProcessors(tc);
+        auto sema = tc.analyze(progs);
+        Compiler comp;
+        auto cr = comp.compile(progs, sema);
+        VirtualMachine vm;
+        auto vr = vm.execute(cr.module, "InterpErrApp::main");
+        const std::string hint = DiagnosticRenderer::inferHint(vr.error);
+        t.expectBool("218. VM: runtime error inside $[...] string interpolation reports exact source line",
+                     !vr.ok &&
+                     vr.error.find("(line 6)") != std::string::npos &&
+                     vr.error.find("Negative exponent in integer power") != std::string::npos &&
+                     !hint.empty());
+    }
+
+    t.expectVmOutput("219. VM: ArrayList<int> heavy grow loop (scoped field ownership transfer, 0 leaks)", R"kn(
+import kinet.util.*;
+
+*no-gc
+class HeavyGrowApp {
+    main {
+        scoped list = new ArrayList<int>;
+        for i in 1..100000 {
+            list.add <- i;
+        }
+        Console.log <- "$[list.size]:$[list.get <- 0]:$[list.get <- 99999]";
+    }
+}
+)kn", "HeavyGrowApp::main", {"100000:1:100000"});
+
+    t.expectVmOutput("220. Util: Java-style collection constructors, Arrays.copy/sortInt & bulk ops (0 leaks)", R"kn(
+import kinet.util.*;
+
+*no-gc
+class JavaCollectionsApp {
+    main {
+        scoped list = new ArrayList<int> <- 64;
+        for i in 1..6 { list.add <- i; }
+        list.add <- 2;
+        removed: bool = list.remove <- 4;
+        evensRemoved: int = list.removeIf <- ([x] => x % 2 == 0);
+        scoped copyList = new ArrayList<int> <- list;
+        copyList.ensureCapacity <- 128;
+        capAfterEnsure: int = copyList.capacity;
+        copyList.trimToSize;
+        capAfterTrim: int = copyList.capacity;
+
+        arr: int[] = copyList.toArray;
+        Arrays.sortInt <- arr;
+        Console.log <- "$[removed]:$[evensRemoved]:$[copyList.size]:$[capAfterEnsure]:$[capAfterTrim]:$[arr[0]],$[arr[1]],$[arr[2]]";
+
+        scoped dq = new ArrayDeque<int> <- 16;
+        dq.addLast <- 10;
+        dq.addFirst <- 5;
+        dq.addLast <- 20;
+        p1: int? = dq.pollFirst;
+        p2: int? = dq.pollLast;
+        Console.log <- "$[p1 ?? -1]:$[p2 ?? -1]:$[dq.size]";
+
+        scoped set = new HashSet<int> <- 32;
+        set.addAll <- copyList;
+        Console.log <- "$[set.containsAll <- copyList]:$[set.size]";
+
+        scoped map = new HashMap<string, int> <- 32;
+        map.put <- "a", 1;
+        prev: int? = map.putIfAbsent <- "a", 99;
+        repOk: bool = map.replace <- "a", 42;
+        scoped ks = map.keysList;
+        Console.log <- "$[prev ?? -1]:$[repOk]:$[map.getOrDefault <- "a", 0]:$[ks.size]";
+
+        scoped st = new Stack<int> <- 16;
+        st.push <- 100;
+        st.push <- 200;
+        Console.log <- "$[st.search <- 100]:$[st.search <- 200]";
+    }
+}
+)kn", "JavaCollectionsApp::main", {
+        "true:3:3:128:3:1,3,5",
+        "5:20:1",
+        "true:3",
+        "1:true:42:1",
+        "2:1"
+    });
+
+    // 221. VM: custom toString (virtual) and null printing in Console.log / interpolation (0 leaks)
+    t.expectVmOutput("221. VM: custom toString (virtual) and null printing (0 leaks)", R"kn(
+*no-gc
+class Person {
+    public field name: string;
+    constructor {
+        -arg n: string;
+        name = n;
+    }
+    public toString (string) {
+        return "Person(" + name + ")";
+    }
+}
+
+*no-gc
+class Worker {
+    parent this public Person;
+    constructor {
+        -arg n: string;
+        construct Person <- n;
+    }
+    public override toString (string) {
+        return "Worker(" + name + ")";
+    }
+}
+
+*no-gc
+class ToStringApp {
+    main {
+        Console.log <- null;
+        empty: Person? = null;
+        Console.log <- empty;
+        p: Person = new Person <- "Alex";
+        Console.log <- p;
+        w: Person = new Worker <- "Bob";
+        Console.log <- w;
+        Console.log <- "$[p], $[empty]";
+    }
+}
+)kn", "ToStringApp::main", {
+        "null",
+        "null",
+        "Person(Alex)",
+        "Worker(Bob)",
+        "Person(Alex), null"
+    });
+
+    {
+        bool pkgOk = true;
+        const std::filesystem::path fakeRoot = std::filesystem::current_path();
+        const auto s1 = parsePackageSpec("github:kinet-lang/http@v1.0.0", fakeRoot, {});
+        if (!s1.isRemote || s1.gitUrl != "https://github.com/kinet-lang/http.git" || s1.ref != "v1.0.0") pkgOk = false;
+
+        const auto s2 = parsePackageSpec("gh:org/mono/packages/ui#main", fakeRoot, {});
+        if (!s2.isRemote || s2.gitUrl != "https://github.com/org/mono.git" || s2.subpath != "packages/ui" || s2.ref != "main") pkgOk = false;
+
+        const auto s3 = parsePackageSpec("https://github.com/user/lib", fakeRoot, {});
+        if (!s3.isRemote || s3.gitUrl != "https://github.com/user/lib.git" || !s3.ref.empty()) pkgOk = false;
+
+        const auto s4 = parsePackageSpec("mathx@v2", fakeRoot, {"github:myorg"});
+        if (!s4.isRemote || s4.gitUrl != "https://github.com/myorg/mathx.git" || s4.ref != "v2") pkgOk = false;
+
+        const auto s5 = parsePackageSpec("libs/nonexistent_local", fakeRoot, {});
+        if (s5.isRemote) pkgOk = false;
+
+        const std::string propsSrc = R"kn(
+props P {
+    prop repositories { link -arg list: string[]; list = ["github:myorg", "https://github.com"]; }
+    prop plugins { link -arg list: string[]; list = ["gh:myorg/fw@v1"]; }
+    prop depends { link -arg list: string[]; list = ["mathx"]; }
+}
+)kn";
+        Lexer pLex(propsSrc, 0);
+        auto pLexRes = pLex.tokenize();
+        Parser pParser(pLexRes.tokens, propsSrc);
+        auto pProg = pParser.parseProgram();
+        const ProjectProps parsed = TypeChecker::parseProps({&pProg});
+        if (parsed.repositories.size() != 2 || parsed.plugins.size() != 1 || parsed.depends.size() != 1) pkgOk = false;
+
+        t.expectBool("package_fetcher_and_repositories_props", pkgOk);
+    }
+
+    t.expectVmOutput("222. MarkProcessor: dynamic addMark (classOf & Mark instance with args) triggers other processors (0 leaks)", R"kn(
+import kinet.core.Console;
+import kinet.core.CompileTargets.*;
+import kinet.core.Marks.*;
+
+*applicate <- Application.CLASS
+public mark TagMark {
+    field label: string = "default";
+    field code: int = 0;
+}
+
+public mark-processor TagMarkProcessor {
+    compileExecute {
+        -arg m: TagMark;
+        -arg cls: CompileClass;
+        lbl: string = m.label;
+        cd: int = m.code;
+        mb: CompileMethodBuilder = cls.methodBuilder;
+        mb.setName <- "getTagInfo";
+        mb.setReturnType <- classOf(string);
+        mb.body <- ([method] => {
+            return lbl + ":" + cd;
+        });
+        mb.build.register;
+    }
+}
+
+*applicate <- Application.CLASS
+public mark AutoTagged {
+}
+
+public mark-processor AutoTaggedProcessor {
+    compileExecute {
+        -arg m: AutoTagged;
+        -arg cls: CompileClass;
+
+        mb: CompileMethodBuilder = cls.methodBuilder;
+        mb.setName <- "computeNoGc";
+        mb.setReturnType <- classOf(int);
+        mb.addMark <- classOf(NoGc);
+        mb.body <- ([method] => {
+            return 42;
+        });
+        mb.build.register;
+
+        tm: TagMark = new TagMark <- "auto", 77;
+        cls.addMark <- tm;
+    }
+}
+
+*auto-tagged
+class TaggedApp {
+    main {
+        app: TaggedApp = new TaggedApp;
+        Console.log <- app.computeNoGc;
+        Console.log <- app.getTagInfo;
+    }
+}
+)kn", "TaggedApp::main", {
+        "42",
+        "auto:77"
+    });
+
+    t.expectVmOutput("223. DB: SQLite Connection, PreparedStatement, ResultSet & RAII Transaction (0 leaks)", R"kn(
+import kinet.core.Console;
+import kinet.db.*;
+
+*no-gc
+class DbApp {
+    main {
+        conn: Connection~ = Database.openSqlite <- ":memory:";
+        conn.suppress;
+        ex1: int~ = conn.execute <- "CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, score REAL, active INTEGER, note TEXT);";
+        ex1.suppress;
+
+        stmt: PreparedStatement~ = conn.prepare <- "INSERT INTO users (name, score, active, note) VALUES (?, ?, ?, ?);";
+        stmt.suppress;
+        stmt.bindString <- 1, "Alice";
+        stmt.bindDouble <- 2, 9.5;
+        stmt.bindBool <- 3, true;
+        stmt.bindNull <- 4;
+        u1: int~ = stmt.executeUpdate;
+        u1.suppress;
+
+        stmt.clearBindings;
+        stmt.bindString <- 1, "Bob";
+        stmt.bindDouble <- 2, 7.25;
+        stmt.bindBool <- 3, false;
+        stmt.bindString <- 4, "admin";
+        u2: int~ = stmt.executeUpdate;
+        u2.suppress;
+
+        tx: Transaction~ = conn.beginTransaction;
+        tx.suppress;
+        ex2: int~ = conn.execute <- "INSERT INTO users (name, score, active, note) VALUES ('Ghost', 1.0, 0, 'rolled_back');";
+        ex2.suppress;
+        rb: bool~ = tx.rollback;
+        rb.suppress;
+
+        tx2: Transaction~ = conn.beginTransaction;
+        tx2.suppress;
+        ex3: int~ = conn.execute <- "INSERT INTO users (name, score, active, note) VALUES ('Charlie', 8.0, 1, 'ok');";
+        ex3.suppress;
+        cm: bool~ = tx2.commit;
+        cm.suppress;
+
+        rs: ResultSet~ = conn.query <- "SELECT id, name, score, active, note FROM users ORDER BY id;";
+        rs.suppress;
+        while rs.next do {
+            n: string = rs.getString <- "name";
+            sc: double = rs.getDouble <- "score";
+            act: bool = rs.getBool <- 3;
+            isN: bool = rs.isNull <- "note";
+            Console.log <- "$[n] score=$[sc] active=$[act] nullNote=$[isN]";
+        }
+
+        cfg: DbConfig = new DbConfig;
+        cfg.host = "127.0.0.1";
+        cfg.port = 59999;
+        cfg.user = "kinet";
+        cfg.password = "secret";
+        cfg.database = "app_db";
+        myConn: Connection~ = Database.openMysql <- cfg;
+        if myConn.hasException {
+            myConn.suppress;
+            Console.log <- "mysqlErr=true";
+        }
+    }
+}
+)kn", "DbApp::main", {
+        "Alice score=9.5 active=true nullNote=true",
+        "Bob score=7.25 active=false nullNote=false",
+        "Charlie score=8 active=true nullNote=false",
+        "mysqlErr=true"
+    });
+
+    t.expectVmOutput("224. Frame/Copy sugar: new Frame { ... }, copy expr { ... }, and semicolon frame algebra (0 leaks)", R"kn(
+import kinet.core.Console;
+
+*no-gc
+frame Point3D {
+    field x: int = 0;
+    field y: int = 0;
+    field z: int = 0;
+    field label: string = "origin";
+}
+
+*no-gc
+frame Point2D = Point3D - z - label;
+
+*no-gc
+class SugarApp {
+    main {
+        p1: Point3D = new Point3D { x = 10, y = 20, label = "A" };
+        p2: Point3D = copy p1 { x = 99, label = "B" };
+        p3: Point2D = new Point2D { x = 3, y = 4 };
+        flag: bool = true;
+        if copy flag {
+            Console.log <- "$[p1.x],$[p1.y],$[p1.label]";
+            Console.log <- "$[p2.x],$[p2.y],$[p2.label]";
+            Console.log <- "$[p3.x],$[p3.y]";
+        }
+    }
+}
+)kn", "SugarApp::main", {
+        "10,20,A",
+        "99,20,B",
+        "3,4"
+    });
+
+    t.expectVmOutput("225. VM: nullable <-> not-null casts and member access on T!", R"kn(
+*no-gc
+class Box {
+    public field x: int = 42;
+}
+
+*no-gc
+class CastApp {
+    main {
+        a: int? = 5 as int?;
+        b: int = a as int;
+        c: int! = a as int!;
+        d: int? = c as int?;
+
+        e: Box? = (new Box) as Box?;
+        f: Box = e as Box;
+        g: Box! = e as Box!;
+        h: Box? = g as Box?;
+
+        s1: string = "ok";
+        s2: string? = s1 as string?;
+        s3: string = s2 as string;
+        s4: string! = s2 as string!;
+
+        hasD: bool = d as int;
+        hasNull: bool = (null as int?) as int;
+        Console.log <- "$[b]:$[c]:$[f.x]:$[g.x]:$[s3]:$[s4]:$[hasD]:$[hasNull]";
+    }
+}
+)kn", "CastApp::main", {"5:5:42:42:ok:ok:true:false"});
+
+    t.expectParseError("226. Parse: old import pkg.File#Type without '!' is rejected", R"kn(
+import kinet.util.Json#Json;
+class App { main {} }
+)kn");
+
+    {
+        const std::string propsSrc = R"kn(
+props P {
+    prop targetMode { return "JIT"; }
+    prop disableGC { v: bool = true; }
+    prop maxStructuresPerFile { return 3; }
+}
+)kn";
+        Lexer pLex(propsSrc, 0);
+        const auto pLexRes = pLex.tokenize();
+        Parser pParser(pLexRes.tokens, propsSrc);
+        const Program pProg = pParser.parseProgram();
+        const ProjectProps parsed = TypeChecker::parseProps({&pProg});
+        t.expectBool("227. Props: return/var-decl/string targetMode extraction",
+                     parsed.targetMode == TargetMode::JIT &&
+                     parsed.disableGC == true &&
+                     parsed.maxStructuresPerFile == 3);
+    }
+
+    t.expectVmOutputMulti("228. VM Multi-file: import a.b.* (non-recursive) vs import a.b.*.* (recursive)", {
+        R"kn(
+namespace app.pkg;
+*no-gc
+public class Top { public field v: int = 10; }
+)kn",
+        R"kn(
+namespace app.pkg.sub;
+*no-gc
+public class Nested { public field v: int = 32; }
+)kn",
+        R"kn(
+namespace app.main;
+import app.pkg.*.*;
+
+*no-gc
+class App {
+    main {
+        t: Top = new Top;
+        n: Nested = new Nested;
+        Console.log <- t.v + n.v;
+    }
+}
+)kn"
+    }, "App::main", {"42"});
+
+    t.expectSemaMulti("229. Imports: non-recursive import a.b.* does not pull a.b.sub", {
+        R"kn(
+namespace app.pkg;
+public class Top {}
+)kn",
+        R"kn(
+namespace app.pkg.sub;
+public class Nested {}
+)kn",
+        R"kn(
+namespace app.main;
+import app.pkg.*;
+
+class App {
+    main { n: Nested = new Nested; }
+}
+)kn"
+    }, true);
+
+    t.expectVmOutput("230. VM: Java-like string utility methods (trim/strip/case/blank/contains/replace/repeat/split)", R"kn(
+*no-gc
+class StringUtilsApp {
+    main {
+        s: string = "  Hello, Kinet World!  ";
+        tr: string = s.trim;
+        st: string = s.strip;
+        lo: string = tr.toLowerCase;
+        up: string = tr.toUpperCase;
+        hasKinet: bool = tr.contains <- "Kinet";
+        lastO: int = tr.lastIndexOf <- "o";
+        eqIgn: bool = "hello".equalsIgnoreCase <- "HELLO";
+        rep: string = tr.replace <- "World", "Lang";
+        rpt: string = "ab".repeat <- 3;
+        emp: bool = "".isEmpty;
+        blk: bool = "   \t ".isBlank;
+        parts: string[] = "a,b,c".split <- ",";
+        Console.log <- "$[tr]|$[st]|$[lo]|$[up]|$[hasKinet]|$[lastO]|$[eqIgn]|$[rep]|$[rpt]|$[emp]|$[blk]|$[parts.len]|$[parts[1]]";
+    }
+}
+)kn", "StringUtilsApp::main", {
+        "Hello, Kinet World!|Hello, Kinet World!|hello, kinet world!|HELLO, KINET WORLD!|true|14|true|Hello, Kinet Lang!|ababab|true|true|3|b"
+    });
+
+    t.expectSema("231. Sema: T! rejects plain T and T?", R"kn(
+class NullStrictApp {
+    takeStrict { -arg s: string!; }
+    main {
+        plain: string = "hi";
+        takeStrict <- plain;
+    }
+}
+)kn", true);
+
+    t.expectSema("232. Sema: List<string!> rejects List<string?> and List<string>", R"kn(
+import kinet.util.*;
+class GenericStrictApp {
+    takeStrict { -arg list: List<string!>; }
+    main {
+        l: List<string> = new ArrayList<string>;
+        takeStrict <- l;
+    }
+}
+)kn", true);
+
+    t.expectVmOutput("233. VM: 3-tier nullability (T? <- T/T!, T <- T?/T!), null-check narrowing to T!, and List<string?> variance", R"kn(
+import kinet.util.*;
+*no-gc
+class NullPolymorphismApp {
+    takeNullable (string) { -arg s: string?; return s ?? "nil"; }
+    takePlain (string) { -arg s: string; return s; }
+    takeStrict (string) { -arg s: string!; return s as string; }
+
+    sumList (int) {
+        -arg list: List<string?>;
+        return list.size;
+    }
+
+    earlyNarrow (string) {
+        -arg s: string?;
+        if s == null { return "empty"; }
+        return takeStrict <- s;
+    }
+
+    main {
+        sNull: string? = "a";
+        sPlain: string = "b";
+        sStrict: string! = "c" as string!;
+
+        r1: string = takeNullable <- sPlain;
+        r2: string = takeNullable <- sStrict;
+        r3: string = takePlain <- sNull;
+        r4: string = takePlain <- sStrict;
+        r5: string = earlyNarrow <- sNull;
+
+        if sNull != null {
+            r6: string = takeStrict <- sNull;
+            Console.log <- "$[r1]:$[r2]:$[r3]:$[r4]:$[r5]:$[r6]";
+        }
+
+        lPlain: ArrayList<string> = new ArrayList<string>;
+        lPlain.add <- "x";
+        lStrict: ArrayList<string!> = new ArrayList<string!>;
+        lStrict.add <- ("y" as string!);
+        lStrict.add <- ("z" as string!);
+        Console.log <- "$[sumList <- lPlain]:$[sumList <- lStrict]";
+    }
+}
+)kn", "NullPolymorphismApp::main", {"b:c:a:c:a:a", "1:2"});
+
+    {
+        const std::string src = R"kn(
+*no-gc
+class UncheckedCastWarnApp {
+    takeStrict { -arg s: string!; }
+    main {
+        s: string? = "ok";
+        x: string! = s as string!;
+        takeStrict <- s;
+        takeStrict <- x;
+    }
+}
+)kn";
+        Lexer lex(src, 0);
+        const auto lexRes = lex.tokenize();
+        Parser parser(lexRes.tokens, src);
+        const Program prog = parser.parseProgram();
+        std::vector<const Program*> progs = coreProgs;
+        progs.push_back(&prog);
+        TypeChecker tc(false, true);
+        const SemaContext sema = tc.analyze(progs);
+        bool hasUncheckedWarn = false;
+        for (const auto& w : sema.diagnostics) {
+            if (w.isWarning && w.message.find("Unchecked cast from nullable") != std::string::npos) {
+                hasUncheckedWarn = true;
+                break;
+            }
+        }
+        t.expectBool("234. Sema: unchecked `s as T!` warns and auto-narrows `s` to `T!` in block",
+                     !sema.hasErrors() && hasUncheckedWarn);
+    }
+
+    t.expectVmOutput("235. VM: *all-args-constructor and *debug stdlib processors", R"kn(
+*no-gc
+*all-args-constructor
+*debug
+class PersonDto {
+    public field name: string = "";
+    public field age: int = 0;
+
+    *debug
+    public info (string) {
+        return "$[name]:$[age]";
+    }
+}
+
+*no-gc
+class ProcDemoApp {
+    main {
+        p: PersonDto = new PersonDto <- "Alice", 28;
+        Console.log <- p.info;
+    }
+}
+)kn", "ProcDemoApp::main", {
+        "[DEBUG] type PersonDto (fields=2, methods=2)",
+        "[DEBUG] method PersonDto::info -> string",
+        "Alice:28"
+    });
+
+    t.expectSema("236. Sema: capturing scoped variable in lambda without explicit copy is rejected", R"kn(
+import kinet.util.*;
+
+class Item {
+    public field v: int = 42;
+}
+
+class App {
+    main {
+        scoped it: Item = new Item;
+        sup: Supplier<Item> = ([] => it);
+        Console.log <- sup.get.v;
+    }
+}
+)kn", "Cannot capture 'scoped' variable 'it' in lambda without explicit 'copy'");
+
+    t.expectVmOutput("237. VM: capturing scoped/manual variable in lambda with explicit copy avoids UAF (0 leaks)", R"kn(
+import kinet.util.*;
+
+class Item {
+    public field v: int = 0;
+}
+
+class App {
+    class-manage makeSupplier (Supplier<Item>) {
+        scoped it: Item = new Item { v = 99 };
+        return ([] => copy it);
+    }
+
+    main {
+        sup: Supplier<Item> = App.makeSupplier;
+        Console.log <- sup.get.v;
+    }
+}
+)kn", "App::main", {"99"});
+
+    t.expectSema("238. Sema: outer while true with inner loop^1.break rejected as infinite loop", R"kn(
+class App {
+    main {
+        while true do {
+            while true do {
+                loop^1.break;
+            }
+        }
+    }
+}
+)kn", "Infinite loop detected: condition is never modified and loop has no 'break' or 'return'");
+
+    t.expectSema("239. Sema: while true with dead if false { break; } rejected as infinite loop", R"kn(
+class App {
+    main {
+        while true do {
+            if false {
+                break;
+            }
+        }
+    }
+}
+)kn", "Infinite loop detected: condition is never modified and loop has no 'break' or 'return'");
+
+    t.expectVmOutput("240. VM: outer while true with inner loop^0.break exits cleanly", R"kn(
+class App {
+    main {
+        while true do {
+            while true do {
+                loop^0.break;
+            }
+        }
+        Console.log <- "done";
+    }
+}
+)kn", "App::main", {"done"});
+
+    t.expectVmOutput("241. VM: TupleExpr, shorthand tuple syntax, and Tuple/Union nullability variance", R"kn(
+class App {
+    private cortTest (int, double) {
+        -arg val: (string, double);
+        return val[0].len, val[1] * 2.0;
+    }
+
+    private takeUnion (int || string) {
+        -arg u: (int || string);
+        return u;
+    }
+
+    main {
+        cort1: string, double = "test_line", 1.0;
+        cort2 = "abc", 2.5;
+        r1 = cortTest <- cort1;
+        r2 = cortTest <- cort2;
+        Console.log <- r1[0] + ":" + r1[1];
+        Console.log <- r2[0] + ":" + r2[1];
+
+        strictT: (int!, double) = (5 as int!, 3.0);
+        plainT: (int, double) = strictT;
+        optT: (int?, double) = plainT;
+        Console.log <- plainT[0] + ":" + optT[1];
+
+        uStrict: (int! || string!) = (7 as int!);
+        uRes = takeUnion <- uStrict;
+        when uRes {
+            as int n => Console.log <- "u=" + n;
+            as string s => Console.log <- s;
+        }
+    }
+}
+)kn", "App::main", {"9:2", "3:5", "5:3", "u=7"});
+
+    t.expectVmOutput("242. VM: Method-level generics with inference and explicit type args", R"kn(
+class Helper {
+    public identity<T> (T) {
+        -arg x: T;
+        return x;
+    }
+
+    public makePair<A, B> (A, B) {
+        -arg a: A;
+        -arg b: B;
+        return a, b;
+    }
+}
+
+class App {
+    main {
+        h: Helper = new Helper;
+        n = h.identity <- 42;
+        s = h.identity<string> <- "hello";
+        p = h.makePair <- "age", 18;
+        Console.log <- n + ":" + s + ":" + p[0] + "=" + p[1];
+    }
+}
+)kn", "App::main", {"42:hello:age=18"});
+
+    t.expectVmOutput("243. VM: Inferred field type with *getter and overloaded compound assignment (+=)", R"kn(
+class Vec {
+    *getter
+    field val = 1;
+
+    operator+ (Vec) {
+        -arg other: Vec;
+        res = new Vec;
+        res.val = this.val + other.val;
+        return res;
+    }
+}
+
+class App {
+    main {
+        a = new Vec;
+        b = new Vec;
+        c = a + b;
+        c += b;
+        Console.log <- c.getVal;
+    }
+}
+)kn", "App::main", {"3"});
+
+    t.expectVmOutput("244. VM: lazy variable wraps non-lazy call into Lazy<T> with invoke & suppress", R"kn(
+class App {
+    class-manage field calls: int = 0;
+
+    class-manage compute (int) {
+        -arg x: int;
+        App.calls = App.calls + 1;
+        return x * 10;
+    }
+
+    main {
+        lazy v = App.compute <- 5;
+        Console.log <- App.calls;
+        Console.log <- v.invoke;
+        Console.log <- v.invoke;
+        Console.log <- App.calls;
+        v.suppress;
+        Console.log <- v.invoke;
+        Console.log <- App.calls;
+    }
+}
+)kn", "App::main", {"0", "50", "50", "1", "50", "2"});
+
+    t.expectVmOutput("245. VM: when tuple pattern destructuring and binding with union element", R"kn(
+class CortCheck {
+    classify2 (int) {
+        -arg cort: (string, int || bool);
+        ret: int = when cort {
+            (str, 0) {
+                Console.log <- str;
+                that 0;
+            };
+            (str, false) {
+                Console.log <- str;
+                that 1;
+            };
+            (str, as int num) {
+                Console.log <- str + ":" + num;
+                that 2;
+            };
+            (str, flag as bool) {
+                Console.log <- str + ":" + flag;
+                that 3;
+            };
+            other {
+                that -1;
+            };
+        };
+        return ret;
+    }
+
+    main {
+        Console.log <- classify2 <- ("a", 0);
+        Console.log <- classify2 <- ("b", false);
+        Console.log <- classify2 <- ("c", 42);
+        Console.log <- classify2 <- ("d", true);
+    }
+}
+)kn", "CortCheck::main", {"a", "0", "b", "1", "c:42", "2", "d:true", "3"});
+
+    t.expectVmOutput("246. VM: Return-type method overloading selects matching expected type", R"kn(
+class OverloadingTest {
+    main {
+        test: int = check;
+        d: double = check;
+        Console.log <- test + ":" + d;
+    }
+
+    private check (double) {
+        return 1.5;
+    }
+
+    private check (int) {
+        return 7;
+    }
+}
+)kn", "OverloadingTest::main", {"7:1.5"});
+
+    t.expectVmOutput("247. VM: fun obj.method disambiguates method over same-named private field", R"kn(
+class Holder {
+    private field items: int = 2;
+
+    public items (int) {
+        return this.items + 100;
+    }
+}
+
+class DisambigTest {
+    main {
+        h: Holder = new Holder;
+        a: int = fun h.items;
+        b: int = h.items;
+        Console.log <- a + ":" + b;
+    }
+}
+)kn", "DisambigTest::main", {"102:102"});
+
     return t.summary();
 }
 
-
-} // namespace
+}
 
 int main(int argc, char** argv) {
     bool useColor = true;

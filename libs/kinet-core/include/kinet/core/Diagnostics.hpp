@@ -32,7 +32,7 @@ struct Diagnostic {
     std::string hint{};
     std::string explanation{};
     std::string suggestion{};
-    std::string contextLabel{}; // e.g. "in method Service::compute"
+    std::string contextLabel{};
     std::string filename = "<input>";
     Span span{};
     std::optional<Span> secondarySpan{};
@@ -138,14 +138,12 @@ public:
             const uint32_t totalLines = countLines(source);
             out << c_.blue() << pad << " │" << c_.reset() << "\n";
 
-            // Optional line before
             if (lineNo > 1) {
                 const std::string_view prevLine = extractLine(source, lineNo - 1);
                 out << c_.gray() << std::setw(static_cast<int>(gutterWidth)) << (lineNo - 1)
                     << c_.blue() << " │ " << c_.reset() << c_.dim() << prevLine << c_.reset() << "\n";
             }
 
-            // Primary line
             const std::string_view srcLine = extractLine(source, lineNo);
             out << c_.blue() << std::setw(static_cast<int>(gutterWidth)) << lineNo
                 << " │ " << c_.reset() << srcLine << "\n";
@@ -163,14 +161,12 @@ public:
             for (size_t i = 0; i < caretLen; ++i) out << '^';
             out << " " << diag.message << c_.reset() << "\n";
 
-            // Optional line after
             if (lineNo < totalLines) {
                 const std::string_view nextLine = extractLine(source, lineNo + 1);
                 out << c_.gray() << std::setw(static_cast<int>(gutterWidth)) << (lineNo + 1)
                     << c_.blue() << " │ " << c_.reset() << c_.dim() << nextLine << c_.reset() << "\n";
             }
 
-            // Secondary span (e.g., where `lock` or duplicate symbol was declared)
             if (diag.secondarySpan && diag.secondarySpan->line > 0 && diag.secondarySpan->line != lineNo) {
                 const uint32_t secLine = diag.secondarySpan->line;
                 const uint32_t secCol = std::max<uint32_t>(1, diag.secondarySpan->column);
@@ -237,10 +233,17 @@ public:
         double totalMs = 0.0;
         for (const auto& p : phases) totalMs += p.elapsedMs;
 
+#ifndef KINET_VERSION
+#define KINET_VERSION "1.0.0"
+#endif
+
+        const std::string targetLabel = (targetName.size() > 15)
+            ? (std::string(targetName.substr(0, 13)) + "..")
+            : std::string(targetName);
         out << c_.bold() << c_.magenta() << "╭──────────────────────────────────────────────────────────╮\n"
             << "│" << c_.reset() << c_.bold() << c_.cyan() << "  ⚡ KINET COMPILER & VM" << c_.reset()
-            << c_.gray() << "  v0.6.1  " << (debugMode ? "[DEBUG] " : "        ")
-            << "target: " << std::left << std::setw(15) << targetName.substr(0, 15) << std::right
+            << c_.gray() << "  v" << KINET_VERSION << "  " << (debugMode ? "[DEBUG] " : "        ")
+            << "target: " << std::left << std::setw(15) << targetLabel << std::right
             << c_.bold() << c_.magenta() << "│\n"
             << "├──────────────────────────────────────────────────────────┤" << c_.reset() << "\n";
 
@@ -288,6 +291,51 @@ public:
     }
 
     static std::string inferExplanation(std::string_view message) {
+        if (message.find("Negative exponent in integer power") != std::string_view::npos) {
+            return "Integer exponentiation (`a ** b`) requires a non-negative exponent (`b >= 0`). Note that `**` is right-associative (`a ** b ** c` = `a ** (b ** c)`) and signed 64-bit integer overflow wraps into negative values.";
+        }
+        if (message.find("division by zero") != std::string_view::npos ||
+            message.find("Divide by zero") != std::string_view::npos ||
+            message.find("ArithmeticException") != std::string_view::npos) {
+            return "An arithmetic trap occurred (integer division/modulo by zero or signed overflow).";
+        }
+        if (message.find("StackOverflowError") != std::string_view::npos ||
+            message.find("stack overflow") != std::string_view::npos ||
+            message.find("call depth") != std::string_view::npos) {
+            return "The call stack exceeded its maximum depth, usually due to unbounded recursion.";
+        }
+        if (message.find("OutOfMemoryError") != std::string_view::npos) {
+            return "The VM could not allocate enough memory for an object or array.";
+        }
+        if (message.find("RequireMaskThrownException") != std::string_view::npos ||
+            message.find("EnsureMaskThrownException") != std::string_view::npos) {
+            return "A `require` or `ensure` contract condition evaluated to `false` at runtime.";
+        }
+        if (message.find("IllegalStateException") != std::string_view::npos ||
+            message.find("PhaseConflictException") != std::string_view::npos) {
+            return "An object was used in an invalid runtime state or lifecycle phase.";
+        }
+        if (message.find("Double free") != std::string_view::npos ||
+            message.find("Use after free") != std::string_view::npos ||
+            message.find("invalid free") != std::string_view::npos) {
+            return "A `manual` or `scoped` heap object was freed more than once or accessed after `delete`.";
+        }
+        if (message.find("IOException") != std::string_view::npos ||
+            message.find("HttpException") != std::string_view::npos) {
+            return "An I/O or network operation failed at runtime.";
+        }
+        if (message.find("NumberFormatException") != std::string_view::npos) {
+            return "Enter a valid numeric token (or read as string via `Console.read` / `Scanner.next` first).";
+        }
+        if (message.find("FormatException") != std::string_view::npos) {
+            return "Enter a valid boolean value: `true`, `false`, `1`, or `0`.";
+        }
+        if (message.find("IndexOutOfBoundsException") != std::string_view::npos) {
+            return "Check collection/array bounds (`0 ..< arr.len`) before indexing.";
+        }
+        if (message.find("NullPointerException") != std::string_view::npos) {
+            return "Check for `null` with `if obj != null { ... }` or use null-safe `obj?member` / `??`.";
+        }
         if (message.find("cannot use '()'") != std::string_view::npos) {
             return "In Kinet, parentheses `()` are reserved for grouping, tuples, and return type lists. Method arguments flow via `<-`.";
         }
@@ -333,6 +381,53 @@ public:
     }
 
     static std::string inferHint(std::string_view message) {
+        if (message.find("Negative exponent in integer power") != std::string_view::npos) {
+            return "Ensure the exponent is >= 0 (use `double` `Math.pow` for negative exponents, or parenthesize `(a ** b) ** c` and guard against `int` overflow in `a ** b ** c`).";
+        }
+        if (message.find("division by zero") != std::string_view::npos ||
+            message.find("Divide by zero") != std::string_view::npos ||
+            message.find("ArithmeticException") != std::string_view::npos) {
+            return "Check that the divisor is non-zero (`if divisor != 0`) before `/` or `%`.";
+        }
+        if (message.find("StackOverflowError") != std::string_view::npos ||
+            message.find("stack overflow") != std::string_view::npos ||
+            message.find("call depth") != std::string_view::npos) {
+            return "Verify the recursion base case and ensure recursive calls make progress toward termination.";
+        }
+        if (message.find("OutOfMemoryError") != std::string_view::npos) {
+            return "Check array/collection sizes for negative or huge values, or release `manual` allocations.";
+        }
+        if (message.find("RequireMaskThrownException") != std::string_view::npos ||
+            message.find("EnsureMaskThrownException") != std::string_view::npos) {
+            return "Check the arguments or postconditions against the method's `require` / `ensure` clauses.";
+        }
+        if (message.find("IllegalStateException") != std::string_view::npos ||
+            message.find("PhaseConflictException") != std::string_view::npos) {
+            return "Ensure the object is in the required state/phase before invoking this operation.";
+        }
+        if (message.find("Double free") != std::string_view::npos ||
+            message.find("Use after free") != std::string_view::npos ||
+            message.find("invalid free") != std::string_view::npos) {
+            return "Avoid calling `delete` twice on the same `manual` pointer or reading it after `delete`.";
+        }
+        if (message.find("IOException") != std::string_view::npos) {
+            return "Verify the file path and permissions, or handle `T~` / `try` around the I/O call.";
+        }
+        if (message.find("HttpException") != std::string_view::npos) {
+            return "Verify the URL, port, and network connectivity, or handle `HttpResponse~`.";
+        }
+        if (message.find("NumberFormatException") != std::string_view::npos) {
+            return "Enter a valid numeric token (or read as string via `Console.read` / `Scanner.next` first).";
+        }
+        if (message.find("FormatException") != std::string_view::npos) {
+            return "Enter a valid boolean value: `true`, `false`, `1`, or `0`.";
+        }
+        if (message.find("IndexOutOfBoundsException") != std::string_view::npos) {
+            return "Check collection/array bounds (`0 ..< arr.len`) before indexing.";
+        }
+        if (message.find("NullPointerException") != std::string_view::npos) {
+            return "Check for `null` with `if obj != null { ... }` or use null-safe `obj?member` / `??`.";
+        }
         if (message.find("cannot use '()'") != std::string_view::npos) {
             return "Use flow-call syntax: `method <- arg1, arg2;` or omit `()` for zero-argument calls.";
         }
@@ -361,7 +456,7 @@ public:
             return "Inspect the variable in `if` / `try` or handle it (`.hasException`, `.get`, `.suppress`, `.print`, `.throw`) before leaving scope.";
         }
         if (message.find("Ambiguous type") != std::string_view::npos) {
-            return "Add an explicit `import pkg.File#Type;` to disambiguate wildcard imports.";
+            return "Add an explicit `import pkg.File#!Type;` to disambiguate wildcard imports.";
         }
         if (message.find("Family Tree") != std::string_view::npos || message.find("diamond") != std::string_view::npos) {
             return "Turn the shared base class into a `contract` (diamond inheritance is allowed for contracts).";
@@ -402,4 +497,4 @@ private:
     DiagMode mode_ = DiagMode::Normal;
 };
 
-} // namespace kinet::core
+}

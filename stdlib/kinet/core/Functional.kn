@@ -1,10 +1,14 @@
 namespace kinet.core;
 
+/// Zero-argument, zero-return functional lambda contract (`[] => { ... }`).
+/// Used for callbacks, deferred actions, and thread/task bodies.
 *no-gc
 public lambda-contract Action {
     embody run;
 }
 
+/// Boolean-valued predicate lambda contract taking one argument of type `T` (`[x] => ...`).
+/// Commonly used for filtering and conditional removal such as `ArrayList.removeIf`.
 *no-gc
 public lambda-contract Predicate<T> {
     embody test (bool) {
@@ -12,6 +16,8 @@ public lambda-contract Predicate<T> {
     }
 }
 
+/// Side-effecting consumer lambda contract accepting one argument of type `T` (`[x] => { ... }`).
+/// Used by collection `forEach` operations to process each element without returning a value.
 *no-gc
 public lambda-contract Consumer<T> {
     embody accept {
@@ -19,26 +25,32 @@ public lambda-contract Consumer<T> {
     }
 }
 
+/// Lazy value-producing lambda contract taking no arguments and returning `T` (`[] => value`).
+/// Useful for deferred computation or factory callbacks.
 *no-gc
 public lambda-contract Supplier<T> {
     embody get (T);
 }
 
+/// Single-argument transformation returning the same type `T` (`[x] => ...`).
 *no-gc
-public lambda-contract UnaryOp<T> {
+public lambda-contract UnaryOperator<T> {
     embody apply (T) {
         -arg value: T;
     }
 }
 
+/// Two-argument combining operation over type `T` (`[a, b] => ...`).
+/// Useful for reductions, comparators, and numeric combinators.
 *no-gc
-public lambda-contract BinaryOp<T> {
+public lambda-contract BinaryOperator<T> {
     embody apply (T) {
         -arg left: T;
         -arg right: T;
     }
 }
 
+/// General mapping lambda contract transforming an input of type `T` into a result of type `R` (`[x] => ...`).
 *no-gc
 public lambda-contract Function<T, R> {
     embody apply (R) {

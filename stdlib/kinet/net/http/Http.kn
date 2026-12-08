@@ -1,0 +1,196 @@
+namespace kinet.net.http;
+
+/// Checked exception thrown on HTTP connection, protocol, or server binding failures.
+*no-gc
+public class HttpException {
+    parent this public CheckedException;
+
+    constructor {
+        -arg msg: string = "HttpException";
+        construct CheckedException <- msg;
+    }
+}
+
+*native
+/// Per-request HTTP context passed to route handlers, exposing method, path, body, headers, query/path params, and response writers.
+*no-gc
+public scoped class HttpContext {
+    public method (string) { return ""; }
+    public path (string) { return ""; }
+    public body (string) { return ""; }
+
+    public header (string) {
+        -arg name: string;
+        return "";
+    }
+
+    public query (string) {
+        -arg name: string;
+        return "";
+    }
+
+    public param (string) {
+        -arg name: string;
+        return "";
+    }
+
+    public status {
+        -arg code: int;
+    }
+
+    public setHeader {
+        -arg name: string;
+        -arg value: string;
+    }
+
+    public text {
+        -arg content: string;
+    }
+
+    public json {
+        -arg content: string;
+    }
+
+    public send {
+        -arg code: int;
+        -arg content: string;
+    }
+
+    destructor {}
+}
+
+/// Lambda contract for HTTP route handlers receiving an `HttpContext`.
+*no-gc
+public lambda-contract HttpHandler {
+    embody handle {
+        -arg ctx: HttpContext;
+    }
+}
+
+*native
+/// Scoped HTTP response returned by `HttpClient` requests containing status code, body, and headers.
+*no-gc
+public scoped class HttpResponse {
+    public status (int) { return 0; }
+    public body (string) { return ""; }
+
+    public header (string) {
+        -arg name: string;
+        return "";
+    }
+
+    destructor {}
+}
+
+*native
+/// Scoped HTTP/1.1 client with keep-alive connection pooling for `get` and `post` requests.
+*no-gc
+public scoped class HttpClient {
+    contract this public Closeable;
+    constructor {
+        -arg timeoutMs: int = 5000;
+    }
+
+    public get (HttpResponse~) {
+        -arg url: string;
+        return new HttpResponse;
+    }
+
+    public post (HttpResponse~) {
+        -arg url: string;
+        -arg body: string = "";
+        -arg contentType: string = "text/plain";
+        return new HttpResponse;
+    }
+
+    public request (HttpResponse~) {
+        -arg method: string;
+        -arg url: string;
+        -arg body: string = "";
+        -arg contentType: string = "text/plain";
+        return new HttpResponse;
+    }
+
+    public close {}
+    destructor {}
+}
+
+*native
+/// Lightweight HTTP server supporting imperative routes (`get`, `post`) and declarative `*controller` classes.
+*no-gc
+public scoped class HttpServer {
+    constructor {
+        -arg port: int = 0;
+        -arg host: string = "127.0.0.1";
+    }
+
+    public port (int) { return 0; }
+
+    public get {
+        -arg pattern: string;
+        -arg handler: HttpHandler;
+    }
+
+    public post {
+        -arg pattern: string;
+        -arg handler: HttpHandler;
+    }
+
+    public route {
+        -arg method: string;
+        -arg pattern: string;
+        -arg handler: HttpHandler;
+    }
+
+    public registerController {
+        -arg controller: any;
+    }
+
+    public start {}
+    public listen {}
+    public stop {}
+    destructor {}
+}
+
+*runtime
+/// Marks a class as a declarative HTTP controller with a base URL prefix.
+*applicate <- Application.CLASS
+public mark Controller {
+    field basePath: string = "";
+}
+
+*runtime
+/// Marks a controller method as an HTTP GET route handler for the given path pattern.
+*applicate <- Application.METHOD
+public mark Get {
+    field path: string = "/";
+}
+
+*runtime
+/// Marks a controller method as an HTTP POST route handler for the given path pattern.
+*applicate <- Application.METHOD
+public mark Post {
+    field path: string = "/";
+}
+
+*runtime
+/// Binds a controller method parameter to a named URL path segment (e.g. `:id`).
+*applicate <- Application.PARAM
+public mark Path {
+    field name: string = "";
+}
+
+*runtime
+/// Binds a controller method parameter to the raw HTTP request body.
+*applicate <- Application.PARAM
+public mark Body {}
+
+/// Compile-time and runtime mark processor that registers `*controller` route handlers onto `HttpServer`.
+public mark-processor ControllerProcessor {
+    compileExecute {
+        -arg m: Controller;
+        -arg target: CompileTarget;
+        if target as CompileClass {
+        }
+    }
+}

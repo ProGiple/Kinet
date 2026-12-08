@@ -1,0 +1,135 @@
+namespace kinet.util;
+
+/// Low-level clock and sleep utilities backed by native host calls.
+/// `nowMillis` reads wall-clock Unix epoch milliseconds, while `nowNanos` reads a monotonic steady clock for accurate elapsed timing.
+*no-gc
+public class Time {
+    *native public class-manage nowMillis (long) { return 0L; }
+    *native public class-manage nowNanos (long) { return 0L; }
+    *native public class-manage sleepMillis { -arg ms: long; }
+}
+
+/// Immutable time span stored in milliseconds with factory constructors and arithmetic helpers.
+/// Provides conversions to seconds/minutes and `plus`/`minus` operations without GC overhead.
+*no-gc
+public class Duration {
+    field millis: long;
+
+    constructor {
+        -arg ms: long = 0L;
+        millis = ms;
+    }
+
+    public class-manage ofMillis (Duration) {
+        -arg ms: long;
+        return new Duration <- ms;
+    }
+
+    public class-manage ofSeconds (Duration) {
+        -arg s: long;
+        return new Duration <- s * 1000L;
+    }
+
+    public class-manage ofMinutes (Duration) {
+        -arg m: long;
+        return new Duration <- m * 60000L;
+    }
+
+    public class-manage ofHours (Duration) {
+        -arg h: long;
+        return new Duration <- h * 3600000L;
+    }
+
+    public toMillis (long) { return millis; }
+    public toSeconds (long) { return millis / 1000L; }
+    public toMinutes (long) { return millis / 60000L; }
+
+    public plus (Duration) {
+        -arg other: Duration;
+        return new Duration <- millis + other.millis;
+    }
+
+    public minus (Duration) {
+        -arg other: Duration;
+        return new Duration <- millis - other.millis;
+    }
+}
+
+/// Point-in-time timestamp represented as milliseconds since the Unix epoch.
+/// Supports `now`, elapsed time calculation, shifting via `plusMillis`, and chronological comparisons.
+*no-gc
+public class Instant {
+    field epochMillis: long;
+
+    constructor {
+        -arg ms: long = 0L;
+        epochMillis = ms;
+    }
+
+    public class-manage now (Instant) {
+        return new Instant <- Time.nowMillis;
+    }
+
+    public toEpochMillis (long) { return epochMillis; }
+
+    public elapsedMillis (long) {
+        return Time.nowMillis - epochMillis;
+    }
+
+    public plusMillis (Instant) {
+        -arg ms: long;
+        return new Instant <- epochMillis + ms;
+    }
+
+    public isBefore (bool) {
+        -arg other: Instant;
+        return epochMillis < other.epochMillis;
+    }
+
+    public isAfter (bool) {
+        -arg other: Instant;
+        return epochMillis > other.epochMillis;
+    }
+}
+
+/// High-resolution monotonic stopwatch for benchmarking and latency measurement.
+/// Uses `Time.nowNanos` internally, supports pause/resume via `start`/`stop`, `reset`, and millisecond/nanosecond readouts.
+*no-gc
+public class Stopwatch {
+    field startNanos: long = 0L;
+    field accumulatedNanos: long = 0L;
+    field running: bool = false;
+
+    public start {
+        if !running {
+            startNanos = Time.nowNanos;
+            running = true;
+        }
+    }
+
+    public stop {
+        if running {
+            accumulatedNanos = accumulatedNanos + (Time.nowNanos - startNanos);
+            running = false;
+        }
+    }
+
+    public reset {
+        startNanos = 0L;
+        accumulatedNanos = 0L;
+        running = false;
+    }
+
+    public isRunning (bool) { return running; }
+
+    public elapsedNanos (long) {
+        if running {
+            return accumulatedNanos + (Time.nowNanos - startNanos);
+        }
+        return accumulatedNanos;
+    }
+
+    public elapsedMillis (long) {
+        return elapsedNanos / 1000000L;
+    }
+}

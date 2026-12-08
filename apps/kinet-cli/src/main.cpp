@@ -1,4 +1,8 @@
+#include "kinet/backend/JitEngine.hpp"
+#include "kinet/backend/LlvmAotEmitter.hpp"
 #include "kinet/core/Diagnostics.hpp"
+#include "kinet/core/PackageFetcher.hpp"
+#include "kinet/core/ProjectTemplate.hpp"
 #include "kinet/core/StdlibLoader.hpp"
 #include "kinet/frontend/CppBridgeGen.hpp"
 #include "kinet/ir/Compiler.hpp"
@@ -7,9 +11,13 @@
 #include "kinet/vm/MarkProcessorBridge.hpp"
 #include "kinet/vm/Vm.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -21,35 +29,121 @@ using namespace kinet::frontend;
 using namespace kinet::sema;
 using namespace kinet::ir;
 using namespace kinet::vm;
+using namespace kinet::backend;
 
 using Clock = std::chrono::steady_clock;
 
-std::string findDefaultEntry(const BytecodeModule& mod) {
-    for (const auto& fn : mod.functions) {
-        if (fn.name.ends_with("::main") || fn.name.ends_with("::startProgram")) {
-            return fn.name;
-        }
-    }
-    return {};
+std::string findDefaultEntry(const BytecodeModule& mod, bool hasArgs = false) {
+    return resolveEntryPoint(mod, {}, hasArgs);
 }
 
-int runCliCommand(const std::vector<const Program*>& coreProgs,
+std::string stripRuntimeErrorPrefix(std::string_view msg) {
+    if (msg.starts_with("Runtime error in ")) {
+        const size_t colonPos = msg.find("): ");
+        if (colonPos != std::string_view::npos) {
+            return std::string(msg.substr(colonPos + 3));
+        }
+    }
+    return std::string(msg);
+}
+
+void renderVmError(const DiagnosticRenderer& renderer,
+                   const VmResult& res,
+                   std::string_view filename,
+                   std::string_view source) {
+    Span errSpan{};
+    auto parseLineNum = [](std::string_view text) -> uint32_t {
+        const size_t pos = text.find("(line ");
+        if (pos == std::string_view::npos) return 0;
+        size_t i = pos + 6;
+        uint32_t ln = 0;
+        while (i < text.size() && text[i] >= '0' && text[i] <= '9') {
+            ln = ln * 10u + static_cast<uint32_t>(text[i] - '0');
+            ++i;
+        }
+        return ln;
+    };
+    uint32_t errLine = parseLineNum(res.error);
+    if (errLine == 0 && !res.stackTrace.empty()) errLine = parseLineNum(res.stackTrace.front());
+    if (errLine > 0) {
+        errSpan.line = errLine;
+        if (!source.empty()) {
+            uint32_t curLine = 1;
+            size_t lineStart = 0;
+            while (lineStart < source.size() && curLine < errLine) {
+                if (source[lineStart++] == '\n') ++curLine;
+            }
+            size_t lineEnd = lineStart;
+            while (lineEnd < source.size() && source[lineEnd] != '\n' && source[lineEnd] != '\r') {
+                ++lineEnd;
+            }
+            size_t firstNonWs = lineStart;
+            while (firstNonWs < lineEnd && (source[firstNonWs] == ' ' || source[firstNonWs] == '\t')) {
+                ++firstNonWs;
+            }
+            errSpan.column = static_cast<uint32_t>(firstNonWs - lineStart + 1);
+            errSpan.length = static_cast<uint32_t>(lineEnd > firstNonWs ? lineEnd - firstNonWs : 1);
+        }
+    }
+    const std::string cleanMsg = stripRuntimeErrorPrefix(res.error);
+    std::cerr << renderer.render(Diagnostic{
+        .severity = DiagSeverity::Error,
+        .code = "E4001",
+        .message = cleanMsg,
+        .hint = !res.hint.empty() ? res.hint : DiagnosticRenderer::inferHint(cleanMsg),
+        .contextLabel = "exception thrown here",
+        .filename = std::string(filename),
+        .span = errSpan,
+        .stackTrace = res.stackTrace
+    }, source);
+}
+
+int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
+                  const std::filesystem::path& stdlibDir,
                   const std::string& command,
                   const std::vector<std::string>& args) {
     bool useColor = true;
     bool debugMode = false;
     bool disasmMode = false;
+    bool quietMode = false;
+    bool emitLlvmOnly = false;
+    bool forceUpdateDeps = false;
+    std::optional<TargetMode> forcedMode;
+    std::string outExePath;
     DiagMode diagMode = DiagMode::Normal;
     std::string entryName;
     std::vector<std::filesystem::path> files;
+    std::vector<std::string> programArgs;
+    bool afterDashDash = false;
 
     for (size_t i = 0; i < args.size(); ++i) {
-        if (args[i] == "--no-color") {
+        if (afterDashDash) {
+            programArgs.push_back(args[i]);
+            continue;
+        }
+        if (args[i] == "--") {
+            afterDashDash = true;
+        } else if (args[i] == "--no-color") {
             useColor = false;
         } else if (args[i] == "--debug") {
             debugMode = true;
         } else if (args[i] == "--disasm") {
             disasmMode = true;
+        } else if (args[i] == "--quiet" || args[i] == "-q") {
+            quietMode = true;
+        } else if (args[i] == "--update" || args[i] == "-u") {
+            forceUpdateDeps = true;
+        } else if (args[i] == "--vm") {
+            forcedMode = TargetMode::VM;
+        } else if (args[i] == "--jit") {
+            forcedMode = TargetMode::JIT;
+        } else if (args[i] == "--aot") {
+            forcedMode = TargetMode::AOT;
+        } else if (args[i] == "--emit-llvm") {
+            emitLlvmOnly = true;
+            forcedMode = TargetMode::AOT;
+        } else if ((args[i] == "-o" || args[i] == "--out") && i + 1 < args.size()) {
+            outExePath = args[++i];
         } else if (args[i] == "--diag=compact") {
             diagMode = DiagMode::Compact;
         } else if (args[i] == "--diag=normal") {
@@ -58,8 +152,12 @@ int runCliCommand(const std::vector<const Program*>& coreProgs,
             diagMode = DiagMode::Learn;
         } else if (args[i] == "--entry" && i + 1 < args.size()) {
             entryName = args[++i];
-        } else {
+        } else if (files.empty() ||
+                   std::string_view(args[i]).ends_with(".kn") ||
+                   std::string_view(args[i]).ends_with(".kbc")) {
             files.emplace_back(args[i]);
+        } else {
+            programArgs.push_back(args[i]);
         }
     }
 
@@ -76,12 +174,15 @@ int runCliCommand(const std::vector<const Program*>& coreProgs,
             std::cerr << "Failed to load .kbc: " << loadErr << '\n';
             return EXIT_FAILURE;
         }
-        if (entryName.empty()) entryName = findDefaultEntry(*modOpt);
+        entryName = resolveEntryPoint(*modOpt, entryName, !programArgs.empty());
         VirtualMachine vm;
-        VmConfig vmCfg{.debugTrace = debugMode, .traceOut = &std::cout};
+        VmConfig vmCfg{.debugTrace = debugMode, .traceOut = &std::cout, .stdoutStream = &std::cout, .programArgs = programArgs};
         const VmResult res = vm.execute(*modOpt, entryName, vmCfg);
-        for (const auto& line : res.output) std::cout << line << '\n';
-        return res.ok ? EXIT_SUCCESS : EXIT_FAILURE;
+        if (!res.ok) {
+            renderVmError(renderer, res, files[0].filename().string(), {});
+            return EXIT_FAILURE;
+        }
+        return EXIT_SUCCESS;
     }
 
     std::vector<LoadedUnit> units;
@@ -92,7 +193,8 @@ int runCliCommand(const std::vector<const Program*>& coreProgs,
     size_t totalDecls = 0;
 
     for (const auto& f : files) {
-        LoadedUnit u = loadFile(f);
+        const uint16_t fileId = static_cast<uint16_t>(units.size());
+        LoadedUnit u = loadFile(f, fileId);
         totalLexMs += u.lexMs;
         totalParseMs += u.parseMs;
         totalTokens += u.tokenCount;
@@ -106,9 +208,405 @@ int runCliCommand(const std::vector<const Program*>& coreProgs,
         units.push_back(std::move(u));
     }
 
+    std::vector<std::filesystem::path> canonUserFiles;
+    canonUserFiles.reserve(files.size());
+    std::set<std::filesystem::path> loadedCanonFiles;
+    for (const auto& f : files) {
+        std::error_code ec;
+        const auto cf = std::filesystem::weakly_canonical(f, ec);
+        canonUserFiles.push_back(cf);
+        if (!cf.empty()) loadedCanonFiles.insert(cf);
+    }
+    std::error_code stdlibEc;
+    const auto canonStdlibDir = std::filesystem::weakly_canonical(stdlibDir, stdlibEc);
+    const size_t primaryUnitIdx = units.empty() ? 0 : (units.size() - 1);
+
+    std::vector<std::filesystem::path> unitDirs;
+    for (const auto& f : files) {
+        std::error_code ec;
+        unitDirs.push_back(std::filesystem::weakly_canonical(f, ec).parent_path());
+    }
+
+    // Auto-discover props.kn (via *props mark, walking up from source dir, or cwd) and load `plugins` & `depends`.
+    {
+        std::filesystem::path propsDir;
+        std::filesystem::path explicitPropsPath;
+        for (size_t ui = 0; ui < units.size() && explicitPropsPath.empty(); ++ui) {
+            const auto baseDir = (ui < unitDirs.size() && !unitDirs[ui].empty())
+                ? unitDirs[ui]
+                : std::filesystem::current_path();
+            for (const auto& d : units[ui].program.declarations) {
+                const auto* cls = std::get_if<ClassDecl>(&d->node);
+                if (!cls) continue;
+                for (const auto& m : cls->methods) {
+                    for (const auto& mk : m.marks) {
+                        if (mk.name != "props" && mk.name != "Props") continue;
+                        if (!mk.args.empty() && mk.args.front().value) {
+                            if (const auto* lit = std::get_if<LiteralExpr>(&mk.args.front().value->node);
+                                lit && lit->kind == TokenKind::StringLiteral && lit->value.size() >= 2) {
+                                std::filesystem::path p(lit->value.substr(1, lit->value.size() - 2));
+                                if (p.is_relative()) p = baseDir / p;
+                                std::error_code ec;
+                                const auto cand = std::filesystem::weakly_canonical(p, ec);
+                                if (!cand.empty() && std::filesystem::exists(cand, ec)) {
+                                    explicitPropsPath = cand;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (!explicitPropsPath.empty()) break;
+                }
+                if (!explicitPropsPath.empty()) break;
+            }
+        }
+
+        auto tryLoadPropsFile = [&](const std::filesystem::path& cand) -> bool {
+            std::error_code ec;
+            if (cand.empty() || !std::filesystem::exists(cand, ec)) return false;
+            propsDir = cand.parent_path();
+            if (!loadedCanonFiles.contains(cand)) {
+                const uint16_t fileId = static_cast<uint16_t>(units.size());
+                LoadedUnit pu = loadFile(cand, fileId);
+                if (pu.ok) {
+                    totalLexMs += pu.lexMs;
+                    totalParseMs += pu.parseMs;
+                    totalTokens += pu.tokenCount;
+                    totalDecls += pu.program.declarations.size();
+                    loadedCanonFiles.insert(cand);
+                    unitDirs.push_back(propsDir);
+                    units.push_back(std::move(pu));
+                }
+            }
+            return true;
+        };
+
+        if (!explicitPropsPath.empty()) {
+            tryLoadPropsFile(explicitPropsPath);
+        } else if (!unitDirs.empty() && !unitDirs.front().empty()) {
+            std::filesystem::path cur = unitDirs.front();
+            for (int up = 0; up < 16 && !cur.empty(); ++up) {
+                std::error_code ec;
+                const auto cand = std::filesystem::weakly_canonical(cur / "props.kn", ec);
+                if (tryLoadPropsFile(cand)) break;
+                if (!cur.has_parent_path() || cur.parent_path() == cur) break;
+                cur = cur.parent_path();
+            }
+        }
+        if (propsDir.empty()) {
+            std::error_code ec;
+            const auto cwdCand = std::filesystem::weakly_canonical(std::filesystem::current_path(ec) / "props.kn", ec);
+            tryLoadPropsFile(cwdCand);
+        }
+        if (propsDir.empty()) {
+            std::error_code ec;
+            std::filesystem::path cur = std::filesystem::current_path(ec);
+            for (int up = 0; up < 8 && !cur.empty(); ++up) {
+                const auto cand = std::filesystem::weakly_canonical(cur / "props.kn", ec);
+                if (!cand.empty() && std::filesystem::exists(cand, ec)) {
+                    propsDir = cand.parent_path();
+                    if (!loadedCanonFiles.contains(cand)) {
+                        const uint16_t fileId = static_cast<uint16_t>(units.size());
+                        LoadedUnit pu = loadFile(cand, fileId);
+                        if (pu.ok) {
+                            totalLexMs += pu.lexMs;
+                            totalParseMs += pu.parseMs;
+                            totalTokens += pu.tokenCount;
+                            totalDecls += pu.program.declarations.size();
+                            loadedCanonFiles.insert(cand);
+                            unitDirs.push_back(propsDir);
+                            units.push_back(std::move(pu));
+                        }
+                    }
+                    break;
+                }
+                if (!cur.has_parent_path() || cur.parent_path() == cur) break;
+                cur = cur.parent_path();
+            }
+        }
+        // Also load any files referenced by `*props <- "path/to/props.kn"` marks.
+        {
+            auto tryLoadPropsMark = [&](const Mark& mk, const std::filesystem::path& baseDir) {
+                if (mk.name != "props" || mk.args.empty() || !mk.args[0].value) return;
+                const auto* lit = std::get_if<LiteralExpr>(&mk.args[0].value->node);
+                if (!lit || lit->kind != TokenKind::StringLiteral || lit->value.size() < 2) return;
+                const std::string raw(lit->value.substr(1, lit->value.size() - 2));
+                std::filesystem::path p(raw);
+                if (p.is_relative() && !baseDir.empty()) p = baseDir / p;
+                std::error_code ec;
+                const auto cand = std::filesystem::weakly_canonical(p, ec);
+                if (cand.empty() || !std::filesystem::exists(cand, ec) || loadedCanonFiles.contains(cand)) return;
+                if (propsDir.empty()) propsDir = cand.parent_path();
+                const uint16_t fileId = static_cast<uint16_t>(units.size());
+                LoadedUnit pu = loadFile(cand, fileId);
+                if (pu.ok) {
+                    totalLexMs += pu.lexMs;
+                    totalParseMs += pu.parseMs;
+                    totalTokens += pu.tokenCount;
+                    totalDecls += pu.program.declarations.size();
+                    loadedCanonFiles.insert(cand);
+                    unitDirs.push_back(cand.parent_path());
+                    units.push_back(std::move(pu));
+                }
+            };
+            const size_t initialUnits = units.size();
+            for (size_t ui = 0; ui < initialUnits; ++ui) {
+                const auto baseDir = (ui < unitDirs.size() && !unitDirs[ui].empty())
+                    ? unitDirs[ui]
+                    : std::filesystem::current_path();
+                for (const auto& decl : units[ui].program.declarations) {
+                    if (const auto* cls = std::get_if<ClassDecl>(&decl->node)) {
+                        for (const auto& mk : cls->marks) tryLoadPropsMark(mk, baseDir);
+                        for (const auto& m : cls->methods) {
+                            for (const auto& mk : m.marks) tryLoadPropsMark(mk, baseDir);
+                        }
+                    } else if (const auto* m = std::get_if<MethodDecl>(&decl->node)) {
+                        for (const auto& mk : m->marks) tryLoadPropsMark(mk, baseDir);
+                    }
+                }
+            }
+        }
+        if (propsDir.empty() && !unitDirs.empty()) propsDir = unitDirs.front();
+
+        std::vector<const Program*> preProgs;
+        preProgs.reserve(units.size());
+        for (const auto& u : units) preProgs.push_back(&u.program);
+        const ProjectProps preProps = TypeChecker::parseProps(preProgs);
+
+        std::set<std::string> visitedExtraSpecs;
+        auto isIgnoredPackageEntry = [](const std::filesystem::path& p) {
+            const std::string name = p.filename().string();
+            return name == ".git" || name == ".kinet" || name == "build" ||
+                   name == "tests" || name == "test" ||
+                   name == "examples" || name == "example";
+        };
+
+        auto loadExtraPath = [&](auto& self,
+                                 const std::string& rawPath,
+                                 const std::filesystem::path& basePropsDir,
+                                 const std::vector<std::string>& repos) -> bool {
+            if (rawPath.empty()) return true;
+            const std::string visitKey = basePropsDir.string() + "::" + rawPath;
+            if (!visitedExtraSpecs.insert(visitKey).second) return true;
+
+            std::error_code ec;
+            std::filesystem::path p;
+            const PackageSpec spec = parsePackageSpec(rawPath, basePropsDir, repos);
+            if (spec.isRemote) {
+                std::string fetchErr;
+                if (!fetchRemotePackage(spec, propsDir, forceUpdateDeps, quietMode, p, fetchErr)) {
+                    std::cerr << renderer.render(Diagnostic{
+                        .severity = DiagSeverity::Error,
+                        .code = "E1002",
+                        .message = fetchErr,
+                        .hint = "Check repository URL, branch/tag name, network access, or run `kn install --update`",
+                        .filename = (basePropsDir / "props.kn").string()
+                    }, "");
+                    return false;
+                }
+            } else {
+                p = std::filesystem::path(rawPath);
+                if (p.is_relative() && !basePropsDir.empty()) p = basePropsDir / p;
+            }
+
+            p = std::filesystem::weakly_canonical(p, ec);
+            if (p.empty() || !std::filesystem::exists(p, ec)) return true;
+
+            auto tryAddFile = [&](const std::filesystem::path& fp) {
+                const auto cf = std::filesystem::weakly_canonical(fp, ec);
+                if (cf.empty() || loadedCanonFiles.contains(cf)) return;
+                if (!canonStdlibDir.empty() && cf.string().starts_with(canonStdlibDir.string())) return;
+                const uint16_t fileId = static_cast<uint16_t>(units.size());
+                LoadedUnit dep = loadFile(cf, fileId);
+                if (!dep.ok) return;
+                totalLexMs += dep.lexMs;
+                totalParseMs += dep.parseMs;
+                totalTokens += dep.tokenCount;
+                totalDecls += dep.program.declarations.size();
+                loadedCanonFiles.insert(cf);
+                unitDirs.push_back(cf.parent_path());
+                units.push_back(std::move(dep));
+            };
+
+            if (std::filesystem::is_regular_file(p, ec) && p.extension() == ".kn") {
+                tryAddFile(p);
+            } else if (std::filesystem::is_directory(p, ec)) {
+                // Check if package has its own props.kn for transitive dependencies.
+                const auto subPropsPath = p / "props.kn";
+                if (std::filesystem::is_regular_file(subPropsPath, ec)) {
+                    LoadedUnit subPropsUnit = loadFile(subPropsPath, 0);
+                    if (subPropsUnit.ok) {
+                        const ProjectProps subProps = TypeChecker::parseProps({&subPropsUnit.program});
+                        for (const auto& plug : subProps.plugins) {
+                            if (!self(self, plug, p, subProps.repositories)) return false;
+                        }
+                        for (const auto& dep : subProps.depends) {
+                            if (!self(self, dep, p, subProps.repositories)) return false;
+                        }
+                    }
+                }
+
+                for (auto it = std::filesystem::recursive_directory_iterator(p, ec);
+                     it != std::filesystem::recursive_directory_iterator();
+                     ++it) {
+                    if (it->is_directory(ec) && isIgnoredPackageEntry(it->path())) {
+                        it.disable_recursion_pending();
+                        continue;
+                    }
+                    if (it->is_regular_file(ec) &&
+                        it->path().extension() == ".kn" &&
+                        it->path().filename() != "props.kn") {
+                        tryAddFile(it->path());
+                    }
+                }
+            }
+            return true;
+        };
+
+        for (const auto& plug : preProps.plugins) {
+            if (!loadExtraPath(loadExtraPath, plug, propsDir, preProps.repositories)) return EXIT_FAILURE;
+        }
+        for (const auto& dep : preProps.depends) {
+            if (!loadExtraPath(loadExtraPath, dep, propsDir, preProps.repositories)) return EXIT_FAILURE;
+        }
+    }
+
+    {
+        auto joinNs = [](const std::vector<std::string_view>& segs, size_t count) {
+            std::string s;
+            for (size_t i = 0; i < count; ++i) {
+                if (i > 0) s.push_back('.');
+                s.append(segs[i]);
+            }
+            return s;
+        };
+        std::set<std::string> scannedKeys;
+        for (size_t ui = 0; ui < units.size(); ++ui) {
+            const auto baseDir = (ui < unitDirs.size() && !unitDirs[ui].empty())
+                ? unitDirs[ui]
+                : std::filesystem::current_path();
+            const size_t impCount = units[ui].program.imports.size();
+            for (size_t ii = 0; ii < impCount; ++ii) {
+                const auto& imp = units[ui].program.imports[ii];
+                if (imp.isForeign || imp.path.empty()) continue;
+                const size_t nsCount = imp.isWildcard ? imp.path.size() : (imp.path.size() > 0 ? imp.path.size() - 1 : 0);
+                const std::string targetNs = joinNs(imp.path, nsCount);
+                auto isStdlibNs = [](const std::string& ns) {
+                    return ns == "kinet" ||
+                           ns == "kinet.core" || ns.starts_with("kinet.core.") ||
+                           ns == "kinet.util" || ns.starts_with("kinet.util.") ||
+                           ns == "kinet.io" || ns.starts_with("kinet.io.") ||
+                           ns == "kinet.net" || ns.starts_with("kinet.net.") ||
+                           ns == "kinet.db" || ns.starts_with("kinet.db.");
+                };
+                if (isStdlibNs(targetNs)) continue;
+
+                const std::string scanKey = baseDir.string() + "|" + targetNs + "|" +
+                    (imp.isRecursiveWildcard ? std::string("**")
+                     : (imp.isWildcard ? std::string("*")
+                        : ("file:" + std::string(imp.path.back()))));
+                if (!scannedKeys.insert(scanKey).second) continue;
+
+                std::vector<std::filesystem::path> searchDirs;
+                searchDirs.push_back(baseDir);
+                {
+                    std::error_code cwdEc;
+                    const auto cwd = std::filesystem::current_path(cwdEc);
+                    if (!cwd.empty() && cwd != baseDir) searchDirs.push_back(cwd);
+                }
+                if (!targetNs.empty()) {
+                    std::filesystem::path nsRel;
+                    for (size_t k = 0; k < nsCount; ++k) nsRel /= std::string(imp.path[k]);
+                    std::filesystem::path cur = baseDir;
+                    for (int up = 0; up < 8 && !cur.empty(); ++up) {
+                        searchDirs.push_back(cur / nsRel);
+                        if (!cur.has_parent_path() || cur.parent_path() == cur) break;
+                        cur = cur.parent_path();
+                    }
+                    std::error_code cwdEc;
+                    std::filesystem::path cwdCur = std::filesystem::current_path(cwdEc);
+                    for (int up = 0; up < 8 && !cwdCur.empty(); ++up) {
+                        searchDirs.push_back(cwdCur / nsRel);
+                        if (!cwdCur.has_parent_path() || cwdCur.parent_path() == cwdCur) break;
+                        cwdCur = cwdCur.parent_path();
+                    }
+                }
+
+                auto tryLoadCand = [&](const std::filesystem::path& candPath) {
+                    std::error_code ec;
+                    if (!imp.isWildcard && !imp.isRecursiveWildcard && candPath.stem() != imp.path.back()) return;
+                    const auto candCanon = std::filesystem::weakly_canonical(candPath, ec);
+                    if (candCanon.empty() || loadedCanonFiles.contains(candCanon)) return;
+                    if (!canonStdlibDir.empty() && candCanon.string().starts_with(canonStdlibDir.string())) return;
+
+                    const uint16_t fileId = static_cast<uint16_t>(units.size());
+                    LoadedUnit dep = loadFile(candCanon, fileId);
+                    if (!dep.ok) return;
+                    const std::string depNs = joinNs(dep.program.namespacePath, dep.program.namespacePath.size());
+                    const std::string fullImpNs = joinNs(imp.path, imp.path.size());
+                    const bool isExactFile = !imp.isWildcard && !imp.isRecursiveWildcard && candPath.stem() == imp.path.back();
+                    bool nsMatches = false;
+                    if (imp.isRecursiveWildcard) {
+                        nsMatches = targetNs.empty() || depNs == targetNs || depNs.starts_with(targetNs + ".");
+                    } else {
+                        nsMatches = (depNs == targetNs) ||
+                                    (isExactFile && (depNs == fullImpNs || (targetNs.empty() && depNs.empty())));
+                    }
+                    if (!nsMatches) return;
+
+                    totalLexMs += dep.lexMs;
+                    totalParseMs += dep.parseMs;
+                    totalTokens += dep.tokenCount;
+                    totalDecls += dep.program.declarations.size();
+                    loadedCanonFiles.insert(candCanon);
+                    unitDirs.push_back(candCanon.parent_path());
+                    units.push_back(std::move(dep));
+                };
+
+                for (const auto& sdir : searchDirs) {
+                    std::error_code ec;
+                    if (!std::filesystem::exists(sdir, ec) || !std::filesystem::is_directory(sdir, ec)) continue;
+                    if (imp.isRecursiveWildcard) {
+                        for (auto it = std::filesystem::recursive_directory_iterator(sdir, ec);
+                             it != std::filesystem::recursive_directory_iterator();
+                             ++it) {
+                            if (it->is_regular_file(ec) && it->path().extension() == ".kn") {
+                                tryLoadCand(it->path());
+                            }
+                        }
+                    } else {
+                        for (const auto& entry : std::filesystem::directory_iterator(sdir, ec)) {
+                            if (entry.is_regular_file(ec) && entry.path().extension() == ".kn") {
+                                tryLoadCand(entry.path());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     std::vector<const Program*> allProgs;
-    allProgs.reserve(coreProgs.size() + units.size());
-    for (const Program* cp : coreProgs) allProgs.push_back(cp);
+    allProgs.reserve(coreUnits.size() + units.size());
+    for (const auto& cu : coreUnits) {
+        std::error_code ec;
+        const auto cuCanon = std::filesystem::weakly_canonical(cu.filename, ec);
+        bool overriddenByUser = false;
+        for (const auto& uf : canonUserFiles) {
+            if (uf.empty()) continue;
+            if (cuCanon == uf) {
+                overriddenByUser = true;
+                break;
+            }
+            if (!canonStdlibDir.empty() &&
+                uf.string().starts_with(canonStdlibDir.string()) &&
+                cu.filename == uf.filename().string()) {
+                overriddenByUser = true;
+                break;
+            }
+        }
+        if (!overriddenByUser) allProgs.push_back(&cu.program);
+    }
     for (const auto& u : units) allProgs.push_back(&u.program);
 
     const auto tSema = Clock::now();
@@ -118,22 +616,31 @@ int runCliCommand(const std::vector<const Program*>& coreProgs,
     const SemaContext sema = checker.analyze(allProgs);
     const double semaMs = msSince(tSema);
 
-    const std::string_view primarySrc = units.back().source;
-    const std::string& primaryName = units.back().filename;
+    const std::string_view primarySrc = units[primaryUnitIdx].source;
+    const std::string& primaryName = units[primaryUnitIdx].filename;
 
     for (const auto& d : sema.diagnostics) {
+        const LoadedUnit* diagUnit = nullptr;
+        if (d.span.fileId >= 0x8000u && (d.span.fileId - 0x8000u) < coreUnits.size()) {
+            diagUnit = &coreUnits[d.span.fileId - 0x8000u];
+        } else {
+            const size_t uIdx = (d.span.fileId < units.size()) ? d.span.fileId : (units.size() - 1);
+            diagUnit = &units[uIdx];
+        }
+        const std::string_view diagSrc = diagUnit->source;
+        const std::string& diagName = diagUnit->filename;
         Diagnostic diag{
             .severity = d.isWarning ? DiagSeverity::Warning : DiagSeverity::Error,
             .code = d.isWarning ? "W2001" : "E2001",
             .message = d.message,
             .hint = DiagnosticRenderer::inferHint(d.message),
             .contextLabel = d.contextLabel,
-            .filename = primaryName,
+            .filename = diagName,
             .span = d.span,
             .secondarySpan = d.secondarySpan,
             .secondaryLabel = d.secondaryLabel
         };
-        std::cerr << renderer.render(diag, primarySrc);
+        std::cerr << renderer.render(diag, diagSrc);
     }
 
     std::vector<PhaseTiming> phases;
@@ -147,8 +654,15 @@ int runCliCommand(const std::vector<const Program*>& coreProgs,
     }
 
     if (command == "check") {
-        std::cout << renderer.renderPipelineBanner(primaryName, phases, debugMode);
+        if (!quietMode) std::cout << renderer.renderPipelineBanner(primaryName, phases, debugMode);
         return EXIT_SUCCESS;
+    }
+
+    if (entryName.empty() && !sema.props.entry.empty()) {
+        entryName = sema.props.entry;
+    }
+    if (outExePath.empty() && !sema.props.output.empty()) {
+        outExePath = sema.props.output;
     }
 
     if (command == "build") {
@@ -168,13 +682,40 @@ int runCliCommand(const std::vector<const Program*>& coreProgs,
             }
             return EXIT_FAILURE;
         }
-        const std::string outPath = files.back().stem().string() + ".kbc";
+        const TargetMode mode = forcedMode.value_or(sema.props.targetMode);
+        if (mode == TargetMode::AOT) {
+            if (entryName.empty()) entryName = findDefaultEntry(compiled.module);
+            if (entryName.empty()) {
+                std::cerr << "No entry point found for AOT build (define 'main' or pass --entry Class::method)\n";
+                return EXIT_FAILURE;
+            }
+            const std::filesystem::path outExe = outExePath.empty()
+                ? std::filesystem::path(files.back().stem().string() + (emitLlvmOnly ? ".ll" : ""))
+                : std::filesystem::path(outExePath);
+            AotBuildOptions aotOpts;
+            aotOpts.emitLlvmOnly = emitLlvmOnly;
+            const auto tAot = Clock::now();
+            const AotBuildResult aotRes = LlvmAotEmitter::buildExecutable(compiled.module, entryName, outExe, aotOpts);
+            const double aotMs = msSince(tAot);
+            if (!aotRes.ok) {
+                std::cerr << "AOT build failed: " << aotRes.error << '\n';
+                return EXIT_FAILURE;
+            }
+            phases.push_back(PhaseTiming{
+                "AOT", irMs + aotMs,
+                std::string(aotRes.usedLlvmNative ? "llvm-native -> " : "standalone -> ") + aotRes.outputPath.string(),
+                true
+            });
+            if (!quietMode) std::cout << renderer.renderPipelineBanner(aotRes.outputPath.string(), phases, debugMode);
+            return EXIT_SUCCESS;
+        }
+        const std::string outPath = outExePath.empty() ? (files.back().stem().string() + ".kbc") : outExePath;
         if (!KbcSerializer::saveToFile(outPath, compiled.module)) {
             std::cerr << "Failed to write " << outPath << '\n';
             return EXIT_FAILURE;
         }
         phases.push_back(PhaseTiming{"BUILD", irMs, "wrote " + outPath, true});
-        std::cout << renderer.renderPipelineBanner(outPath, phases, debugMode);
+        if (!quietMode) std::cout << renderer.renderPipelineBanner(outPath, phases, debugMode);
         return EXIT_SUCCESS;
     }
 
@@ -205,9 +746,7 @@ int runCliCommand(const std::vector<const Program*>& coreProgs,
 
     phases.push_back(PhaseTiming{"IR", irMs, std::to_string(compiled.module.functions.size()) + " chunks", true});
 
-    if (entryName.empty()) {
-        entryName = findDefaultEntry(compiled.module);
-    }
+    entryName = resolveEntryPoint(compiled.module, entryName, !programArgs.empty());
     if (entryName.empty()) {
         std::cerr << renderer.render(Diagnostic{
             .severity = DiagSeverity::Error,
@@ -224,40 +763,105 @@ int runCliCommand(const std::vector<const Program*>& coreProgs,
         std::cout << disassemble(compiled.module) << "\n";
     }
 
+    const TargetMode mode = forcedMode.value_or(sema.props.targetMode);
+    if (mode == TargetMode::JIT) {
+        const auto tJit = Clock::now();
+        JitEngine jit;
+        const JitResult jres = jit.execute(compiled.module, entryName, programArgs);
+        const double jitMs = msSince(tJit);
+        phases.push_back(PhaseTiming{
+            "JIT", jitMs,
+            (jres.usedNativeJit ? ("native x86-64 (" + std::to_string(jres.codeBytes) + "B)") : std::string("vm-fallback")) +
+                ", leaks=" + std::to_string(jres.liveOwnedAfterRun),
+            jres.ok
+        });
+        if (!quietMode) std::cout << renderer.renderPipelineBanner(entryName, phases, debugMode);
+        for (const auto& line : jres.output) std::cout << line << '\n';
+        if (!jres.ok) {
+            std::cerr << renderer.render(Diagnostic{
+                .severity = DiagSeverity::Error,
+                .code = "E4001",
+                .message = stripRuntimeErrorPrefix(jres.error),
+                .hint = DiagnosticRenderer::inferHint(jres.error),
+                .contextLabel = "JIT runtime trap",
+                .filename = primaryName,
+                .span = {}
+            }, {});
+            return EXIT_FAILURE;
+        }
+        return EXIT_SUCCESS;
+    }
+
+    if (mode == TargetMode::AOT) {
+        const std::filesystem::path tmpExe = std::filesystem::temp_directory_path() / ("kinet_aot_" + std::to_string(Clock::now().time_since_epoch().count()));
+        const auto tAot = Clock::now();
+        const AotBuildResult aotRes = LlvmAotEmitter::buildExecutable(compiled.module, entryName, tmpExe);
+        const double aotMs = msSince(tAot);
+        if (!aotRes.ok) {
+            std::cerr << "AOT failed: " << aotRes.error << '\n';
+            return EXIT_FAILURE;
+        }
+        phases.push_back(PhaseTiming{
+            "AOT", aotMs,
+            aotRes.usedLlvmNative ? "llvm-native ELF" : "standalone ELF",
+            true
+        });
+        if (!quietMode) std::cout << renderer.renderPipelineBanner(entryName, phases, debugMode);
+        std::string aotCmd = "'" + tmpExe.string() + "'";
+        for (const auto& pa : programArgs) {
+            aotCmd += " '";
+            for (const char ch : pa) {
+                if (ch == '\'') aotCmd += "'\\''";
+                else aotCmd.push_back(ch);
+            }
+            aotCmd += "'";
+        }
+        const int rc = std::system(aotCmd.c_str());
+        std::error_code ec;
+        std::filesystem::remove(tmpExe, ec);
+        return rc == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+
     const auto tVm = Clock::now();
     VirtualMachine vm;
-    VmConfig vmCfg{.debugTrace = debugMode, .traceOut = &std::cout};
+    VmConfig vmCfg{.debugTrace = debugMode, .traceOut = &std::cout, .stdoutStream = &std::cout, .programArgs = programArgs};
     const VmResult res = vm.execute(compiled.module, entryName, vmCfg);
     const double vmMs = msSince(tVm);
 
     phases.push_back(PhaseTiming{
         "VM", vmMs,
-        std::to_string(res.instructionsExecuted) + " ops, leaks=" + std::to_string(res.liveOwnedAfterRun),
+        res.ok
+            ? (std::to_string(res.instructionsExecuted) + " ops, leaks=" + std::to_string(res.liveOwnedAfterRun))
+            : (std::to_string(res.instructionsExecuted) + " ops, runtime error"),
         res.ok
     });
 
-    std::cout << renderer.renderPipelineBanner(entryName, phases, debugMode);
-
-    for (const auto& line : res.output) {
-        std::cout << line << '\n';
-    }
+    if (!quietMode) std::cout << renderer.renderPipelineBanner(entryName, phases, debugMode);
 
     if (!res.ok) {
-        std::cerr << renderer.render(Diagnostic{
-            .severity = DiagSeverity::Error,
-            .code = "E4001",
-            .message = res.error,
-            .hint = DiagnosticRenderer::inferHint(res.error),
-            .filename = primaryName,
-            .span = {},
-            .stackTrace = res.stackTrace
-        }, {});
+        renderVmError(renderer, res, primaryName, primarySrc);
         return EXIT_FAILURE;
     }
 
     return EXIT_SUCCESS;
 }
 
+void printCliUsage(std::ostream& out) {
+    out << "Kinet CLI v" << KINET_VERSION << "\n"
+        << "Commands:\n"
+        << "  kn init    [dir] [--force]          Scaffold props.kn, src/main.kn, AGENTS.md, .gitignore\n"
+        << "  kn run     <files...> [--vm|--jit|--aot] [--entry C::m] [-q|--quiet] [--update] [--debug] [--disasm]\n"
+        << "  kn build   <files...> [--aot|--emit-llvm] [-o|--out path] [--update]\n"
+        << "  kn check   <files...> [--diag=compact|normal|learn] [--update] [--no-color]\n"
+        << "  kn install [props.kn|dir] [--update|-u] [-q|--quiet]\n"
+        << "  kn doc     [symbol_or_module]       Show stdlib API documentation\n"
+        << "  kn clean   [dir] [--all]            Remove build artifacts (and .kinet cache with --all)\n"
+        << "  kn bind    <header.hpp> [--lib lib.so] [--out-dir dir]\n"
+        << "  kn cpp     <dir|header> [--out-dir dir] [--name lib] [--ns ns] [--std c++20] [--no-build]\n"
+        << "  kn version                          Show version and backend info\n"
+        << "  kn help                             Show this help message\n"
+        << "  kn --explain <code>                 Explain a compiler diagnostic code (e.g. E1001)\n";
+}
 
 } // namespace
 
@@ -269,6 +873,163 @@ int main(int argc, char** argv) {
 
     if (argc >= 3 && std::string_view(argv[1]) == "--explain") {
         std::cout << DiagnosticRenderer::explainCode(argv[2]) << "\n";
+        return EXIT_SUCCESS;
+    }
+
+    if (argc >= 3 && std::string_view(argv[1]) == "cpp") {
+        std::error_code ec;
+        const std::filesystem::path inputPath = std::filesystem::weakly_canonical(argv[2], ec);
+        if (inputPath.empty() || !std::filesystem::exists(inputPath, ec)) {
+            std::cerr << "kn cpp error: path not found: " << argv[2] << '\n';
+            return EXIT_FAILURE;
+        }
+        const bool isDir = std::filesystem::is_directory(inputPath, ec);
+        const std::filesystem::path rootDir = isDir
+            ? inputPath
+            : (inputPath.has_parent_path() ? inputPath.parent_path() : std::filesystem::current_path());
+
+        std::filesystem::path outDir = isDir ? (rootDir / "kinet_cpp") : rootDir;
+        std::string libBaseName = inputPath.stem().string();
+        if (libBaseName.empty() || libBaseName == ".") libBaseName = "native_cpp";
+        std::string nsName;
+        std::string cppStd = "c++20";
+        bool noBuild = false;
+
+        for (int i = 3; i < argc; ++i) {
+            const std::string_view arg = argv[i];
+            if (arg == "--out-dir" && i + 1 < argc) outDir = argv[++i];
+            else if (arg == "--name" && i + 1 < argc) libBaseName = argv[++i];
+            else if (arg == "--ns" && i + 1 < argc) nsName = argv[++i];
+            else if (arg == "--std" && i + 1 < argc) cppStd = argv[++i];
+            else if (arg == "--no-build") noBuild = true;
+        }
+
+#ifdef _WIN32
+        const std::string libFileName = libBaseName + ".dll";
+#elif defined(__APPLE__)
+        const std::string libFileName = "lib" + libBaseName + ".dylib";
+#else
+        const std::string libFileName = "lib" + libBaseName + ".so";
+#endif
+        std::filesystem::create_directories(outDir, ec);
+        const std::filesystem::path outDirCanon = std::filesystem::weakly_canonical(outDir, ec);
+        const std::filesystem::path libOutPath = outDirCanon / libFileName;
+        std::string libRefPath = libOutPath.string();
+        {
+            std::error_code relEc;
+            const auto relToCwd = std::filesystem::relative(libOutPath, std::filesystem::current_path(relEc), relEc);
+            if (!relEc && !relToCwd.empty() && !relToCwd.string().starts_with("..")) {
+                libRefPath = relToCwd.generic_string();
+            }
+        }
+
+        auto isHeaderExt = [](const std::filesystem::path& p) {
+            const auto ext = p.extension().string();
+            return ext == ".h" || ext == ".hpp" || ext == ".hh" || ext == ".hxx";
+        };
+        auto isSourceExt = [](const std::filesystem::path& p) {
+            const auto ext = p.extension().string();
+            return ext == ".c" || ext == ".cpp" || ext == ".cc" || ext == ".cxx";
+        };
+        auto isIgnoredDir = [&](const std::filesystem::path& p) {
+            const auto name = p.filename().string();
+            return name == ".git" || name == ".kinet" || name == "build" ||
+                   name.starts_with("cmake-build") || p == outDirCanon;
+        };
+
+        std::vector<std::filesystem::path> headers;
+        std::vector<std::filesystem::path> sources;
+        std::vector<std::filesystem::path> includeDirs{rootDir};
+        if (std::filesystem::is_directory(rootDir / "include", ec)) includeDirs.push_back(rootDir / "include");
+        if (std::filesystem::is_directory(rootDir / "src", ec)) includeDirs.push_back(rootDir / "src");
+
+        if (isDir) {
+            for (auto it = std::filesystem::recursive_directory_iterator(rootDir, ec);
+                 it != std::filesystem::recursive_directory_iterator();
+                 ++it) {
+                if (it->is_directory(ec) && isIgnoredDir(it->path())) {
+                    it.disable_recursion_pending();
+                    continue;
+                }
+                if (!it->is_regular_file(ec)) continue;
+                const auto& p = it->path();
+                if (isHeaderExt(p)) {
+                    headers.push_back(p);
+                    const auto parent = p.parent_path();
+                    if (std::find(includeDirs.begin(), includeDirs.end(), parent) == includeDirs.end()) {
+                        includeDirs.push_back(parent);
+                    }
+                } else if (isSourceExt(p)) {
+                    const auto fname = p.filename().string();
+                    if (!fname.ends_with("_bridge.cpp")) {
+                        sources.push_back(p);
+                    }
+                }
+            }
+        } else {
+            if (isHeaderExt(inputPath)) {
+                headers.push_back(inputPath);
+                for (const char* ext : {".cpp", ".cc", ".cxx", ".c"}) {
+                    auto cand = inputPath;
+                    cand.replace_extension(ext);
+                    if (std::filesystem::exists(cand, ec)) sources.push_back(cand);
+                }
+            } else if (isSourceExt(inputPath)) {
+                sources.push_back(inputPath);
+            }
+        }
+
+        std::vector<std::filesystem::path> generatedBridges;
+        std::vector<std::filesystem::path> generatedKn;
+        for (const auto& hdr : headers) {
+            std::error_code relEc;
+            const auto relHdr = std::filesystem::relative(hdr, rootDir, relEc);
+            const std::string hdrInc = (!relEc && !relHdr.empty()) ? relHdr.generic_string() : hdr.filename().string();
+            const auto beforeCpp = outDirCanon / (hdr.stem().string() + "_bridge.cpp");
+            const auto beforeKn = outDirCanon / (hdr.stem().string() + "_bridge.kn");
+            std::string err;
+            if (!kinet::frontend::CppBridgeGen::writeBridgeFiles(hdr, outDirCanon, libRefPath, err, nsName, hdrInc)) {
+                std::cerr << "kn cpp error: " << err << '\n';
+                return EXIT_FAILURE;
+            }
+            if (std::filesystem::exists(beforeCpp, ec)) generatedBridges.push_back(beforeCpp);
+            if (std::filesystem::exists(beforeKn, ec)) generatedKn.push_back(beforeKn);
+        }
+
+        if (!noBuild) {
+            std::vector<std::filesystem::path> allCompileUnits = sources;
+            allCompileUnits.insert(allCompileUnits.end(), generatedBridges.begin(), generatedBridges.end());
+            if (allCompileUnits.empty()) {
+                std::cerr << "kn cpp error: no C/C++ source files found to build " << libFileName << '\n';
+                return EXIT_FAILURE;
+            }
+            std::ostringstream cmd;
+            cmd << "g++ -shared -fPIC -std=" << cppStd << " -O2";
+            for (const auto& inc : includeDirs) {
+                cmd << " -I'" << inc.string() << "'";
+            }
+            for (const auto& src : allCompileUnits) {
+                cmd << " '" << src.string() << "'";
+            }
+            cmd << " -o '" << libOutPath.string() << "'";
+            const int rc = std::system(cmd.str().c_str());
+            if (rc != 0) {
+                std::cerr << "kn cpp error: C++ compilation failed (exit code " << rc << ")\n";
+                return EXIT_FAILURE;
+            }
+        }
+
+        std::cout << "[kn cpp] Generated " << generatedKn.size() << " Kinet bridge(s) in " << outDirCanon.string() << "\n";
+        if (!noBuild) {
+            std::cout << "[kn cpp] Built shared library -> " << libOutPath.string() << "\n";
+        }
+        for (const auto& knFile : generatedKn) {
+            std::cout << "  - " << knFile.filename().string();
+            if (!nsName.empty()) {
+                std::cout << "  (import " << nsName << "." << knFile.stem().string() << ";)";
+            }
+            std::cout << "\n";
+        }
         return EXIT_SUCCESS;
     }
 
@@ -290,26 +1051,305 @@ int main(int argc, char** argv) {
         return EXIT_SUCCESS;
     }
 
+    const std::filesystem::path stdlibDir = resolveStdlibDir(argc > 0 ? argv[0] : nullptr, KINET_STDLIB_DIR);
+
     if (argc >= 2) {
         const std::string cmd = argv[1];
+        if (cmd == "help" || cmd == "--help" || cmd == "-h") {
+            printCliUsage(std::cout);
+            return EXIT_SUCCESS;
+        }
+        if (cmd == "version" || cmd == "--version" || cmd == "-v") {
+            std::cout << "Kinet CLI v" << KINET_VERSION << "\n"
+                      << "Backends: VM, JIT, LLVM AOT\n"
+                      << "Stdlib:   " << stdlibDir.string() << "\n";
+            return EXIT_SUCCESS;
+        }
+        if (cmd == "init") {
+            bool force = false;
+            std::filesystem::path targetDir = std::filesystem::current_path();
+            for (int i = 2; i < argc; ++i) {
+                const std::string_view a = argv[i];
+                if (a == "--force" || a == "-f") force = true;
+                else if (a != "--no-color") targetDir = a;
+            }
+            std::error_code ec;
+            std::filesystem::create_directories(targetDir / "src", ec);
+            if (ec) {
+                std::cerr << "kn init error: failed to create " << targetDir.string() << ": " << ec.message() << "\n";
+                return EXIT_FAILURE;
+            }
+            auto writeTemplate = [&](const std::filesystem::path& p, std::string_view body) {
+                if (std::filesystem::exists(p, ec) && !force) {
+                    std::cout << "  [skip]   " << p.string() << " (already exists)\n";
+                    return;
+                }
+                std::ofstream out(p, std::ios::binary);
+                if (!out) {
+                    std::cerr << "  [error]  failed to write " << p.string() << "\n";
+                    return;
+                }
+                out.write(body.data(), static_cast<std::streamsize>(body.size()));
+                std::cout << "  [create] " << p.string() << "\n";
+            };
+            std::cout << "Initializing Kinet project in " << targetDir.string() << "\n";
+            writeTemplate(targetDir / "props.kn", kDefaultPropsKn);
+            writeTemplate(targetDir / "src" / "main.kn", kDefaultMainKn);
+            writeTemplate(targetDir / "AGENTS.md", kDefaultAgentsMd);
+            writeTemplate(targetDir / ".gitignore", kDefaultGitignore);
+            std::cout << "\nNext steps:\n"
+                      << "  kn check " << (targetDir / "src" / "main.kn").string() << "\n"
+                      << "  kn run   " << (targetDir / "src" / "main.kn").string() << "\n";
+            return EXIT_SUCCESS;
+        }
+        if (cmd == "clean") {
+            bool cleanAll = false;
+            std::filesystem::path targetDir = std::filesystem::current_path();
+            for (int i = 2; i < argc; ++i) {
+                const std::string_view a = argv[i];
+                if (a == "--all" || a == "-a") cleanAll = true;
+                else if (a != "--no-color") targetDir = a;
+            }
+            std::error_code ec;
+            size_t removed = 0;
+            const auto removePath = [&](const std::filesystem::path& p) {
+                if (std::filesystem::exists(p, ec)) {
+                    std::filesystem::remove_all(p, ec);
+                    if (!ec) {
+                        std::cout << "Removed " << p.string() << "\n";
+                        ++removed;
+                    }
+                }
+            };
+            removePath(targetDir / "build");
+            if (cleanAll) {
+                removePath(targetDir / ".kinet");
+            } else {
+                removePath(targetDir / ".kinet" / "cache");
+            }
+            if (removed == 0) {
+                std::cout << "Nothing to clean in " << targetDir.string() << "\n";
+            }
+            return EXIT_SUCCESS;
+        }
+        if (cmd == "doc") {
+            std::string query;
+            for (int i = 2; i < argc; ++i) {
+                const std::string_view a = argv[i];
+                if (a != "--no-color") {
+                    query = std::string(a);
+                    break;
+                }
+            }
+            auto toLower = [](std::string s) {
+                std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+                    return static_cast<char>(std::tolower(c));
+                });
+                return s;
+            };
+            const std::string lowerQ = toLower(query);
+            std::vector<std::filesystem::path> stdFiles;
+            std::error_code ec;
+            for (const auto& ent : std::filesystem::recursive_directory_iterator(stdlibDir, ec)) {
+                if (ent.is_regular_file(ec) && ent.path().extension() == ".kn") {
+                    stdFiles.push_back(ent.path());
+                }
+            }
+            std::sort(stdFiles.begin(), stdFiles.end());
+
+            if (lowerQ.empty()) {
+                std::cout << "Kinet Standard Library (" << stdlibDir.string() << "):\n\n";
+                for (const auto& f : stdFiles) {
+                    std::ifstream in(f);
+                    std::string line, ns;
+                    std::vector<std::string> decls;
+                    while (std::getline(in, line)) {
+                        std::string_view sv(line);
+                        while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+                        if (sv.starts_with("namespace ")) {
+                            ns = std::string(sv.substr(10));
+                            while (!ns.empty() && (ns.back() == ';' || ns.back() == '\r' || ns.back() == ' ')) ns.pop_back();
+                        } else if (sv.starts_with("class ") || sv.starts_with("contract ") ||
+                                   sv.starts_with("enum ") || sv.starts_with("mark ") ||
+                                   sv.starts_with("mark-processor ")) {
+                            size_t end = sv.find_first_of(" {\r\n(");
+                            decls.emplace_back(sv.substr(0, end));
+                        }
+                    }
+                    std::cout << "  " << (ns.empty() ? f.stem().string() : ns)
+                              << " (" << f.filename().string() << "): ";
+                    for (size_t i = 0; i < decls.size(); ++i) {
+                        if (i > 0) std::cout << ", ";
+                        std::cout << decls[i];
+                    }
+                    std::cout << "\n";
+                }
+                std::cout << "\nRun `kn doc <Name>` (e.g. `kn doc Console` or `kn doc ArrayList`) for details.\n";
+                return EXIT_SUCCESS;
+            }
+
+            size_t hits = 0;
+            for (const auto& f : stdFiles) {
+                std::ifstream in(f);
+                std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                if (toLower(content).find(lowerQ) == std::string::npos &&
+                    toLower(f.stem().string()).find(lowerQ) == std::string::npos) {
+                    continue;
+                }
+                std::istringstream iss(content);
+                std::string line;
+                std::vector<std::string> pendingDocs;
+                bool matchedFile = toLower(f.stem().string()).find(lowerQ) != std::string::npos;
+                bool printedHeader = false;
+                while (std::getline(iss, line)) {
+                    std::string_view sv(line);
+                    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+                    while (!sv.empty() && (sv.back() == '\r' || sv.back() == ' ')) sv.remove_suffix(1);
+                    if (sv.starts_with("///")) {
+                        sv.remove_prefix(3);
+                        if (!sv.empty() && sv.front() == ' ') sv.remove_prefix(1);
+                        pendingDocs.emplace_back(sv);
+                        continue;
+                    }
+                    if (sv.starts_with("*")) continue;
+                    const bool isTopDecl = sv.starts_with("class ") || sv.starts_with("contract ") ||
+                                           sv.starts_with("enum ") || sv.starts_with("mark ") ||
+                                           sv.starts_with("mark-processor ");
+                    const bool isMemberDecl = sv.starts_with("public ") || sv.starts_with("static ");
+                    if ((isTopDecl && (matchedFile || toLower(std::string(sv)).find(lowerQ) != std::string::npos)) ||
+                        (isMemberDecl && (matchedFile || printedHeader))) {
+                        if (!printedHeader) {
+                            std::cout << "=== " << f.filename().string() << " ===\n";
+                            printedHeader = true;
+                        }
+                        if (isMemberDecl) std::cout << "  ";
+                        for (const auto& d : pendingDocs) {
+                            std::cout << (isMemberDecl ? "  /// " : "/// ") << d << "\n";
+                        }
+                        std::string sig(sv);
+                        if (sig.size() > 1 && sig.back() == '{') {
+                            sig.pop_back();
+                            while (!sig.empty() && sig.back() == ' ') sig.pop_back();
+                        }
+                        std::cout << sig << "\n";
+                        ++hits;
+                    }
+                    pendingDocs.clear();
+                }
+                if (printedHeader) std::cout << "\n";
+            }
+            if (hits == 0) {
+                std::cout << "No stdlib documentation found matching '" << query << "'.\n";
+            }
+            return EXIT_SUCCESS;
+        }
+        if ((cmd == "run" && argc >= 3 && std::string_view(argv[2]).ends_with(".kbc")) ||
+            cmd.ends_with(".kbc")) {
+            std::vector<std::string> rest;
+            for (int i = (cmd == "run" ? 2 : 1); i < argc; ++i) rest.emplace_back(argv[i]);
+            return runCliCommand({}, stdlibDir, "run", rest);
+        }
+        if (cmd == "install") {
+            bool forceUpdate = false;
+            bool quiet = false;
+            std::filesystem::path targetPath = std::filesystem::current_path();
+            for (int i = 2; i < argc; ++i) {
+                const std::string_view a = argv[i];
+                if (a == "--update" || a == "-u") forceUpdate = true;
+                else if (a == "--quiet" || a == "-q") quiet = true;
+                else if (a != "--no-color") targetPath = a;
+            }
+            std::error_code ec;
+            std::filesystem::path propsFile = std::filesystem::is_directory(targetPath, ec)
+                ? (targetPath / "props.kn")
+                : targetPath;
+            if (!std::filesystem::exists(propsFile, ec)) {
+                std::cerr << "kn install: props.kn not found at " << propsFile.string() << "\n";
+                return EXIT_FAILURE;
+            }
+            propsFile = std::filesystem::weakly_canonical(propsFile, ec);
+            const std::filesystem::path propsDir = propsFile.parent_path();
+
+            DiagnosticRenderer renderer(useColor);
+            LoadedUnit pu = loadFile(propsFile, 0);
+            if (!pu.ok) {
+                for (const auto& d : pu.diagnostics) std::cerr << renderer.render(d, pu.source);
+                return EXIT_FAILURE;
+            }
+
+            std::set<std::string> visited;
+            size_t fetchedCount = 0;
+            size_t localCount = 0;
+            auto syncProps = [&](auto& self,
+                                 const ProjectProps& pr,
+                                 const std::filesystem::path& baseDir) -> bool {
+                auto handleEntry = [&](const std::string& raw) -> bool {
+                    if (raw.empty()) return true;
+                    const std::string key = baseDir.string() + "::" + raw;
+                    if (!visited.insert(key).second) return true;
+                    const PackageSpec spec = parsePackageSpec(raw, baseDir, pr.repositories);
+                    if (!spec.isRemote) {
+                        ++localCount;
+                        return true;
+                    }
+                    std::filesystem::path resolved;
+                    std::string err;
+                    if (!fetchRemotePackage(spec, propsDir, forceUpdate, quiet, resolved, err)) {
+                        std::cerr << "kn install error: " << err << "\n";
+                        return false;
+                    }
+                    ++fetchedCount;
+                    const auto subPropsPath = resolved / "props.kn";
+                    if (std::filesystem::is_regular_file(subPropsPath, ec)) {
+                        LoadedUnit subUnit = loadFile(subPropsPath, 0);
+                        if (subUnit.ok) {
+                            const ProjectProps subProps = TypeChecker::parseProps({&subUnit.program});
+                            if (!self(self, subProps, resolved)) return false;
+                        }
+                    }
+                    return true;
+                };
+                for (const auto& plug : pr.plugins) {
+                    if (!handleEntry(plug)) return false;
+                }
+                for (const auto& dep : pr.depends) {
+                    if (!handleEntry(dep)) return false;
+                }
+                return true;
+            };
+
+            const ProjectProps rootProps = TypeChecker::parseProps({&pu.program});
+            if (!syncProps(syncProps, rootProps, propsDir)) return EXIT_FAILURE;
+            if (!quiet) {
+                std::cout << "[kinet] install complete: " << fetchedCount
+                          << " remote package(s) ready, " << localCount << " local path(s).\n";
+            }
+            return EXIT_SUCCESS;
+        }
         if (cmd == "run" || cmd == "check" || cmd == "build") {
             DiagnosticRenderer renderer(useColor);
             std::vector<LoadedUnit> coreUnits;
             std::vector<const Program*> coreProgs;
-            if (!loadAllStdlib(std::filesystem::path(KINET_STDLIB_DIR), renderer, coreUnits, coreProgs)) {
+            if (!loadAllStdlib(stdlibDir, renderer, coreUnits, coreProgs)) {
                 return EXIT_FAILURE;
             }
             std::vector<std::string> rest;
             for (int i = 2; i < argc; ++i) rest.emplace_back(argv[i]);
-            return runCliCommand(coreProgs, cmd, rest);
+            return runCliCommand(coreUnits, stdlibDir, cmd, rest);
+        }
+        if (cmd.ends_with(".kn") || cmd.ends_with(".kbc")) {
+            DiagnosticRenderer renderer(useColor);
+            std::vector<LoadedUnit> coreUnits;
+            std::vector<const Program*> coreProgs;
+            if (!loadAllStdlib(stdlibDir, renderer, coreUnits, coreProgs)) {
+                return EXIT_FAILURE;
+            }
+            std::vector<std::string> rest;
+            for (int i = 1; i < argc; ++i) rest.emplace_back(argv[i]);
+            return runCliCommand(coreUnits, stdlibDir, "run", rest);
         }
     }
 
-    std::cerr << "Kinet CLI v0.6.3\n"
-              << "Commands:\n"
-              << "  kn run   <files...> [--entry C::m] [--debug] [--disasm] Compile and execute\n"
-              << "  kn build <files...> [--out file.kbc]                    Compile to .kbc bytecode\n"
-              << "  kn check <files...> [--no-color]                        Type-check only\n"
-              << "  kn bind  <header.hpp> [--lib lib.so] [--out-dir dir]   Generate C++ FFI bridge\n";
+    printCliUsage(std::cerr);
     return EXIT_FAILURE;
 }

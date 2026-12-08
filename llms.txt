@@ -1,0 +1,77 @@
+# Kinet
+
+> Kinet is a statically typed, compiled and VM-hosted programming language (`.kn` files) with flow-style method calls (`obj.method <- arg1, arg2;`), deterministic + tri-color GC memory management (`safe`, `scoped`, `manual`, `arena`), compile-time `mark-processor` metaprogramming, and VM / JIT / LLVM AOT backends.
+
+## Critical Syntax Rules (Read First!)
+
+1. **Flow-call syntax — NEVER use `()` for method calls:**
+   - Zero-arg call: `obj.method` (or `Console.log <- "hi";` with 1+ args)
+   - Multi-arg call: `list.set <- 0, "hello";`
+   - Parentheses `()` are ONLY for grouping expressions, tuples, return type lists `(int)`, lambdas, and intrinsics (`classOf(...)`, `wordOf(...)`, `nameOf(...)`, `sizeOf(...)`).
+2. **Parameters & Locals:**
+   - Parameters use `-arg name: Type;` inside the method body:
+     ```kinet
+     public add (int) {
+         -arg a: int;
+         -arg b: int;
+         return a + b;
+     }
+     ```
+   - Mutable local variables: `x: int = 10;` (type inference: `x := 10;`).
+   - Immutable local variables: `lock x: int = 10;` (or `lock x := 10;`).
+   - Nullable types: `s: string? = null;`.
+   - String interpolation: `"Hello, $[name]!"`.
+3. **Classes, Inheritance, Contracts & Virtual Dispatch:**
+   - Inheritance: `parent this public BaseClass;`
+   - Interfaces/Contracts: `embody this MyContract;`
+   - Override: `public override toString (string) { return "..."; }`
+   - Constructors: `constructor { -arg x: int; this.x = x; }` (super call: `construct BaseClass <- x;`).
+   - Entry point: `main { ... }` or `main { -arg args: string[]; ... }` inside a class.
+4. **Memory Model & `*no-gc`:**
+   - `safe` (default): incremental tri-color GC.
+   - `scoped`: RAII deterministic destructor + move semantics.
+   - `manual`: explicit `delete`.
+   - `arena <bytes> { ... }`: bump-pointer region allocation.
+   - `*no-gc` mark on a class/method forbids GC allocations and safepoints.
+
+## Project Configuration (`props.kn`)
+
+```kinet
+props ProjectProps {
+    prop targetMode { link -arg m: any; m = TargetMode.VM; }
+    prop repositories { link -arg list: string[]; list = ["github:myorg"]; }
+    prop plugins { link -arg list: string[]; list = ["gh:owner/plugin@v1.0.0"]; }
+    prop depends { link -arg list: string[]; list = ["github:owner/lib@main", "libs/local"]; }
+    prop entry { link -arg e: string; e = "App::main"; }
+    prop output { link -arg p: string; p = "build/app"; }
+    prop disableGC { link -arg v: bool; v = false; }
+    prop checkInfiniteLoops { link -arg v: bool; v = true; }
+    prop strictWarnings { link -arg v: bool; v = false; }
+    prop strictUnknownMarks { link -arg v: bool; v = true; }
+    prop maxStructuresPerFile { link -arg v: int; v = -1; }
+}
+```
+
+## Standard Library (`stdlib/kinet/`)
+
+- `kinet.core`: `Console`, `Exceptions`, `Concurrency`, `Functional`, `Marks`, `Processors`, `Reflect`, `CompileTargets`
+- `kinet.io`: `File` (`File.readText`, `File.writeText`, `File.exists`, `Path`)
+- `kinet.net.http`: `HttpClient`, `HttpRequest`, `HttpResponse`, `HttpServer`
+- `kinet.util`: `ArrayList<T>`, `HashMap<K, V>`, `HashSet<T>`, `Arrays`, `Json`, `Math`, `Time`
+
+## CLI (`kn`)
+
+- `kn init [dir]` — scaffold `props.kn`, `src/main.kn`, `AGENTS.md`, `.gitignore`
+- `kn run <file.kn> [--vm|--jit|--aot] [--entry Class::main] [-- args...]` — run program
+- `kn build <file.kn> [--aot|--emit-llvm] [-o path]` — compile to `.kbc` or native executable
+- `kn check <file.kn> [--diag=compact|normal|learn]` — typecheck without executing
+- `kn install [props.kn|dir] [--update|-u]` — fetch GitHub/Git dependencies into `.kinet/deps/`
+- `kn doc [symbol_or_module]` — inspect stdlib classes, methods, and docstrings
+- `kn clean [dir] [--all]` — clean build artifacts (and `.kinet/deps/` with `--all`)
+- `kn --explain <E1001>` — detailed explanation of a compiler diagnostic
+
+## Documentation & Examples
+
+- Full Language Specification: `Specification.md`
+- Project Roadmap: `ROADMAP.md`
+- Examples: `examples/props.kn`, `examples/kinet_cli_app.kn`, `examples/http_check.kn`

@@ -1,6 +1,36 @@
 namespace kinet.core;
 
+/// Contract for resources that hold deterministic OS or memory handles and must be closed cleanly.
+/// Implementors provide `close`, which is typically invoked in a `destructor` or `defer` block.
+*no-gc
+public contract Closeable {
+    embody close;
+}
+
+/// Contract for buffered output streams or writers that can flush pending data to the underlying sink.
+*no-gc
+public contract Flushable {
+    embody flush;
+}
+
+/// Stateful cursor for sequential traversal over elements of type `T`.
+/// Call `hasNext` before each `next` call; used internally by `for ... in` loops.
+*no-gc
+public contract Iterator<T> {
+    embody hasNext (bool);
+    embody next (T);
+}
+
+/// Contract for collections and streams that expose an `Iterator<T>` for `for ... in` iteration.
+*no-gc
+public contract Iterable<T> {
+    embody iterator (Iterator<T>);
+}
+
+/// Runtime control entry points for the Kinet VM and garbage collector.
+/// Call `Kinet.gc` to trigger a full tri-color mark-and-sweep collection cycle on demand.
 *no-gc
 public class Kinet {
-    class-manage lock gc {}
+    *native
+    public class-manage lock gc {}
 }

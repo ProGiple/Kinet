@@ -1,5 +1,6 @@
 namespace kinet.core;
 
+/// Runtime exception thrown when receiving from or sending to a closed `Channel<T>`.
 *no-gc
 public class ChannelClosedException {
     parent this public RuntimeException;
@@ -10,17 +11,20 @@ public class ChannelClosedException {
     }
 }
 
+/// Lock-free atomic 64-bit integer backed by `std::atomic<int64_t>` in the VM runtime.
+/// Supports atomic `get`, `set`, `add`, `sub`, and `compareAndSet` across threads.
 *no-gc
+*native
 public scoped class AtomicInt {
     constructor {
         -arg initial: int = 0;
     }
 
-    get (int) { return 0; }
-    set { -arg value: int; }
-    add (int) { -arg delta: int = 1; return 0; }
-    sub (int) { -arg delta: int = 1; return 0; }
-    compareAndSet (bool) {
+    public get (int) { return 0; }
+    public set { -arg value: int; }
+    public add (int) { -arg delta: int = 1; return 0; }
+    public sub (int) { -arg delta: int = 1; return 0; }
+    public compareAndSet (bool) {
         -arg expected: int;
         -arg desired: int;
         return false;
@@ -28,15 +32,18 @@ public scoped class AtomicInt {
     destructor {}
 }
 
+/// Lock-free atomic boolean backed by `std::atomic<bool>` in the VM runtime.
+/// Supports atomic `get`, `set`, and `compareAndSet` for thread coordination.
 *no-gc
+*native
 public scoped class AtomicBool {
     constructor {
         -arg initial: bool = false;
     }
 
-    get (bool) { return false; }
-    set { -arg value: bool; }
-    compareAndSet (bool) {
+    public get (bool) { return false; }
+    public set { -arg value: bool; }
+    public compareAndSet (bool) {
         -arg expected: bool;
         -arg desired: bool;
         return false;
@@ -44,29 +51,81 @@ public scoped class AtomicBool {
     destructor {}
 }
 
+/// Mutual exclusion lock contract requiring `acquire`, `release`, and non-blocking `tryAcquire`.
 *no-gc
+public contract Lock {
+    embody acquire;
+    embody release;
+    embody tryAcquire (bool);
+}
+
+/// Pure-Kinet busy-waiting spinlock built on top of `AtomicBool` compare-and-swap.
+/// Best suited for very short critical sections where OS thread parking overhead is undesirable.
+*no-gc
+public scoped class SpinLock {
+    contract this public Lock;
+    scoped field locked: AtomicBool = new AtomicBool <- false;
+
+    public acquire {
+        while !(locked.compareAndSet <- false, true) do {
+            Thread.yield;
+        }
+    }
+
+    public tryAcquire (bool) {
+        return locked.compareAndSet <- false, true;
+    }
+
+    public release {
+        locked.set <- false;
+    }
+
+    *native
+    destructor {}
+}
+
+/// OS-backed mutual exclusion lock (`std::mutex`) for safe cross-thread synchronization.
+/// Pair `acquire` with `defer always { lock.release; }` to guarantee unlocking on all exit paths.
+*native
+*no-gc
+public scoped class MutexLock {
+    contract this public Lock;
+    constructor {}
+    public acquire {}
+    public tryAcquire (bool) { return false; }
+    public release {}
+    destructor {}
+}
+
+/// Scoped OS thread handle executing an `Action` lambda concurrently.
+/// Automatically joins the underlying thread in its `destructor` if still running.
+*no-gc
+*native
 public scoped class Thread {
     constructor {}
 
-    embody run;
-    start {}
-    join {}
-    isRunning (bool) { return false; }
+    public embody run;
+    public start {}
+    public join {}
+    public isRunning (bool) { return false; }
 
     destructor {}
 
-    class-manage yield {}
-    class-manage sleep { -arg ms: int; }
-    class-manage spawnNoGc (Thread) {
+    public class-manage yield {}
+    public class-manage sleep { -arg ms: int; }
+    public class-manage spawnNoGc (Thread) {
         -arg action: Action;
     }
 }
 
+/// Structured concurrency scope passed to `Tasks.scope` for spawning child tasks that must complete before the scope exits.
 *no-gc
+*native
 public class TaskScope {
-    spawn { -arg action: Action; }
+    public spawn { -arg action: Action; }
 }
 
+/// Lambda contract for structured concurrency blocks receiving a `TaskScope`.
 *no-gc
 public lambda-contract TaskScopeAction {
     embody run {
@@ -74,9 +133,11 @@ public lambda-contract TaskScopeAction {
     }
 }
 
+/// Structured concurrency entry point (`Tasks.scope`) that runs a `TaskScopeAction` and waits for all spawned tasks to finish.
 *no-gc
+*native
 public class Tasks {
-    class-manage scope {
+    public class-manage scope {
         -arg action: TaskScopeAction;
     }
 }
