@@ -323,6 +323,10 @@ public:
         sweepCursor_ = nullptr;
     }
 
+    void setInitialGcThreshold(size_t t) noexcept {
+        gcThreshold_ = std::max<size_t>(16, t);
+    }
+
     static uint64_t* objectSlots(ObjectHeader* hdr) noexcept {
         return reinterpret_cast<uint64_t*>(hdr + 1);
     }
@@ -425,7 +429,8 @@ public:
             shadeGray(oldChild);
         }
         if (container && container->gcColor() == GcMarkColor::Black &&
-            newChild && newChild->color == static_cast<uint8_t>(HeapColor::Safe) &&
+            newChild &&
+            (newChild->color == static_cast<uint8_t>(HeapColor::Safe) || newChild->color == static_cast<uint8_t>(HeapColor::Owned)) &&
             newChild->gcColor() == GcMarkColor::White) {
             shadeGray(newChild);
         }
@@ -563,6 +568,7 @@ private:
             ++liveGcCount_;
             ++totalGcAllocs_;
         } else {
+            if (gcPhase_ == GcPhase::Mark) raw->setGcColor(GcMarkColor::Black);
             linkNode(ownedHead_, raw);
             ++liveOwnedCount_;
             ++totalOwnedAllocs_;
@@ -726,7 +732,9 @@ private:
     }
 
     void shadeGray(ObjectHeader* obj) noexcept {
-        if (!obj || obj->color != static_cast<uint8_t>(HeapColor::Safe)) return;
+        if (!obj) return;
+        if (obj->color != static_cast<uint8_t>(HeapColor::Safe) &&
+            obj->color != static_cast<uint8_t>(HeapColor::Owned)) return;
         if (obj->gcColor() != GcMarkColor::White) return;
         obj->setGcColor(GcMarkColor::Gray);
         grayStack_.push_back(obj);
@@ -735,6 +743,9 @@ private:
     void beginMark(const RootScanFn& scanRoots) {
         gcPhase_ = GcPhase::Mark;
         grayStack_.clear();
+        for (ObjectHeader* o = ownedHead_; o; o = o->next) {
+            o->setGcColor(GcMarkColor::White);
+        }
         scanRoots([this](ObjectHeader* root) { shadeGray(root); });
     }
 

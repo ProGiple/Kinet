@@ -202,6 +202,7 @@ struct LocalSymbol {
     uint64_t genericOriginId = 0;
     std::vector<TypeID> genericArgTypes{};
     TypeID ownerTypeId = kErrorType;
+    const frontend::VarDeclStmt* varDecl = nullptr;
 };
 
 struct ProvidedBinding {
@@ -233,6 +234,7 @@ struct SemaContext {
     std::unordered_map<const frontend::ClassDecl*, std::string> declToFqn;
 
     std::unordered_map<const frontend::Expr*, TypeID> exprTypes;
+    std::unordered_set<const frontend::VarDeclStmt*> capturedBoxedVars;
     std::unordered_map<const frontend::Expr*, bool> implicitVarDecls;
     std::unordered_map<const frontend::Expr*, const MethodSig*> resolvedCalls;
     std::unordered_map<const frontend::ForInStmt*, ForInIteratorPlan> resolvedIterators;

@@ -19,13 +19,13 @@ public class Math {
         return x;
     }
 
-    public class-manage absLong (long) {
+    public class-manage abs (long) {
         -arg x: long;
         if x < 0L { return -x; }
         return x;
     }
 
-    public class-manage absDouble (double) {
+    public class-manage abs (double) {
         -arg x: double;
         if x < 0.0 { return -x; }
         return x;
@@ -38,14 +38,14 @@ public class Math {
         return b;
     }
 
-    public class-manage minLong (long) {
+    public class-manage min (long) {
         -arg a: long;
         -arg b: long;
         if a < b { return a; }
         return b;
     }
 
-    public class-manage minDouble (double) {
+    public class-manage min (double) {
         -arg a: double;
         -arg b: double;
         if a < b { return a; }
@@ -59,14 +59,14 @@ public class Math {
         return b;
     }
 
-    public class-manage maxLong (long) {
+    public class-manage max (long) {
         -arg a: long;
         -arg b: long;
         if a > b { return a; }
         return b;
     }
 
-    public class-manage maxDouble (double) {
+    public class-manage max (double) {
         -arg a: double;
         -arg b: double;
         if a > b { return a; }
@@ -82,7 +82,16 @@ public class Math {
         return v;
     }
 
-    public class-manage clampDouble (double) {
+    public class-manage clamp (long) {
+        -arg v: long;
+        -arg lo: long;
+        -arg hi: long;
+        if v < lo { return lo; }
+        if v > hi { return hi; }
+        return v;
+    }
+
+    public class-manage clamp (double) {
         -arg v: double;
         -arg lo: double;
         -arg hi: double;
@@ -98,7 +107,7 @@ public class Math {
         return 0;
     }
 
-    public class-manage signDouble (double) {
+    public class-manage sign (double) {
         -arg x: double;
         if x > 0.0 { return 1.0; }
         if x < 0.0 { return -1.0; }

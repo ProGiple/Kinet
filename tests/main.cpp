@@ -2814,17 +2814,15 @@ class Second {}
 )kn"
     }, true);
 
-    t.expectSemaMulti("115. Props 6.1: props.kn disableGC = true enforces project-wide *no-gc", {
+    t.expectSemaMulti("115. Props 6.1: *no-gc emits warning (not error) for safe variable", {
         R"kn(
 props ProjectProps {
-    prop disableGC {
-        link -arg value: bool;
-        value = true;
-    }
+    prop checkInfiniteLoops { return true; }
 }
 )kn",
         R"kn(
 class Item {}
+*no-gc
 class BadGcVar {
     test {
         safe x: Item = new Item;
@@ -2832,7 +2830,7 @@ class BadGcVar {
     }
 }
 )kn"
-    }, true);
+    }, false);
 
     t.expectSemaMulti("116. Sema: package-protected, project-protected, api-protected & unknown modifier rejected", {
         R"kn(
@@ -2918,11 +2916,11 @@ class LazyDemo {
 
     t.expectVmOutput("120. Core 6.1b: *utility processor traverses cls.fields & cls.methods, sets isClassManage & executes statically", R"kn(
 *applicate <- Application.CLASS
-public mark Utility {}
+public mark StaticUtil {}
 
-public mark-processor UtilityProcessor {
+public mark-processor StaticUtilProcessor {
     compileExecute {
-        -arg m: Utility;
+        -arg m: StaticUtil;
         -arg cls: CompileClass;
         cls.setLock <- true;
         for f in cls.fields {
@@ -2937,7 +2935,7 @@ public mark-processor UtilityProcessor {
 }
 
 *no-gc
-*utility
+*static-util
 class MathUtil {
     public field factor: int = 10;
 
@@ -4118,7 +4116,7 @@ class ThreadSubclassDemo {
 }
 )kn", "ThreadSubclassDemo::main", {"worker-payload-exceeding-23-bytes", "42"});
 
-    t.expectSema("154. Sema 6.2: safe GC allocation inside Thread.run rejected (*no-gc)", R"kn(
+    t.expectSema("154. Sema 6.2: safe GC allocation inside Thread.run warns (advisory *no-gc)", R"kn(
 class Box {
     public field v: int = 1;
 }
@@ -4131,7 +4129,7 @@ scoped class BadThread {
         Console.log <- b.v;
     }
 }
-)kn", true);
+)kn", false);
 
     t.expectVmOutput("155. Concurrency 6.2: Channel<int> & Channel<string> (CoW >23B) + tryReceive + close/catch", R"kn(
 *no-gc
@@ -4981,7 +4979,7 @@ class UtilApp {
         cq.offer <- 33;
         Console.log <- (cmap.getOrDefault <- "k", 0) + ":" + cq.poll;
 
-        Console.log <- (Math.abs <- -7) + ":" + (Math.clamp <- 15, 0, 10) + ":" + (Math.gcd <- 24, 18) + ":" + (Math.factorial <- 5) + ":" + (Math.sqrt <- 16.0);
+        Console.log <- ((Math.abs <- -7) as int) + ":" + ((Math.clamp <- 15, 0, 10) as int) + ":" + (Math.gcd <- 24, 18) + ":" + (Math.factorial <- 5) + ":" + (Math.sqrt <- 16.0);
         Console.log <- (Math.PI > 3.14) && (Math.TAU > 6.28);
 
         d: Duration = Duration.ofSeconds <- 2L;
@@ -5828,7 +5826,7 @@ class JavaCollectionsApp {
         map.put <- "a", 1;
         prev: int? = map.putIfAbsent <- "a", 99;
         repOk: bool = map.replace <- "a", 42;
-        scoped ks = map.keysList;
+        scoped ks = fun map.keys;
         Console.log <- "$[prev ?? -1]:$[repOk]:$[map.getOrDefault <- "a", 0]:$[ks.size]";
 
         scoped st = new Stack<int> <- 16;
@@ -6137,7 +6135,7 @@ class App { main {} }
         const std::string propsSrc = R"kn(
 props P {
     prop targetMode { return "JIT"; }
-    prop disableGC { v: bool = true; }
+    prop checkInfiniteLoops { return false; }
     prop maxStructuresPerFile { return 3; }
 }
 )kn";
@@ -6148,7 +6146,7 @@ props P {
         const ProjectProps parsed = TypeChecker::parseProps({&pProg});
         t.expectBool("227. Props: return/var-decl/string targetMode extraction",
                      parsed.targetMode == TargetMode::JIT &&
-                     parsed.disableGC == true &&
+                     parsed.checkInfiniteLoops == false &&
                      parsed.maxStructuresPerFile == 3);
     }
 
@@ -6306,7 +6304,7 @@ class UncheckedCastWarnApp {
         const Program prog = parser.parseProgram();
         std::vector<const Program*> progs = coreProgs;
         progs.push_back(&prog);
-        TypeChecker tc(false, true);
+        TypeChecker tc(true);
         const SemaContext sema = tc.analyze(progs);
         bool hasUncheckedWarn = false;
         for (const auto& w : sema.diagnostics) {
@@ -6599,6 +6597,218 @@ class DisambigTest {
     }
 }
 )kn", "DisambigTest::main", {"102:102"});
+
+    t.expectVmOutput("248. VM: extern \"C\" with lock string constant field", R"kn(
+class NativeExtConst {
+    private class-manage lock field LIBC: string = "";
+    public class-manage extern "C" LIBC abs (int) { -arg x: int; }
+
+    main {
+        Console.log <- (abs <- -77);
+    }
+}
+)kn", "NativeExtConst::main", {"77"});
+
+    t.expectVmOutput("249. VM: Mutable local variable captured across multiple lambdas shares state", R"kn(
+class CaptureTest {
+    main {
+        count: int = 0;
+        msg: string = "a";
+        inc: Action = ([] => {
+            count = count + 1;
+            msg += "b";
+        });
+        add10: Action = ([] => {
+            count += 10;
+        });
+        reset: Action = ([] => {
+            count = 0;
+        });
+        inc.run;
+        inc.run;
+        add10.run;
+        Console.log <- "$[count]:$[msg]";
+        reset.run;
+        inc.run;
+        Console.log <- count;
+    }
+}
+)kn", "CaptureTest::main", {"12:abb", "1"});
+
+    t.expectVmOutput("250. VM: scoped cl = new SafeClass allocates directly as Owned (0 GC allocations, 0 leaks)", R"kn(
+class SafeBox {
+    public field v: int = 42;
+}
+
+class DirectScopedTest {
+    main {
+        scoped b = new SafeBox;
+        scoped b2: SafeBox = new SafeBox;
+        Console.log <- b.v + b2.v;
+    }
+}
+)kn", "DirectScopedTest::main", {"84"});
+
+    {
+        const std::string extPropsSrc = R"kn(
+props P {
+    prop name { return "kinet-ui"; }
+    prop version { return "1.2.3"; }
+    prop kinetVersion { return "1.4.0"; }
+    prop kind { return ProjectKind.Library; }
+    prop optLevel { return 3; }
+    prop gcThreshold { return 256; }
+    prop noGcLint { return false; }
+    prop resources { return ["styles", "assets/icon.png"]; }
+    prop nativeLibs { return "build/libkinet_qt.so"; }
+}
+)kn";
+        Lexer eLex(extPropsSrc, 0);
+        const auto eLexRes = eLex.tokenize();
+        Parser eParser(eLexRes.tokens, extPropsSrc);
+        const Program eProg = eParser.parseProgram();
+        const ProjectProps ep = TypeChecker::parseProps({&eProg});
+        t.expectBool("251. Props: extended props.kn fields (name, version, kind, resources, nativeLibs, optLevel, gcThreshold, noGcLint)",
+                     ep.name == "kinet-ui" &&
+                     ep.version == "1.2.3" &&
+                     ep.kinetVersion == "1.4.0" &&
+                     ep.kind == ProjectKind::Library &&
+                     ep.optLevel == 3 &&
+                     ep.gcThreshold == 256 &&
+                     ep.noGcLint == false &&
+                     ep.resources.size() == 2 &&
+                     ep.nativeLibs.size() == 1 &&
+                     ep.nativeLibs[0] == "build/libkinet_qt.so");
+    }
+
+    {
+        setenv("KINET_OFFLINE", "1", 1);
+        const PackageSpec trustedSpec = parsePackageSpec("ProGiple/KinetUI@1.0.0", {}, {});
+        const PackageSpec untrustedSpec = parsePackageSpec("github:SomeoneElse/UntrustedLib@1.0.0", {}, {});
+        const PackageSpec allowedSpec = parsePackageSpec("SomeoneElse/AllowedLib@1.0.0", {}, {"https://github.com/SomeoneElse"});
+        t.expectBool("252. PackageFetcher: trusted ProGiple/* resolves without repositories; untrusted requires explicit repository",
+                     trustedSpec.isRemote && !trustedSpec.isUntrusted &&
+                     untrustedSpec.isRemote && untrustedSpec.isUntrusted &&
+                     allowedSpec.isRemote && !allowedSpec.isUntrusted);
+        unsetenv("KINET_OFFLINE");
+    }
+
+    {
+        const std::string appSrc = R"kn(
+class KarHello {
+    main {
+        Console.log <- "hello-from-kar";
+    }
+}
+)kn";
+        Lexer kLex(appSrc, 0);
+        const auto kLexRes = kLex.tokenize();
+        Parser kParser(kLexRes.tokens, appSrc);
+        const Program kProg = kParser.parseProgram();
+        std::vector<const Program*> progs = coreProgs;
+        progs.push_back(&kProg);
+        TypeChecker tc;
+        attachNativeMarkProcessors(tc);
+        const SemaContext sema = tc.analyze(progs);
+        Compiler comp;
+        const CompileResult cr = comp.compile(progs, sema);
+
+        KarArchive arch;
+        arch.addTextEntry("META-INF/manifest.json", "{\n  \"name\": \"kar-hello\",\n  \"entry\": \"KarHello::main\"\n}\n");
+        arch.addTextEntry("sources/KarHello.kn", appSrc);
+        arch.addTextEntry("resources/theme.qss", "QWidget { color: #fff; }");
+        arch.addEntry("classes.kbc", KbcSerializer::serialize(cr.module));
+
+        const std::filesystem::path tmpKar = std::filesystem::temp_directory_path() / "kinet_test_253.kar";
+        std::string wErr;
+        const bool wrote = arch.writeToFile(tmpKar, &wErr);
+        std::string rErr;
+        const auto readBack = KarArchive::readFromFile(tmpKar, &rErr);
+        bool ranOk = false;
+        if (wrote && readBack) {
+            if (const KarEntry* ke = readBack->findEntry("classes.kbc")) {
+                if (auto modOpt = KbcSerializer::deserialize(ke->data)) {
+                    VirtualMachine vm;
+                    const VmResult vr = vm.execute(*modOpt, "KarHello::main");
+                    ranOk = vr.ok && vr.output.size() == 1 && vr.output[0] == "hello-from-kar";
+                }
+            }
+        }
+        std::error_code ec;
+        std::filesystem::remove(tmpKar, ec);
+        t.expectBool("253. KarArchive: pack/read KAR1 archive (manifest, classes.kbc, sources, resources) & execute .kbc from .kar",
+                     wrote && readBack && readBack->findEntry("resources/theme.qss") != nullptr && ranOk);
+    }
+
+    t.expectVmOutput("254. Util: EventBus & EventManager priorities, cancellation, once, tags (0 leaks)", R"kn(
+import kinet.util.*;
+
+class ClickEvent {
+    contract this public CancellableEvent;
+    public field id: string = "click";
+    public field timestamp: long = 100L;
+    public field cancelled: bool = false;
+    public field log: string = "";
+
+    public override isCancelled (bool) { return cancelled; }
+    public override setCancelled {
+        -arg value: bool;
+        cancelled = value;
+    }
+}
+
+class ClickListener {
+    contract this public EventListener;
+    public override handle {
+        link -arg event: Event;
+        if event as ClickEvent ce {
+            ce.log = ce.log + "obj;";
+        }
+    }
+}
+
+class EventsApp {
+    main {
+        scoped bus = new EventBus;
+        bus.on <- classOf(ClickEvent), ([e] => {
+            if e as ClickEvent ce {
+                ce.log = ce.log + "high-cancel;";
+                ce.cancelled = true;
+            }
+        }), EventPriority.HIGH;
+        bus.on <- classOf(ClickEvent), ([e] => {
+            if e as ClickEvent ce { ce.log = ce.log + "low;"; }
+        }), EventPriority.LOW;
+        bus.on <- classOf(ClickEvent), ([e] => {
+            if e as ClickEvent ce { ce.log = ce.log + "skipped;"; }
+        }), EventPriority.HIGHEST;
+        bus.on <- classOf(ClickEvent), ([e] => {
+            if e as ClickEvent ce { ce.log = ce.log + "monitor;"; }
+        }), EventPriority.MONITOR, true, "modA";
+
+        ev: ClickEvent = new ClickEvent;
+        ok1: bool = bus.dispatch <- classOf(ClickEvent), ev;
+        Console.log <- "$[ok1]:$[ev.log]";
+
+        bus.unregisterByTag <- "modA";
+        Console.log <- bus.listenerCount <- classOf(ClickEvent);
+
+        EventManager.once <- classOf(ClickEvent), ([e] => {
+            if e as ClickEvent ce { ce.log = ce.log + "once;"; }
+        });
+        EventManager.register <- classOf(ClickEvent), new ClickListener;
+        ev2: ClickEvent = new ClickEvent;
+        EventManager.fire <- classOf(ClickEvent), ev2;
+        EventManager.fire <- classOf(ClickEvent), ev2;
+        Console.log <- ev2.log;
+        EventManager.clear;
+    }
+}
+)kn", "EventsApp::main", {
+        "false:low;high-cancel;monitor;",
+        "3",
+        "once;obj;obj;"
+    });
 
     return t.summary();
 }

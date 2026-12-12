@@ -661,6 +661,7 @@ DeclPtr Parser::parseClassDecl(std::vector<Mark> marks,
         bool isChain = false;
         bool isExtern = false;
         std::string externLib;
+        std::string_view externLibIdent;
         std::vector<std::string_view> requiredPhases;
 
         while (!isAtEnd()) {
@@ -682,6 +683,8 @@ DeclPtr Parser::parseClassDecl(std::vector<Mark> marks,
                     std::string_view raw = advance().lexeme;
                     if (raw.size() >= 2 && raw.front() == '"' && raw.back() == '"') raw = raw.substr(1, raw.size() - 2);
                     externLib = std::string(raw);
+                } else if (check(TokenKind::Identifier) && peekNext().kind == TokenKind::Identifier) {
+                    externLibIdent = advance().lexeme;
                 }
                 continue;
             }
@@ -721,6 +724,7 @@ DeclPtr Parser::parseClassDecl(std::vector<Mark> marks,
                 std::move(memberMarks), memberAccess,
                 isClassManage, isMemberLock, isOverride, isEmbody,
                 isAsync, isLazy, std::move(requiredPhases), isExtern, std::move(externLib));
+            md.externLibIdent = externLibIdent;
             cls.methods.push_back(std::move(md));
         } else {
             reportError("Unexpected token in class body", peek().span);

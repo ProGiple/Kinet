@@ -26,6 +26,7 @@ struct VmConfig {
     std::ostream* stdoutStream = nullptr;
     std::istream* stdinStream = nullptr;
     std::vector<std::string> programArgs{};
+    size_t initialGcThreshold = 64;
     std::function<void(VmHeap&, const ir::BytecodeModule&, uint64_t* regs)> initRegs{};
 };
 

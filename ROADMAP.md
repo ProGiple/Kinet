@@ -70,3 +70,19 @@
 ### Stage 7 (v1.0) — Dual JIT + AOT Backend
 - [x] Extract `libkinet-rt` C-ABI runtime (`libs/kinet-rt`) + native x86-64 JIT (`JitEngine`) + LLVM IR `.ll` AOT compiler & standalone ELF builder (`LlvmAotEmitter`) selectable via `props.kn` (`targetMode = TargetMode.VM | TargetMode.JIT | TargetMode.AOT`) and CLI flags (`--vm`, `--jit`, `--aot`, `--emit-llvm`, `kn build --aot`).
 - [x] CMake presets (`CMakePresets.json`: `debug`, `release`, `relwithdebinfo`) and first standalone Kinet console app (`examples/kinet_cli_app.kn`).
+
+---
+
+## Releases v1.4.0 – v1.5.0
+
+### Ergonomics, Memory & FFI (v1.4.0 – v1.5.0)
+- [x] **Advisory `*no-gc` & Direct `scoped` Allocation:** Removed global `disableGC` flag; `*no-gc` now acts as an advisory lint (`noGcLint = true`) emitting warnings instead of blocking GC calls, while `equals`/`hashCode`/`toString` and `lambda-contract` calls are permitted inside `*no-gc`. `scoped x = new SafeClass;` allocates directly via `NewObjOwned` without touching the GC heap.
+- [x] **Thread-Safe GC:** `VmHeap` protects allocations with `heapMutex_` and traces active thread stacks (`activeCtxs_`), allowing `safe` objects and closures across threads alongside zero-GC `Thread.spawnNoGc` / `arena`.
+- [x] **Mutable Lambda Capture:** Local variables captured and mutated across one or more lambdas automatically share a boxed mutable cell without manual wrapper classes.
+- [x] **`extern "C"` Constant Library Paths:** `extern "C" [LIB_CONST]` resolves `lock` string constant fields at compile time.
+- [x] **Stdlib Updates:** Overloaded `Math.abs`/`min`/`max`/`clamp`/`sign` across numeric types and added `stdlib/kinet/util/Events.kn` (`Event`, `CancellableEvent`, `EventPriority`, `EventListener<E>`, `EventManager`).
+
+### Packaging & Dependency Management (v1.5.0)
+- [x] **Extended `props.kn`:** Added `name`, `version`, `kinetVersion`, `kind` (`ProjectKind.App | Library | Plugin`), `resources`, `nativeLibs`, `optLevel`, `gcThreshold`, and `noGcLint`.
+- [x] **`.kar` Archives (`KarArchive.hpp`) & `kinet-std.kar`:** `kn pack` bundles `META-INF/manifest.json`, `classes.kbc`, `sources/`, `resources/`, and `native/<os>-<arch>/` into portable `.kar` archives; `kn pack --stdlib` produces immutable `~/.kinet/lib/kinet-std.kar`; `kn run app.kar` executes directly from `classes.kbc`.
+- [x] **Smart Package Resolver (`PackageFetcher.hpp`):** `.m2`-style local cache (`~/.kinet/repo/`), `kn pack --install`, automatic resolution for trusted `ProGiple/*` GitHub packages (with cached `trusted.txt` registry), and explicit `prop repositories` enforcement for untrusted sources.

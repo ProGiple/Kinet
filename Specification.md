@@ -40,6 +40,9 @@
 31. [Скрытые `class-manage` и `lazy class-manage` переменные методов](#глава-31-скрытые-class-manage-и-lazy-class-manage-переменные-методов)
 32. [Фазы состояний (`phase` и `shared phase`)](#глава-32-фазы-состояний-phase-и-shared-phase)
 33. [Сетевой стек и HTTP (`kinet.net.http`)](#глава-33-сетевой-стек-и-http-kinetnethttp)
+34. [Архивы `.kar`, `kinet-std.kar` и менеджер зависимостей](#глава-34-архивы-kar-kinet-stdkar-и-менеджер-зависимостей)
+35. [Событийная система (`kinet.util.Events`)](#глава-35-событийная-система-kinetutilevents)
+36. [История изменений (Changelog)](#глава-36-история-изменений-changelog)
 
 ---
 
@@ -278,40 +281,28 @@ CLI (`kn run app.kn`) автоматически ищет метод `::main` и
 ## Глава 3. Пропсы (`props.kn`) и режим `*no-gc`
 
 ### Описание
-Файл `props.kn` задаёт декларативно-императивную конфигурацию сборки на самом Kinet: лимит структур на файл, зависимости, плагины и глобальный флаг `disableGC`. Модификаторы доступа фиксированы в языке: `public`, `private` (по умолчанию для членов класса), `protected`, `package-protected`, `project-protected`, `api-protected`.
+Файл `props.kn` задаёт конфигурацию проекта на самом Kinet: метаданные пакета (`name`, `version`, `kinetVersion`, `kind`), зависимости (`depends`, `plugins`, `repositories`), ресурсы и нативные библиотеки (`resources`, `nativeLibs`), параметры компиляции и рантайма (`targetMode`, `entry`, `output`, `optLevel`, `gcThreshold`, `maxStructuresPerFile`, `checkInfiniteLoops`, `noGcLint`, `strictWarnings` / `warningsAsErrors`, `strictUnknownMarks`).
 
 ### Пример кода
 ```kinet
-namespace ;
-
-import Main;
-
-props PropsClass {
-    prop maxStructuresPerFile {
-        link -arg limit: int;
-        limit = -1; // -1 = без ограничений
-    }
-
-    prop depends {
-        link -arg list: DependList;
-        list.plug <- new Depend <- "kinet-mysql", "repository.kinet.hub", Scope.SHADE;
-    }
-
-    prop disableGC {
-        link -arg value: bool;
-        value = false; // true = весь проект в *no-gc, GC-зависимости запрещены
-    }
+props ProjectProps {
+    prop name { return "kinet-ui"; }
+    prop version { return "1.0.0"; }
+    prop kind { return ProjectKind.Library; } // App | Library | Plugin
+    prop targetMode { link -arg m: any; m = TargetMode.VM; }
+    prop gcThreshold { return 128; }
+    prop noGcLint { return true; }
+    prop resources { return ["styles"]; }
+    prop nativeLibs { return ["build/libkinet_qt.so"]; }
+    prop depends { return ["ProGiple/KinetLogger@1.0.0"]; }
 }
 ```
 
 ### Как работает режим `*no-gc`
-Метка `*no-gc` обрабатывается нативным `NoGcProcessor` из `stdlib/kinet/core/Processors.kn`:
-* Если `*no-gc` стоит на классе — все его методы автоматически становятся `*no-gc`.
-* Внутри `*no-gc` меняются дефолты: голый ссылочный параметр `-arg x: T;` по умолчанию является `link`, голая локальная переменная и возвращаемое значение имеют цвет `scoped`, а `new T` выделяется напрямую в `Owned`-аллокатор (или текущую `arena`).
-* В `*no-gc`-программе ВМ **вообще не аллоцирует** структуры GC (`grayStack_`, `gcHead_` остаются пустыми — нулевой оверхед).
-
-### Ограничения и нюансы
-* Объявление `safe`-переменной или вызов метода без `*no-gc` из `*no-gc`-контекста — **ошибка компиляции**.
+* Трёхцветная память (`safe`, `scoped`, `manual` + `arena`) активна всегда — глобальное отключение GC отсутствует, так как ВМ не запускает сборку мусора в простое (0% CPU).
+* `*no-gc` работает как **предупреждающая линт-метка** (при `noGcLint = true`): внутри `*no-gc` класса/метода локальные переменные по умолчанию имеют цвет `scoped`, а случайное объявление `safe`-переменной или вызов обычного (GC) метода выдаёт предупреждение (`reportWarning`), а не ошибку компиляции.
+* Базовые методы (`equals`, `hashCode`, `toString`) и вызовы `lambda-contract` (`Action`, `Consumer<T>`, …) в `*no-gc` разрешены без предупреждений.
+* **Прямое `scoped`-выделение без GC:** даже если класс обычный (`class SafeBox {}`), объявление `scoped b = new SafeBox;` (или `scoped b: SafeBox = new SafeBox;`) компилируется напрямую в `NewObjOwned` без выделения в GC-куче.
 
 ---
 
@@ -794,6 +785,7 @@ class LambdaDemo {
 ### Ограничения и нюансы
 * `lambda-contract` не может объявлять поля (ошибка компиляции).
 * Многометодная лямбда обязана явно именовать каждый метод: `(check: [x] => x > 0, run: [x] => { return x + 1; })`.
+* Захват изменяемых локальных переменных в лямбды работает напрямую без ручных обёрток: если локальная переменная модифицируется или разделяется между несколькими лямбдами и внешним скоупом, компилятор автоматически оборачивает её в общую мутабельную ячейку.
 
 ---
 
@@ -1064,7 +1056,7 @@ class WhenDemo {
 ## Глава 24. C/C++ FFI
 
 ### Описание
-Прямой импорт C-заголовков (`import "math_ext.h" from cpp "libmath_ext.so";`), явные `extern "C"` объявления методов (`class-manage extern "C" ["lib.so"] name (Ret) { -arg ...; }`) через `dlopen`/`dlsym`, а также автоматическая генерация C++-мостов командой `kn bind <header.hpp> [--lib lib.so] [--out-dir dir]` (создаёт `<name>_bridge.cpp` с `extern "C"` обёртками и `<name>_bridge.kn` со `scoped class` и `RawPointer<ubyte>`).
+Прямой импорт C-заголовков (`import "math_ext.h" from cpp "libmath_ext.so";`), явные `extern "C"` объявления методов (`class-manage extern "C" ["lib.so"] name (Ret) { -arg ...; }` или через `lock`-константу пути `extern "C" [LIB_PATH]`) через `dlopen`/`dlsym`, а также автоматическая генерация C++-мостов командой `kn bind <header.hpp> [--lib lib.so] [--out-dir dir]` (создаёт `<name>_bridge.cpp` с `extern "C"` обёртками и `<name>_bridge.kn` со `scoped class` и `RawPointer<ubyte>`).
 
 ### Пример кода
 ```kinet
@@ -1082,7 +1074,9 @@ class NativeMath {
 ## Глава 25. Многопоточность: `Thread`, `Tasks.scope`, `Channel<T>`
 
 ### Описание
-* `scoped class Thread` — поток с явным запуском и безопасным `join` в `destructor` до освобождения полей наследника; в `*no-gc` работает без GC safepoints (`Thread.spawnNoGc`).
+* `scoped class Thread` — поток с явным запуском и безопасным `join` в `destructor` до освобождения полей наследника.
+* **Потокобезопасность с GC:** `VmHeap` защищён мьютексом (`heapMutex_`) и при сборке мусора трассирует стеки всех активных потоков (`activeCtxs_`), поэтому потоки могут безопасно использовать как `safe`-объекты и замыкания, так и zero-GC `scoped`/`arena` аллокации.
+* `*no-gc` в `Thread.run` носит рекомендательный характер (выдаёт предупреждение при `noGcLint = true`), позволяя при необходимости вызывать `equals`/`toString` и колбэки; для максимальной производительности в горячих потоках рекомендуется `Thread.spawnNoGc`, `arena`, `Channel<T>`, `Shared<T>` и `AtomicInt`/`AtomicBool`.
 * `Tasks.scope` — структурная конкурентность: все дочерние задачи завершаются до выхода из блока, позволяя безопасно передавать `link`.
 * `Channel<T>` — типобезопасная передача данных и перемещение `scoped`/`phase`-объектов между потоками с проверкой `use-after-move`.
 
@@ -1366,3 +1360,65 @@ props ProjectProps {
     }
 }
 ```
+
+---
+
+## Глава 34. Архивы `.kar`, `kinet-std.kar` и менеджер зависимостей
+
+### Описание
+Формат **`.kar` (Kinet Archive, магия `KAR1`)** объединяет исходники, скомпилированный байткод, ресурсы и нативные библиотеки в один переносимый файл:
+* `META-INF/manifest.json` — метаданные пакета (`name`, `version`, `kind`, `entry`, `kinetVersion`).
+* `classes.kbc` — скомпилированный `BytecodeModule` для мгновенного запуска через `kn run app.kar`.
+* `sources/...` — модули `.kn` для подключения библиотеки в `depends`/`plugins`.
+* `resources/...` — стили (`.qss`), иконки, конфиги из `prop resources`.
+* `native/<os>-<arch>/...` — нативные `.so`/`.dll`/`.dylib` из `prop nativeLibs`.
+
+### Иммутабельная стандартная библиотека (`kinet-std.kar`)
+* Команда `kn pack --stdlib` упаковывает `stdlib` в неизменяемый архив `~/.kinet/lib/kinet-std.kar`, защищая стандартные модули от случайного изменения и делая установку `kn` переносимой.
+
+### Умный поиск зависимостей (`.m2` + доверенные репозитории)
+1. **Локальный путь** (`./lib`, `../KinetUI`, `*.kar`).
+2. **Локальный репозиторий `~/.kinet/repo/`** (аналог `.m2`, переопределяется `KINET_REPO_DIR`): проверяются `<name>/<version>/<name>-<version>.kar` и закэшированные пакеты `<cacheKey>`.
+3. **Доверенные GitHub-репозитории** (`ProGiple/*` + кэшируемый список из `KINET_TRUSTED_URL`, по умолчанию `https://raw.githubusercontent.com/ProGiple/kinet-registry/main/trusted.txt`): подтягиваются автоматически с кэшированием в `~/.kinet/repo/` без явного указания `prop repositories`.
+4. **Недоверенные репозитории**: загрузка с GitHub/Git запрещена, пока URL/организация явно не добавлены в `prop repositories` в `props.kn`.
+
+### Команды упаковки и запуска
+* `kn pack [dir|props.kn] [-o out.kar] [--install]` — собрать `.kar` (с `--install` установить в `~/.kinet/repo/`).
+* `kn pack --stdlib [-o path]` — собрать иммутабельный `kinet-std.kar`.
+* `kn run app.kar` — запустить упакованное приложение напрямую из байткода `classes.kbc`.
+
+---
+
+## Глава 35. Событийная система (`kinet.util.Events`)
+
+### Описание
+Модуль `kinet.util` (`Events.kn`) предоставляет потокобезопасную событийную шину `EventBus` и глобальный ленивый фасад `EventManager` с маршрутизацией за $O(1)$ по ключу класса события (`HashMap<string, EventBucket>`):
+* **`Event`** — базовый контракт события (`id: string`, `timestamp: long`).
+* **`CancellableEvent`** — расширяет `Event`, добавляя `isCancelled (bool)` и `setCancelled { -arg value: bool; }`.
+* **`EventPriority`** — приоритеты `LOWEST`, `LOW`, `NORMAL`, `HIGH`, `HIGHEST`, `MONITOR`.
+* **`EventHandler`** (`lambda-contract`) и **`EventListener`** (`contract`) — способы подписки лямбдой или объектом.
+* **`EventBus` / `EventManager`** — методы `on`, `once`, `register`, `unregister`, `unregisterByTag`, `unregisterAll`, `listenerCount`, `totalListeners`, `hasListeners`, `dispatch` / `fire`, `clear`.
+* Снимок подписчиков формируется под `MutexLock`, а вызов обработчиков выполняется уже после освобождения мьютекса (без дедлоков при вложенной отправке или отписке).
+
+---
+
+## Глава 36. История изменений (Changelog)
+
+### v1.5.0
+* **Событийная система (`stdlib/kinet/util/Events.kn`):** добавлены `Event`, `CancellableEvent`, `EventPriority`, `EventHandler`, `EventListener`, `EventSubscription`, `EventBus` ($O(1)$ диспетчеризация по классу события через `HashMap<string, EventBucket>`) и ленивый `EventManager` (`0 leaks` при `clear`).
+* **Архивы `.kar` и `kinet-std.kar`:** реализованы `KarArchive.hpp`, команды `kn pack`, `kn pack --install`, `kn pack --stdlib` (`~/.kinet/lib/kinet-std.kar`), а также запуск `kn run app.kar`.
+* **Менеджер зависимостей (`PackageFetcher.hpp`):** добавлен локальный кэш `~/.kinet/repo/` (по аналогии с `.m2`), автоматическое разрешение доверенных репозиториев `ProGiple/*` (с кэшируемым `trusted.txt`) и требование явного `prop repositories` для сторонних источников.
+* **Расширение `props.kn` (`PropsConfig.hpp`):** добавлены свойства `name`, `version`, `kinetVersion`, `kind` (`App | Library | Plugin`), `resources`, `nativeLibs`, `optLevel`, `gcThreshold`, `noGcLint`.
+* **GC и `Owned`-контейнеры (`Heap.hpp`):** сборщик мусора теперь трассирует `Safe`-элементы, хранящиеся внутри `Owned` (`scoped`/`manual`) контейнеров (`ArrayList`, `HashMap`, `EventBus`), исключая преждевременную сборку объектов.
+* **Семантика (`TypeChecker.cpp`):** подбор ожидаемых типов параметров для лямбда-аргументов теперь корректно учитывает методы с параметрами по умолчанию; `Math.kn` перегружен по `abs`/`min`/`max`/`clamp`/`sign`.
+
+### v1.4.0
+* **Рекомендательный `*no-gc`:** удалён глобальный флаг `disableGC`; `*no-gc` переведён в режим предупреждающего линта (`noGcLint`), разрешены `equals`/`hashCode`/`toString` и вызовы `lambda-contract` внутри `*no-gc`.
+* **Прямая `scoped`-аллокация:** `scoped x = new SafeClass;` выделяет объект напрямую как `Owned` (`NewObjOwned`) без промежуточной GC-аллокации.
+* **Потокобезопасный GC:** `VmHeap` защищён `heapMutex_` и сканирует стеки всех активных потоков (`activeCtxs_`).
+* **Захват изменяемых локальных переменных:** лямбды делят общую мутабельную ячейку для изменяемых `safe`-переменных без ручных обёрток (при этом `Shared`/`Channel`/`Incoming`/`scoped`/`manual` сохраняют детерминированное время жизни).
+* **`extern "C"` с константами:** поддерживается передача имени `lock`-константы библиотеки в `extern "C" [LIB_CONST]`.
+
+### v1.3.0
+* Перегрузки методов по возвращаемому типу и разрешение неоднозначности полей/методов через `fun obj.method`.
+* Уровень методов для дженериков, `when`-деструктуризация кортежей, улучшенный анализ бесконечных циклов (`loop^k.break`, мёртвые ветки `if false`), автоматическая регистрация составных операторов (`+=`, `-=`).

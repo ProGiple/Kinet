@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kinet/core/Diagnostics.hpp"
+#include "kinet/core/KarArchive.hpp"
 #include "kinet/frontend/Lexer.hpp"
 #include "kinet/frontend/Parser.hpp"
 
@@ -163,6 +164,83 @@ inline bool loadAllStdlib(const std::filesystem::path& stdlibRoot,
         outProgs.push_back(&u.program);
     }
     return true;
+}
+
+inline bool loadAllStdlibFromKar(const std::filesystem::path& karPath,
+                                 const DiagnosticRenderer& renderer,
+                                 std::vector<LoadedUnit>& outUnits,
+                                 std::vector<const frontend::Program*>& outProgs) {
+    std::string err;
+    auto arch = KarArchive::readFromFile(karPath, &err);
+    if (!arch) return false;
+
+    const auto srcEntries = arch->entriesWithPrefix("sources/");
+    if (srcEntries.empty()) return false;
+
+    // Preserve stdlib load order: core -> io -> net/http -> util -> db
+    const std::string_view order[] = {
+        "sources/kinet/core/",
+        "sources/kinet/io/",
+        "sources/kinet/net/http/",
+        "sources/kinet/util/",
+        "sources/kinet/db/"
+    };
+    uint16_t nextFid = 0x8000u;
+    for (const auto& pref : order) {
+        for (const KarEntry* e : srcEntries) {
+            if (!e->path.starts_with(pref) || !e->path.ends_with(".kn")) continue;
+            std::string src(e->data.begin(), e->data.end());
+            std::string fname = std::filesystem::path(e->path).filename().string();
+            LoadedUnit u = loadSource(std::move(fname), std::move(src), nextFid++);
+            u.program.sourcePath = karPath.string() + "!" + e->path;
+            outUnits.push_back(std::move(u));
+        }
+    }
+    if (outUnits.empty()) return false;
+
+    outProgs.reserve(outUnits.size());
+    for (const auto& u : outUnits) {
+        if (!u.ok) {
+            for (const auto& d : u.diagnostics) {
+                std::cerr << renderer.render(d, u.source);
+            }
+            return false;
+        }
+        outProgs.push_back(&u.program);
+    }
+    return true;
+}
+
+inline std::filesystem::path resolveStdlibKar(const char* argv0) {
+    std::error_code ec;
+    if (const char* envKar = std::getenv("KINET_STDLIB_KAR"); envKar && *envKar) {
+        const std::filesystem::path p(envKar);
+        if (std::filesystem::is_regular_file(p, ec)) return std::filesystem::weakly_canonical(p, ec);
+    }
+    std::filesystem::path exePath;
+    const std::filesystem::path procExe("/proc/self/exe");
+    if (std::filesystem::exists(procExe, ec)) {
+        exePath = std::filesystem::read_symlink(procExe, ec);
+    }
+    if (exePath.empty() && argv0 && *argv0) {
+        const std::filesystem::path a0(argv0);
+        if (a0.is_absolute() || a0.has_parent_path()) exePath = std::filesystem::weakly_canonical(a0, ec);
+    }
+    if (!exePath.empty()) {
+        const std::filesystem::path exeDir = exePath.parent_path();
+        const std::filesystem::path cands[] = {
+            exeDir / ".." / "lib" / "kinet-std.kar",
+            exeDir / "kinet-std.kar"
+        };
+        for (const auto& c : cands) {
+            if (std::filesystem::is_regular_file(c, ec)) return std::filesystem::weakly_canonical(c, ec);
+        }
+    }
+    if (const char* home = std::getenv("HOME"); home && *home) {
+        const std::filesystem::path homeKar = std::filesystem::path(home) / ".kinet" / "lib" / "kinet-std.kar";
+        if (std::filesystem::is_regular_file(homeKar, ec)) return std::filesystem::weakly_canonical(homeKar, ec);
+    }
+    return {};
 }
 
 inline std::filesystem::path resolveStdlibDir(const char* argv0,

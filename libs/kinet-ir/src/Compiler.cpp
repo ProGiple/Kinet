@@ -513,6 +513,7 @@ CompileResult Compiler::compile(const std::vector<const frontend::Program*>& pro
     layouts_.clear();
     lazyMethodSlots_.clear();
     reflectTypeMap_.clear();
+    cellClassCache_.clear();
     isProcessorCompile_ = false;
 
     includeCoreEnums_ = sema_->userUsesReflection;
@@ -2471,6 +2472,57 @@ void Compiler::compileBlock(const frontend::BlockStmt& block) {
     popScope(0);
 }
 
+uint16_t Compiler::getOrCreateCellClass(sema::TypeID valType) {
+    if (auto it = cellClassCache_.find(valType); it != cellClassCache_.end()) return it->second;
+    const uint16_t clsIdx = static_cast<uint16_t>(module_.classes.size());
+    const uint8_t w = std::max<uint8_t>(1, slotWidth(valType));
+    ClassMetadata cm;
+    cm.name = "$Cell#" + std::to_string(valType);
+    cm.totalSlots = w;
+    const auto& info = sema_->types.get(valType);
+    const bool isStr = (valType == sema::kStringType) ||
+                       (info.kind == sema::TypeKind::Nullable && info.inner == sema::kStringType) ||
+                       (info.kind == sema::TypeKind::NonNull && info.inner == sema::kStringType);
+    if (isStr) {
+        cm.stringFieldOffsets.push_back(0);
+    } else if (isHeapRefType(valType)) {
+        cm.refFieldOffsets.push_back(0);
+    }
+    module_.classes.push_back(std::move(cm));
+    cellClassCache_.emplace(valType, clsIdx);
+    return clsIdx;
+}
+
+void Compiler::emitCellLoad(uint8_t dst, uint8_t cellReg, sema::TypeID valType, core::Span span) {
+    const auto& info = sema_->types.get(valType);
+    const bool isStr = (valType == sema::kStringType) ||
+                       (info.kind == sema::TypeKind::Nullable && info.inner == sema::kStringType) ||
+                       (info.kind == sema::TypeKind::NonNull && info.inner == sema::kStringType);
+    if (isStr) {
+        emit(encodeABC(OpCode::GetFieldStr, dst, cellReg, 0), span.line);
+    } else {
+        const uint8_t w = std::max<uint8_t>(1, slotWidth(valType));
+        for (uint8_t s = 0; s < w; ++s) {
+            emit(encodeABC(OpCode::GetField, static_cast<uint8_t>(dst + s), cellReg, s), span.line);
+        }
+    }
+}
+
+void Compiler::emitCellStore(uint8_t cellReg, sema::TypeID valType, uint8_t valReg, core::Span span) {
+    const auto& info = sema_->types.get(valType);
+    const bool isStr = (valType == sema::kStringType) ||
+                       (info.kind == sema::TypeKind::Nullable && info.inner == sema::kStringType) ||
+                       (info.kind == sema::TypeKind::NonNull && info.inner == sema::kStringType);
+    if (isStr) {
+        emit(encodeABC(OpCode::SetFieldStr, cellReg, valReg, 0), span.line);
+    } else {
+        const uint8_t w = std::max<uint8_t>(1, slotWidth(valType));
+        for (uint8_t s = 0; s < w; ++s) {
+            emit(encodeABC(OpCode::SetField, cellReg, static_cast<uint8_t>(valReg + s), s), span.line);
+        }
+    }
+}
+
 void Compiler::compileVarDecl(const frontend::VarDeclStmt& decl, core::Span span) {
     sema::TypeID varType = decl.initializer ? exprType(*decl.initializer) : sema::kErrorType;
     if (decl.isClassManage) {
@@ -2563,6 +2615,28 @@ void Compiler::compileVarDecl(const frontend::VarDeclStmt& decl, core::Span span
         !decl.isLink && (vKind == sema::TypeKind::Channel || vKind == sema::TypeKind::Shared || vKind == sema::TypeKind::Incoming);
 
     const bool isManualVar = isHeapType && (isExplicitManual || isManualClass) && !isExplicitSafe && !decl.isLink;
+    const bool isBoxedCapture = !decl.isLock && !decl.isLazy && !decl.isLink && sema_->capturedBoxedVars.contains(&decl);
+    if (isBoxedCapture) {
+        LocalVar& varRef = declareLocal(decl.name, varType, false, false);
+        varRef.isBoxedCell = true;
+        varRef.cellClassIdx = getOrCreateCellClass(varType);
+        if (chunk_) {
+            chunk_->refRegSlots.push_back(varRef.reg);
+        }
+        emit(encodeABx(OpCode::NewObjSafe, varRef.reg, varRef.cellClassIdx), span.line);
+        if (decl.initializer) {
+            const uint8_t savedTop = regTop_;
+            const uint8_t w = std::max<uint8_t>(1, slotWidth(varType));
+            const uint8_t tmp = allocRegs(w);
+            const uint8_t initR = compileExpr(*decl.initializer, tmp, varType, false);
+            emitCellStore(varRef.reg, varType, initR, span);
+            if (varType == sema::kStringType && initR >= savedTop) {
+                emit(encodeABC(OpCode::StrFree, initR), span.line);
+            }
+            regTop_ = savedTop;
+        }
+        return;
+    }
     LocalVar& varRef = declareLocal(decl.name, varType, autoFree, isManualVar);
     varRef.isOwnedConcurrency = isConcurrencyHandle;
     if (decl.initializer && sema_->types.get(varType).kind == sema::TypeKind::Lazy) {
@@ -3965,6 +4039,8 @@ uint8_t Compiler::compileLambdaExpr(const frontend::LambdaExpr& expr, uint8_t ds
         uint8_t srcReg = 0;
         bool fromParentCapture = false;
         bool cloneOnCapture = false;
+        bool isBoxedCell = false;
+        uint16_t cellClassIdx = 0;
     };
     std::vector<CapturedFieldInfo> lambdaCaps;
     std::unordered_set<std::string_view> seenRegCaps;
@@ -3983,25 +4059,42 @@ uint8_t Compiler::compileLambdaExpr(const frontend::LambdaExpr& expr, uint8_t ds
                 if (seenRegCaps.contains(id.name)) return;
                 if (LocalVar* lv = findLocal(id.name); lv && lv->name != "this" && !lv->isGlobalStatic) {
                     seenRegCaps.insert(id.name);
-                    const bool shouldClone = !allocOwned && isHeapRefType(lv->type) && (lv->isOwnedHeap || lv->isManualHeap);
-                    lambdaCaps.push_back(CapturedFieldInfo{
-                        .name = id.name,
-                        .type = lv->type,
-                        .slotOffset = 0,
-                        .slots = std::max<uint8_t>(1, lv->slots),
-                        .srcReg = lv->reg,
-                        .fromParentCapture = false,
-                        .cloneOnCapture = shouldClone
-                    });
+                    if (lv->isBoxedCell) {
+                        lambdaCaps.push_back(CapturedFieldInfo{
+                            .name = id.name,
+                            .type = lv->type,
+                            .slotOffset = 0,
+                            .slots = 1,
+                            .srcReg = lv->reg,
+                            .fromParentCapture = false,
+                            .cloneOnCapture = false,
+                            .isBoxedCell = true,
+                            .cellClassIdx = lv->cellClassIdx
+                        });
+                    } else {
+                        const bool shouldClone = !allocOwned && isHeapRefType(lv->type) && (lv->isOwnedHeap || lv->isManualHeap);
+                        lambdaCaps.push_back(CapturedFieldInfo{
+                            .name = id.name,
+                            .type = lv->type,
+                            .slotOffset = 0,
+                            .slots = std::max<uint8_t>(1, lv->slots),
+                            .srcReg = lv->reg,
+                            .fromParentCapture = false,
+                            .cloneOnCapture = shouldClone
+                        });
+                    }
                 } else if (auto acit = activeLambdaCaptures_.find(id.name); acit != activeLambdaCaptures_.end()) {
                     seenRegCaps.insert(id.name);
                     lambdaCaps.push_back(CapturedFieldInfo{
                         .name = id.name,
                         .type = acit->second.type,
                         .slotOffset = 0,
-                        .slots = acit->second.slots,
+                        .slots = acit->second.isBoxedCell ? uint8_t{1} : acit->second.slots,
                         .srcReg = acit->second.slotOffset,
-                        .fromParentCapture = true
+                        .fromParentCapture = true,
+                        .cloneOnCapture = false,
+                        .isBoxedCell = acit->second.isBoxedCell,
+                        .cellClassIdx = acit->second.cellClassIdx
                     });
                 } else if (hasThisReg_ && (currentClass_ || outerThisCaptureClass_)) {
                     const sema::TypeID ownerTid = currentClass_ ? currentClass_->typeId : outerThisCaptureClass_->typeId;
@@ -4123,7 +4216,9 @@ uint8_t Compiler::compileLambdaExpr(const frontend::LambdaExpr& expr, uint8_t ds
     for (auto& cap : lambdaCaps) {
         cap.slotOffset = static_cast<uint8_t>(meta.totalSlots);
         meta.totalSlots = static_cast<uint16_t>(meta.totalSlots + cap.slots);
-        if (cap.type == sema::kStringType) {
+        if (cap.isBoxedCell) {
+            meta.refFieldOffsets.push_back(cap.slotOffset);
+        } else if (cap.type == sema::kStringType) {
             meta.stringFieldOffsets.push_back(cap.slotOffset);
         } else if (isHeapRefType(cap.type)) {
             meta.refFieldOffsets.push_back(cap.slotOffset);
@@ -4131,7 +4226,9 @@ uint8_t Compiler::compileLambdaExpr(const frontend::LambdaExpr& expr, uint8_t ds
         newCapMap.emplace(cap.name, LambdaCaptureSlot{
             .slotOffset = cap.slotOffset,
             .slots = cap.slots,
-            .type = cap.type
+            .type = cap.type,
+            .isBoxedCell = cap.isBoxedCell,
+            .cellClassIdx = cap.cellClassIdx
         });
     }
     module_.classes.push_back(std::move(meta));
@@ -4275,6 +4372,15 @@ uint8_t Compiler::compileLambdaExpr(const frontend::LambdaExpr& expr, uint8_t ds
     for (const auto& cap : lambdaCaps) {
         const uint8_t saved = regTop_;
         uint8_t srcReg = cap.srcReg;
+        if (cap.isBoxedCell) {
+            if (cap.fromParentCapture) {
+                srcReg = allocRegs(1);
+                emit(encodeABC(OpCode::GetField, srcReg, 0, cap.srcReg), span.line);
+            }
+            emit(encodeABC(OpCode::SetField, dst, srcReg, cap.slotOffset), span.line);
+            regTop_ = saved;
+            continue;
+        }
         if (cap.fromParentCapture) {
             srcReg = allocRegs(cap.slots);
             if (cap.type == sema::kStringType) {
@@ -4659,6 +4765,12 @@ uint8_t Compiler::compileExpr(const frontend::Expr& expr,
                 emitLoadGlobal(dst, var->globalSlot, var->slots, expr.span.line);
                 return dst;
             }
+            if (var->isBoxedCell) {
+                const uint8_t w = std::max<uint8_t>(1, var->slots);
+                const uint8_t dst = targetReg.value_or(allocRegs(w));
+                emitCellLoad(dst, var->reg, var->type, expr.span);
+                return dst;
+            }
             if (var->lazyMethodSig) {
                 const uint8_t dst = targetReg.value_or(allocRegs(std::max<uint8_t>(1, slotWidth(t))));
                 return compileZeroArgCall(*var->lazyMethodSig, var->reg, dst, expr.span, true, &expr);
@@ -4678,6 +4790,16 @@ uint8_t Compiler::compileExpr(const frontend::Expr& expr,
             return var->reg;
         }
         if (auto acit = activeLambdaCaptures_.find(ident->name); acit != activeLambdaCaptures_.end()) {
+            if (acit->second.isBoxedCell) {
+                const uint8_t w = std::max<uint8_t>(1, slotWidth(acit->second.type));
+                const uint8_t dst = targetReg.value_or(allocRegs(w));
+                const uint8_t saved = regTop_;
+                const uint8_t cellTmp = allocRegs(1);
+                emit(encodeABC(OpCode::GetField, cellTmp, 0, acit->second.slotOffset), expr.span.line);
+                emitCellLoad(dst, cellTmp, acit->second.type, expr.span);
+                regTop_ = saved;
+                return dst;
+            }
             const uint8_t dst = targetReg.value_or(allocRegs(std::max<uint8_t>(1, acit->second.slots)));
             if (acit->second.type == sema::kStringType) {
                 emit(encodeABC(OpCode::GetFieldStr, dst, 0, acit->second.slotOffset), expr.span.line);
@@ -5294,10 +5416,32 @@ uint8_t Compiler::compileUnary(const frontend::UnaryExpr& expr, uint8_t dst, cor
                     regTop_ = savedTop;
                     return dst;
                 }
+                if (var->isBoxedCell) {
+                    const uint8_t cur = allocRegs(1);
+                    emitCellLoad(cur, var->reg, var->type, span);
+                    if (expr.isPostfix) emit(encodeABC(OpCode::Mov, dst, cur), span.line);
+                    emit(encodeABC(op, cur, cur, oneReg), span.line);
+                    emitCellStore(var->reg, var->type, cur, span);
+                    if (!expr.isPostfix) emit(encodeABC(OpCode::Mov, dst, cur), span.line);
+                    regTop_ = savedTop;
+                    return dst;
+                }
                 const uint8_t vreg = var->reg;
                 if (expr.isPostfix) emit(encodeABC(OpCode::Mov, dst, vreg), span.line);
                 emit(encodeABC(op, vreg, vreg, oneReg), span.line);
                 if (!expr.isPostfix) emit(encodeABC(OpCode::Mov, dst, vreg), span.line);
+                regTop_ = savedTop;
+                return dst;
+            }
+            if (auto acit = activeLambdaCaptures_.find(ident->name); acit != activeLambdaCaptures_.end() && acit->second.isBoxedCell) {
+                const uint8_t cellTmp = allocRegs(1);
+                const uint8_t cur = allocRegs(1);
+                emit(encodeABC(OpCode::GetField, cellTmp, 0, acit->second.slotOffset), span.line);
+                emitCellLoad(cur, cellTmp, acit->second.type, span);
+                if (expr.isPostfix) emit(encodeABC(OpCode::Mov, dst, cur), span.line);
+                emit(encodeABC(op, cur, cur, oneReg), span.line);
+                emitCellStore(cellTmp, acit->second.type, cur, span);
+                if (!expr.isPostfix) emit(encodeABC(OpCode::Mov, dst, cur), span.line);
                 regTop_ = savedTop;
                 return dst;
             }
@@ -5413,6 +5557,17 @@ uint8_t Compiler::compileBinary(const frontend::Expr& exprNode,
 
         if (LocalVar* existing = findLocal(ident->name)) {
             const LocalVar varCopy = *existing;
+            if (varCopy.isBoxedCell) {
+                const uint8_t savedTop = regTop_;
+                const uint8_t w = std::max<uint8_t>(1, slotWidth(varCopy.type));
+                const uint8_t tmp = allocRegs(w);
+                const uint8_t r = compileExpr(*expr.right, tmp, varCopy.type, false);
+                emitCellStore(varCopy.reg, varCopy.type, r, span);
+                if (dst != r) emit(encodeABC(OpCode::MovN, dst, r, w), span.line);
+                if (varCopy.type == sema::kStringType && r >= savedTop) emit(encodeABC(OpCode::StrFree, r), span.line);
+                regTop_ = savedTop;
+                return dst;
+            }
             if (varCopy.isGlobalStatic) {
                 const uint8_t savedTop = regTop_;
                 const uint8_t r = compileExpr(*expr.right, std::nullopt, varCopy.type, false);
@@ -5487,6 +5642,20 @@ uint8_t Compiler::compileBinary(const frontend::Expr& exprNode,
             }
             regTop_ = savedTop;
             return varCopy.reg;
+        }
+
+        if (auto acit = activeLambdaCaptures_.find(ident->name); acit != activeLambdaCaptures_.end() && acit->second.isBoxedCell) {
+            const uint8_t savedTop = regTop_;
+            const uint8_t w = std::max<uint8_t>(1, slotWidth(acit->second.type));
+            const uint8_t cellTmp = allocRegs(1);
+            emit(encodeABC(OpCode::GetField, cellTmp, 0, acit->second.slotOffset), span.line);
+            const uint8_t tmp = allocRegs(w);
+            const uint8_t r = compileExpr(*expr.right, tmp, acit->second.type, false);
+            emitCellStore(cellTmp, acit->second.type, r, span);
+            if (dst != r) emit(encodeABC(OpCode::MovN, dst, r, w), span.line);
+            if (acit->second.type == sema::kStringType && r >= savedTop) emit(encodeABC(OpCode::StrFree, r), span.line);
+            regTop_ = savedTop;
+            return dst;
         }
 
         if (currentClass_) {
@@ -5717,6 +5886,42 @@ uint8_t Compiler::compileBinary(const frontend::Expr& exprNode,
         const auto* ident = std::get_if<frontend::IdentExpr>(&expr.left->node);
         const LocalVar* foundVar = ident ? findLocal(ident->name) : nullptr;
 
+        if (!foundVar && ident) {
+            if (auto acit = activeLambdaCaptures_.find(ident->name); acit != activeLambdaCaptures_.end() && acit->second.isBoxedCell) {
+                const uint8_t savedTop = regTop_;
+                const uint8_t cellTmp = allocRegs(1);
+                emit(encodeABC(OpCode::GetField, cellTmp, 0, acit->second.slotOffset), span.line);
+                if (expr.op == TokenKind::PlusEq && acit->second.type == sema::kStringType) {
+                    const uint8_t curStr = allocRegs(kStringSlots);
+                    emitCellLoad(curStr, cellTmp, acit->second.type, span);
+                    const sema::TypeID rType = exprType(*expr.right);
+                    const uint8_t rReg = compileExpr(*expr.right);
+                    uint8_t rStr = rReg;
+                    bool rStrTemp = (rReg >= savedTop && rType == sema::kStringType);
+                    if (rType != sema::kStringType) {
+                        rStr = allocRegs(kStringSlots);
+                        emitToString(rStr, rReg, rType, span.line);
+                        rStrTemp = true;
+                    }
+                    const uint8_t tmp = allocRegs(kStringSlots);
+                    emit(encodeABC(OpCode::StrConcat, tmp, curStr, rStr), span.line);
+                    emitCellStore(cellTmp, acit->second.type, tmp, span);
+                    emit(encodeABC(OpCode::StrFree, curStr), span.line);
+                    emit(encodeABC(OpCode::StrFree, tmp), span.line);
+                    if (rStrTemp) emit(encodeABC(OpCode::StrFree, rStr), span.line);
+                    regTop_ = savedTop;
+                    return dst;
+                }
+                const uint8_t cur = allocRegs(1);
+                emitCellLoad(cur, cellTmp, acit->second.type, span);
+                const uint8_t rReg = compileExpr(*expr.right, std::nullopt, acit->second.type);
+                emit(encodeABC(compoundOp(sema_->types.isFloat(acit->second.type)), cur, cur, rReg), span.line);
+                emitCellStore(cellTmp, acit->second.type, cur, span);
+                if (dst != cur) emit(encodeABC(OpCode::Mov, dst, cur), span.line);
+                regTop_ = savedTop;
+                return dst;
+            }
+        }
         if (!foundVar && ident && hasThisReg_ && currentClass_) {
             if (const FieldLayout* fl = findFieldLayout(currentClass_->typeId, ident->name)) {
                 const uint8_t savedTop = regTop_;
@@ -5737,6 +5942,37 @@ uint8_t Compiler::compileBinary(const frontend::Expr& exprNode,
         const LocalVar var = *foundVar;
 
         const uint8_t savedTop = regTop_;
+        if (var.isBoxedCell) {
+            if (expr.op == TokenKind::PlusEq && var.type == sema::kStringType) {
+                const uint8_t curStr = allocRegs(kStringSlots);
+                emitCellLoad(curStr, var.reg, var.type, span);
+                const sema::TypeID rType = exprType(*expr.right);
+                const uint8_t rReg = compileExpr(*expr.right);
+                uint8_t rStr = rReg;
+                bool rStrTemp = (rReg >= savedTop && rType == sema::kStringType);
+                if (rType != sema::kStringType) {
+                    rStr = allocRegs(kStringSlots);
+                    emitToString(rStr, rReg, rType, span.line);
+                    rStrTemp = true;
+                }
+                const uint8_t tmp = allocRegs(kStringSlots);
+                emit(encodeABC(OpCode::StrConcat, tmp, curStr, rStr), span.line);
+                emitCellStore(var.reg, var.type, tmp, span);
+                emit(encodeABC(OpCode::StrFree, curStr), span.line);
+                emit(encodeABC(OpCode::StrFree, tmp), span.line);
+                if (rStrTemp) emit(encodeABC(OpCode::StrFree, rStr), span.line);
+                regTop_ = savedTop;
+                return dst;
+            }
+            const uint8_t cur = allocRegs(1);
+            emitCellLoad(cur, var.reg, var.type, span);
+            const uint8_t rReg = compileExpr(*expr.right, std::nullopt, var.type);
+            emit(encodeABC(compoundOp(sema_->types.isFloat(var.type)), cur, cur, rReg), span.line);
+            emitCellStore(var.reg, var.type, cur, span);
+            if (dst != cur) emit(encodeABC(OpCode::Mov, dst, cur), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
         if (expr.op == TokenKind::PlusEq && var.type == sema::kStringType) {
             const sema::TypeID rType = exprType(*expr.right);
             const uint8_t rReg = compileExpr(*expr.right);
@@ -9239,6 +9475,7 @@ void Compiler::pushScope() {
 }
 
 void Compiler::emitLocalCleanup(const LocalVar& v, uint32_t line, bool isInnerScope) {
+    if (v.isBoxedCell) return;
     const auto& info = sema_->types.get(v.type);
     if (v.type == sema::kStringType) {
         emit(encodeABC(OpCode::StrFree, v.reg), line);

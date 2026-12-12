@@ -576,16 +576,36 @@ static void extractPropsFromPrograms(const std::vector<const frontend::Program*>
                 if (!m.isProp || !m.body) continue;
                 const auto* blk = std::get_if<frontend::BlockStmt>(&m.body->node);
                 if (!blk) continue;
-                auto applyAssign = [&](const frontend::Expr& rhs) {
-                    if (m.name == "disableGC") {
-                        if (const auto* lit = std::get_if<frontend::LiteralExpr>(&rhs.node)) {
-                            props.disableGC = (lit->kind == frontend::TokenKind::KwTrue);
+                auto parseIntVal = [](const frontend::Expr& expr, int32_t& out) -> bool {
+                    if (const auto* lit = std::get_if<frontend::LiteralExpr>(&expr.node);
+                        lit && lit->kind == frontend::TokenKind::IntLiteral) {
+                        std::from_chars(lit->value.data(), lit->value.data() + lit->value.size(), out);
+                        return true;
+                    }
+                    if (const auto* un = std::get_if<frontend::UnaryExpr>(&expr.node);
+                        un && un->op == frontend::TokenKind::Minus) {
+                        if (const auto* lit2 = std::get_if<frontend::LiteralExpr>(&un->operand->node);
+                            lit2 && lit2->kind == frontend::TokenKind::IntLiteral) {
+                            std::from_chars(lit2->value.data(), lit2->value.data() + lit2->value.size(), out);
+                            out = -out;
+                            return true;
                         }
-                    } else if (m.name == "checkInfiniteLoops") {
+                    }
+                    return false;
+                };
+                auto extractWord = [&](const frontend::Expr& expr) -> std::string {
+                    if (const auto* id = std::get_if<frontend::IdentExpr>(&expr.node)) return std::string(id->name);
+                    if (const auto* mem = std::get_if<frontend::MemberExpr>(&expr.node)) return std::string(mem->member);
+                    if (const auto* lit = std::get_if<frontend::LiteralExpr>(&expr.node);
+                        lit && lit->kind == frontend::TokenKind::StringLiteral) return unquote(lit->value);
+                    return {};
+                };
+                auto applyAssign = [&](const frontend::Expr& rhs) {
+                    if (m.name == "checkInfiniteLoops") {
                         if (const auto* lit = std::get_if<frontend::LiteralExpr>(&rhs.node)) {
                             props.checkInfiniteLoops = (lit->kind == frontend::TokenKind::KwTrue);
                         }
-                    } else if (m.name == "strictWarnings") {
+                    } else if (m.name == "strictWarnings" || m.name == "warningsAsErrors") {
                         if (const auto* lit = std::get_if<frontend::LiteralExpr>(&rhs.node)) {
                             props.strictWarnings = (lit->kind == frontend::TokenKind::KwTrue);
                         }
@@ -593,6 +613,31 @@ static void extractPropsFromPrograms(const std::vector<const frontend::Program*>
                         if (const auto* lit = std::get_if<frontend::LiteralExpr>(&rhs.node)) {
                             props.strictUnknownMarks = (lit->kind == frontend::TokenKind::KwTrue);
                         }
+                    } else if (m.name == "noGcLint") {
+                        if (const auto* lit = std::get_if<frontend::LiteralExpr>(&rhs.node)) {
+                            props.noGcLint = (lit->kind == frontend::TokenKind::KwTrue);
+                        }
+                    } else if (m.name == "name") {
+                        if (const auto* lit = std::get_if<frontend::LiteralExpr>(&rhs.node);
+                            lit && lit->kind == frontend::TokenKind::StringLiteral) {
+                            props.name = unquote(lit->value);
+                        }
+                    } else if (m.name == "version") {
+                        if (const auto* lit = std::get_if<frontend::LiteralExpr>(&rhs.node);
+                            lit && lit->kind == frontend::TokenKind::StringLiteral) {
+                            props.version = unquote(lit->value);
+                        }
+                    } else if (m.name == "kinetVersion") {
+                        if (const auto* lit = std::get_if<frontend::LiteralExpr>(&rhs.node);
+                            lit && lit->kind == frontend::TokenKind::StringLiteral) {
+                            props.kinetVersion = unquote(lit->value);
+                        }
+                    } else if (m.name == "kind") {
+                        std::string kName = extractWord(rhs);
+                        for (char& c : kName) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                        if (kName == "library" || kName == "lib") props.kind = core::ProjectKind::Library;
+                        else if (kName == "plugin") props.kind = core::ProjectKind::Plugin;
+                        else if (kName == "app" || kName == "application") props.kind = core::ProjectKind::App;
                     } else if (m.name == "entry") {
                         if (const auto* lit = std::get_if<frontend::LiteralExpr>(&rhs.node);
                             lit && lit->kind == frontend::TokenKind::StringLiteral) {
@@ -609,33 +654,24 @@ static void extractPropsFromPrograms(const std::vector<const frontend::Program*>
                         appendStrOrArr(rhs, props.plugins);
                     } else if (m.name == "repositories") {
                         appendStrOrArr(rhs, props.repositories);
+                    } else if (m.name == "resources") {
+                        appendStrOrArr(rhs, props.resources);
+                    } else if (m.name == "nativeLibs") {
+                        appendStrOrArr(rhs, props.nativeLibs);
                     } else if (m.name == "targetMode") {
-                        std::string modeName;
-                        if (const auto* id = std::get_if<frontend::IdentExpr>(&rhs.node)) {
-                            modeName = std::string(id->name);
-                        } else if (const auto* mem = std::get_if<frontend::MemberExpr>(&rhs.node)) {
-                            modeName = std::string(mem->member);
-                        } else if (const auto* lit = std::get_if<frontend::LiteralExpr>(&rhs.node);
-                                   lit && lit->kind == frontend::TokenKind::StringLiteral) {
-                            modeName = unquote(lit->value);
-                        }
+                        const std::string modeName = extractWord(rhs);
                         if (modeName == "JIT" || modeName == "jit") props.targetMode = core::TargetMode::JIT;
                         else if (modeName == "AOT" || modeName == "aot") props.targetMode = core::TargetMode::AOT;
                         else if (modeName == "VM" || modeName == "vm") props.targetMode = core::TargetMode::VM;
                     } else if (m.name == "maxStructuresPerFile") {
                         int32_t val = -1;
-                        if (const auto* lit = std::get_if<frontend::LiteralExpr>(&rhs.node);
-                            lit && lit->kind == frontend::TokenKind::IntLiteral) {
-                            std::from_chars(lit->value.data(), lit->value.data() + lit->value.size(), val);
-                            props.maxStructuresPerFile = val;
-                        } else if (const auto* un = std::get_if<frontend::UnaryExpr>(&rhs.node);
-                                   un && un->op == frontend::TokenKind::Minus) {
-                            if (const auto* lit2 = std::get_if<frontend::LiteralExpr>(&un->operand->node);
-                                lit2 && lit2->kind == frontend::TokenKind::IntLiteral) {
-                                std::from_chars(lit2->value.data(), lit2->value.data() + lit2->value.size(), val);
-                                props.maxStructuresPerFile = -val;
-                            }
-                        }
+                        if (parseIntVal(rhs, val)) props.maxStructuresPerFile = val;
+                    } else if (m.name == "optLevel") {
+                        int32_t val = 2;
+                        if (parseIntVal(rhs, val)) props.optLevel = std::clamp(val, 0, 3);
+                    } else if (m.name == "gcThreshold") {
+                        int32_t val = 64;
+                        if (parseIntVal(rhs, val)) props.gcThreshold = std::max(16, val);
                     }
                 };
                 for (const auto& st : blk->statements) {
@@ -651,10 +687,13 @@ static void extractPropsFromPrograms(const std::vector<const frontend::Program*>
                     const auto* es = std::get_if<frontend::ExprStmt>(&st->node);
                     if (!es) continue;
                     if (const auto* call = std::get_if<frontend::CallExpr>(&es->expr->node);
-                        call && (m.name == "depends" || m.name == "plugins" || m.name == "repositories")) {
-                        auto& dst = (m.name == "depends")
-                            ? props.depends
-                            : (m.name == "plugins" ? props.plugins : props.repositories);
+                        call && (m.name == "depends" || m.name == "plugins" || m.name == "repositories" ||
+                                 m.name == "resources" || m.name == "nativeLibs")) {
+                        auto& dst = (m.name == "depends") ? props.depends
+                                  : (m.name == "plugins") ? props.plugins
+                                  : (m.name == "repositories") ? props.repositories
+                                  : (m.name == "resources") ? props.resources
+                                  : props.nativeLibs;
                         for (const auto& a : call->args) {
                             if (a.value) appendStrOrArr(*a.value, dst);
                         }
@@ -678,7 +717,6 @@ core::ProjectProps TypeChecker::parseProps(const std::vector<const frontend::Pro
 
 void TypeChecker::extractProjectProps(const std::vector<const frontend::Program*>& programs) {
     extractPropsFromPrograms(programs, ctx_.props);
-    if (ctx_.props.disableGC) globalNoGc_ = true;
     checkInfiniteLoops_ = ctx_.props.checkInfiniteLoops;
     marks_.setStrictUnknownMarks(ctx_.props.strictUnknownMarks);
     ctx_.applyDynamicMark = [this](const frontend::Mark& m,
@@ -1041,6 +1079,30 @@ void TypeChecker::collectClassMembers(const frontend::ClassDecl& cls,
         sig.isAsync = m.isAsync;
         sig.isExtern = m.isExtern;
         sig.externLib = m.externLib;
+        if (m.isExtern && sig.externLib.empty() && !m.externLibIdent.empty()) {
+            bool resolvedConst = false;
+            if (sym.decl) {
+                for (const auto& f : sym.decl->fields) {
+                    if (f.name == m.externLibIdent && f.isLock && f.initializer) {
+                        if (const auto* lit = std::get_if<frontend::LiteralExpr>(&f.initializer->node);
+                            lit && lit->kind == frontend::TokenKind::StringLiteral) {
+                            std::string_view sv = lit->value;
+                            if (sv.size() >= 2 && sv.front() == '"' && sv.back() == '"') {
+                                sv = sv.substr(1, sv.size() - 2);
+                            }
+                            sig.externLib = std::string(sv);
+                            resolvedConst = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!resolvedConst) {
+                reportError("extern \"C\" library constant '" + std::string(m.externLibIdent) +
+                            "' must be a 'lock' field initialized with a string literal in '" +
+                            std::string(cls.name) + "'", declSpan);
+            }
+        }
         sig.overrideQualifier = m.overrideQualifier;
         if (m.extensionTargetType) {
             sig.extensionTargetTypeId = resolveTypeRef(*m.extensionTargetType);
@@ -1695,7 +1757,7 @@ void TypeChecker::collectDeclarations(const std::vector<const frontend::Program*
                 .isSealed = cls->isSealed,
                 .isLock = cls->isLock,
                 .isAbstract = cls->isContract || cls->isTemplate,
-                .isNoGc = globalNoGc_,
+                .isNoGc = false,
                 .isCheckRequired = false,
                 .isSharedPhase = cls->isSharedPhase,
                 .phases = cls->phases
@@ -2790,9 +2852,9 @@ void TypeChecker::checkVarDecl(const frontend::VarDeclStmt& decl,
                         "' of 'frame' value type '" + ctx_.types.get(varType).name + "'", span);
         }
     }
-    if (currentMethod_ && currentMethod_->isNoGc && color == MemoryColor::Safe) {
-        reportError("Cannot declare 'safe' (GC) variable '" + std::string(decl.name) +
-                    "' inside '*no-gc' method", span);
+    if (ctx_.props.noGcLint && currentMethod_ && currentMethod_->isNoGc && color == MemoryColor::Safe) {
+        reportWarning("Declaring 'safe' (GC) variable '" + std::string(decl.name) +
+                      "' inside '*no-gc' method", span);
     }
 
     if (decl.initializer) {
@@ -2818,7 +2880,8 @@ void TypeChecker::checkVarDecl(const frontend::VarDeclStmt& decl,
         .arenaDepth = arenaDepth_,
         .currentPhaseMask = initPhase,
         .slotIndex = nextSlot_++,
-        .declSpan = span
+        .declSpan = span,
+        .varDecl = &decl
     });
 
     if (localSym && isCheckRequiredType(varType)) {
@@ -3732,6 +3795,18 @@ TypeID TypeChecker::checkIdentExpr(const frontend::Expr& exprNode,
                     break;
                 }
             }
+            if (symScopeIdx < lambdaScopeStack_.back() && sym->varDecl && !sym->isLock && !sym->isLazy) {
+                const TypeInfo& capInfo = ctx_.types.get(sym->type);
+                const bool isSyncOrScoped =
+                    capInfo.kind == TypeKind::Shared ||
+                    capInfo.kind == TypeKind::Channel ||
+                    capInfo.kind == TypeKind::Incoming ||
+                    ((sym->color == MemoryColor::Scoped || sym->color == MemoryColor::Manual) &&
+                     !ctx_.types.isValueType(sym->type));
+                if (!isSyncOrScoped) {
+                    ctx_.capturedBoxedVars.insert(sym->varDecl);
+                }
+            }
             if (symScopeIdx < lambdaScopeStack_.back() &&
                 !ctx_.types.isValueType(sym->type) && !isHandleType(sym->type) &&
                 (sym->color == MemoryColor::Scoped || sym->color == MemoryColor::Manual) &&
@@ -3877,9 +3952,9 @@ TypeID TypeChecker::checkBinaryExpr(const frontend::Expr& exprNode, const fronte
                     reportError("Cannot declare 'safe' (GC) variable '" + std::string(ident->name) +
                                 "' of 'manual class' type '" + ctx_.types.get(varType).name + "'", span);
                 }
-                if (currentMethod_ && currentMethod_->isNoGc && color == MemoryColor::Safe) {
-                    reportError("Cannot declare 'safe' (GC) variable '" + std::string(ident->name) +
-                                "' inside '*no-gc' method", span);
+                if (ctx_.props.noGcLint && currentMethod_ && currentMethod_->isNoGc && color == MemoryColor::Safe) {
+                    reportWarning("Declaring 'safe' (GC) variable '" + std::string(ident->name) +
+                                  "' inside '*no-gc' method", span);
                 }
 
                 if (ctx_.types.get(rhsType).kind == TypeKind::Exceptional &&
@@ -4456,11 +4531,25 @@ TypeID TypeChecker::checkCallExpr(const frontend::CallExpr& expr, core::Span spa
     std::optional<TypeID> cachedMemObjType;
     const MethodSig* hintMethod = nullptr;
     TypeID hintFirstParam = kErrorType;
-    if (const auto* id = std::get_if<frontend::IdentExpr>(&target->node); id && currentClass_) {
-        const auto cands = collectMethodCandidates(currentClass_->typeId, id->name, unifier);
+    auto pickHintMethod = [&](const std::vector<const MethodSig*>& cands) -> const MethodSig* {
         for (const MethodSig* c : cands) {
-            if (c->params.size() == expr.args.size()) { hintMethod = c; break; }
+            if (c->params.size() == expr.args.size()) return c;
         }
+        for (const MethodSig* c : cands) {
+            if (expr.args.size() < c->params.size()) {
+                bool restHaveDefaults = true;
+                for (size_t pi = expr.args.size(); pi < c->params.size(); ++pi) {
+                    const bool hasDef = c->params[pi].defaultValueExpr ||
+                        (c->decl && pi < c->decl->params.size() && c->decl->params[pi].defaultValue);
+                    if (!hasDef) { restHaveDefaults = false; break; }
+                }
+                if (restHaveDefaults) return c;
+            }
+        }
+        return nullptr;
+    };
+    if (const auto* id = std::get_if<frontend::IdentExpr>(&target->node); id && currentClass_) {
+        hintMethod = pickHintMethod(collectMethodCandidates(currentClass_->typeId, id->name, unifier));
     } else if (const auto* mem = std::get_if<frontend::MemberExpr>(&target->node)) {
         const TypeID ot = checkExpr(*mem->object);
         cachedMemObjType = ot;
@@ -4471,10 +4560,7 @@ TypeID TypeChecker::checkCallExpr(const frontend::CallExpr& expr, core::Span spa
             if (actInfo.kind == TypeKind::Channel && mem->member == "send") {
                 hintFirstParam = actInfo.inner;
             } else {
-                const auto cands = collectMethodCandidates(ot, mem->member, unifier);
-                for (const MethodSig* c : cands) {
-                    if (c->params.size() == expr.args.size()) { hintMethod = c; break; }
-                }
+                hintMethod = pickHintMethod(collectMethodCandidates(ot, mem->member, unifier));
             }
         }
     } else if (const auto* nw = std::get_if<frontend::NewExpr>(&target->node)) {
@@ -5577,6 +5663,9 @@ TypeID TypeChecker::checkLambdaExpr(const frontend::LambdaExpr& expr, core::Span
         }
         MethodSig* savedMethod = currentMethod_;
         MethodSig synthSig = *sig;
+        if (!synthSig.isNoGc && ((savedMethod && savedMethod->isNoGc) || (currentClass_ && currentClass_->isNoGc))) {
+            synthSig.isNoGc = true;
+        }
         currentMethod_ = &synthSig;
         if (lm.exprBody) {
             const TypeID rt = checkExpr(*lm.exprBody, sig->returnType);
@@ -6343,9 +6432,12 @@ TypeID TypeChecker::invokeMethodOnReceiver(const frontend::Expr* callSite,
         ctx_.providedBindings[callSite] = std::move(provBindings);
     }
 
-    if (currentMethod_ && currentMethod_->isNoGc && !method->isNoGc) {
-        reportError("Cannot call GC method '" + std::string(method->name) +
-                    "' from '*no-gc' context", span);
+    const ClassSymbol* ownerCls = findClassByType(method->ownerTypeId);
+    const bool isLambdaContractCall = method->isEmbody && ownerCls && ownerCls->decl && ownerCls->decl->isLambdaContract;
+    const bool isCoreValueMethod = (method->name == "equals" || method->name == "hashCode" || method->name == "toString");
+    if (ctx_.props.noGcLint && currentMethod_ && currentMethod_->isNoGc && !method->isNoGc && !isLambdaContractCall && !isCoreValueMethod) {
+        reportWarning("Calling GC method '" + std::string(method->name) +
+                      "' from '*no-gc' context", span);
     }
 
     for (size_t i = 0; i < args.size(); ++i) {
@@ -6360,7 +6452,11 @@ TypeID TypeChecker::invokeMethodOnReceiver(const frontend::Expr* callSite,
         }
         const bool isExplicitCopyArg = std::holds_alternative<frontend::CopyExpr>(args[i].value->node);
         const MemoryColor argColor = isExplicitCopyArg ? (param.mode == ParamMode::Safe ? MemoryColor::Safe : MemoryColor::Scoped) : inferExprColor(*args[i].value, argTypes[i]);
-        if (checkColorCompatible(param.mode, argColor, argTypes[i], args[i].span)) {
+        ParamMode effectiveMode = param.mode;
+        if (isLambdaContractCall && currentMethod_ && currentMethod_->isNoGc && effectiveMode == ParamMode::Safe) {
+            effectiveMode = ParamMode::BorrowLink;
+        }
+        if (checkColorCompatible(effectiveMode, argColor, argTypes[i], args[i].span)) {
             if (param.mode == ParamMode::MoveScoped && argColor == MemoryColor::Scoped) {
                 if (const auto* argIdent = std::get_if<frontend::IdentExpr>(&args[i].value->node)) {
                     if (LocalSymbol* sym = resolveLocal(argIdent->name)) {

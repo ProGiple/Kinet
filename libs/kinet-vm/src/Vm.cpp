@@ -692,6 +692,7 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
     mainCtx_.stackTrace.clear();
     mainCtx_.opCount = 0;
     mainCtx_.thrownExceptionObj = nullptr;
+    if (config.initialGcThreshold > 0) heap_.setInitialGcThreshold(config.initialGcThreshold);
     if (mainCtx_.stack.size() < kStackSlots) mainCtx_.stack.assign(kStackSlots, 0u);
 
     mainCtx_.bootstrapNext = 0;

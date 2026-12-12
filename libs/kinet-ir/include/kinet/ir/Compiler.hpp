@@ -75,6 +75,8 @@ private:
         const sema::MethodSig* lazyMethodSig = nullptr;
         std::optional<LazyExprInfo> lazyExpr{};
         uint32_t initIp = 0;
+        bool isBoxedCell = false;
+        uint16_t cellClassIdx = 0;
     };
 
     struct LazyMethodSlots {
@@ -293,7 +295,13 @@ private:
         uint8_t slotOffset = 0;
         uint8_t slots = 1;
         sema::TypeID type = sema::kErrorType;
+        bool isBoxedCell = false;
+        uint16_t cellClassIdx = 0;
     };
+    std::unordered_map<sema::TypeID, uint16_t> cellClassCache_{};
+    uint16_t getOrCreateCellClass(sema::TypeID valType);
+    void emitCellLoad(uint8_t dst, uint8_t cellReg, sema::TypeID valType, core::Span span);
+    void emitCellStore(uint8_t cellReg, sema::TypeID valType, uint8_t valReg, core::Span span);
     std::unordered_map<std::string_view, LambdaCaptureSlot> activeLambdaCaptures_{};
     std::optional<uint8_t> outerThisCaptureSlot_{};
     const sema::ClassSymbol* outerThisCaptureClass_ = nullptr;

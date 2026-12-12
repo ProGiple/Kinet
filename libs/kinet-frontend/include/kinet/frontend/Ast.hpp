@@ -457,6 +457,7 @@ struct MethodDecl {
     bool isConstructor = false;
     bool isDestructor = false;
     std::string externLib{};
+    std::string_view externLibIdent{};
 
     std::vector<std::string_view> requiredPhases{};
     std::optional<std::string_view> overrideQualifier{};

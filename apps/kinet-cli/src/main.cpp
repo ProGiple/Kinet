@@ -1,6 +1,7 @@
 #include "kinet/backend/JitEngine.hpp"
 #include "kinet/backend/LlvmAotEmitter.hpp"
 #include "kinet/core/Diagnostics.hpp"
+#include "kinet/core/KarArchive.hpp"
 #include "kinet/core/PackageFetcher.hpp"
 #include "kinet/core/ProjectTemplate.hpp"
 #include "kinet/core/StdlibLoader.hpp"
@@ -173,6 +174,41 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
         if (!modOpt) {
             std::cerr << "Failed to load .kbc: " << loadErr << '\n';
             return EXIT_FAILURE;
+        }
+        entryName = resolveEntryPoint(*modOpt, entryName, !programArgs.empty());
+        VirtualMachine vm;
+        VmConfig vmCfg{.debugTrace = debugMode, .traceOut = &std::cout, .stdoutStream = &std::cout, .programArgs = programArgs};
+        const VmResult res = vm.execute(*modOpt, entryName, vmCfg);
+        if (!res.ok) {
+            renderVmError(renderer, res, files[0].filename().string(), {});
+            return EXIT_FAILURE;
+        }
+        return EXIT_SUCCESS;
+    }
+
+    if (command == "run" && files.size() == 1 && files[0].extension() == ".kar") {
+        std::string karErr;
+        const auto archOpt = KarArchive::readFromFile(files[0], &karErr);
+        if (!archOpt) {
+            std::cerr << "Failed to load .kar: " << karErr << '\n';
+            return EXIT_FAILURE;
+        }
+        const KarEntry* kbcEntry = archOpt->findEntry("classes.kbc");
+        if (!kbcEntry) {
+            std::cerr << "No 'classes.kbc' bytecode found inside " << files[0].string() << '\n';
+            return EXIT_FAILURE;
+        }
+        std::string loadErr;
+        const auto modOpt = KbcSerializer::deserialize(kbcEntry->data, &loadErr);
+        if (!modOpt) {
+            std::cerr << "Failed to deserialize classes.kbc from .kar: " << loadErr << '\n';
+            return EXIT_FAILURE;
+        }
+        if (entryName.empty()) {
+            if (const KarEntry* mf = archOpt->findEntry("META-INF/manifest.json")) {
+                std::string mfStr(mf->data.begin(), mf->data.end());
+                entryName = KarArchive::extractManifestString(mfStr, "entry");
+            }
         }
         entryName = resolveEntryPoint(*modOpt, entryName, !programArgs.empty());
         VirtualMachine vm;
@@ -428,7 +464,30 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
                 units.push_back(std::move(dep));
             };
 
-            if (std::filesystem::is_regular_file(p, ec) && p.extension() == ".kn") {
+            auto loadKarPackage = [&](const std::filesystem::path& karPath) {
+                std::string kerr;
+                const auto arch = KarArchive::readFromFile(karPath, &kerr);
+                if (!arch) return false;
+                for (const KarEntry* e : arch->entriesWithPrefix("sources/")) {
+                    if (!e->path.ends_with(".kn")) continue;
+                    std::string src(e->data.begin(), e->data.end());
+                    const uint16_t fileId = static_cast<uint16_t>(units.size());
+                    LoadedUnit dep = loadSource(std::filesystem::path(e->path).filename().string(), std::move(src), fileId);
+                    if (!dep.ok) continue;
+                    dep.program.sourcePath = karPath.string() + "!" + e->path;
+                    totalLexMs += dep.lexMs;
+                    totalParseMs += dep.parseMs;
+                    totalTokens += dep.tokenCount;
+                    totalDecls += dep.program.declarations.size();
+                    unitDirs.push_back(karPath.parent_path());
+                    units.push_back(std::move(dep));
+                }
+                return true;
+            };
+
+            if (std::filesystem::is_regular_file(p, ec) && p.extension() == ".kar") {
+                loadKarPackage(p);
+            } else if (std::filesystem::is_regular_file(p, ec) && p.extension() == ".kn") {
                 tryAddFile(p);
             } else if (std::filesystem::is_directory(p, ec)) {
                 // Check if package has its own props.kn for transitive dependencies.
@@ -824,7 +883,13 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
 
     const auto tVm = Clock::now();
     VirtualMachine vm;
-    VmConfig vmCfg{.debugTrace = debugMode, .traceOut = &std::cout, .stdoutStream = &std::cout, .programArgs = programArgs};
+    VmConfig vmCfg{
+        .debugTrace = debugMode,
+        .traceOut = &std::cout,
+        .stdoutStream = &std::cout,
+        .programArgs = programArgs,
+        .initialGcThreshold = static_cast<size_t>(std::max(16, sema.props.gcThreshold))
+    };
     const VmResult res = vm.execute(compiled.module, entryName, vmCfg);
     const double vmMs = msSince(tVm);
 
@@ -852,6 +917,7 @@ void printCliUsage(std::ostream& out) {
         << "  kn init    [dir] [--force]          Scaffold props.kn, src/main.kn, AGENTS.md, .gitignore\n"
         << "  kn run     <files...> [--vm|--jit|--aot] [--entry C::m] [-q|--quiet] [--update] [--debug] [--disasm]\n"
         << "  kn build   <files...> [--aot|--emit-llvm] [-o|--out path] [--update]\n"
+        << "  kn pack    [props.kn|dir] [-o out.kar] [--install] [--stdlib]\n"
         << "  kn check   <files...> [--diag=compact|normal|learn] [--update] [--no-color]\n"
         << "  kn install [props.kn|dir] [--update|-u] [-q|--quiet]\n"
         << "  kn doc     [symbol_or_module]       Show stdlib API documentation\n"
@@ -1326,23 +1392,247 @@ int main(int argc, char** argv) {
             }
             return EXIT_SUCCESS;
         }
+        if (cmd == "pack") {
+            std::filesystem::path targetPath = ".";
+            std::filesystem::path outPath;
+            bool installToRepo = false;
+            bool packStdlib = false;
+            bool quiet = false;
+            for (int i = 2; i < argc; ++i) {
+                const std::string_view a = argv[i];
+                if ((a == "-o" || a == "--out") && i + 1 < argc) outPath = argv[++i];
+                else if (a == "--install") installToRepo = true;
+                else if (a == "--stdlib") packStdlib = true;
+                else if (a == "-q" || a == "--quiet") quiet = true;
+                else if (a != "--no-color") targetPath = a;
+            }
+            std::error_code ec;
+            auto readBinary = [](const std::filesystem::path& fp) -> std::vector<uint8_t> {
+                std::ifstream in(fp, std::ios::binary | std::ios::ate);
+                if (!in) return {};
+                const auto sz = in.tellg();
+                if (sz <= 0) return {};
+                std::vector<uint8_t> buf(static_cast<size_t>(sz));
+                in.seekg(0);
+                in.read(reinterpret_cast<char*>(buf.data()), sz);
+                return buf;
+            };
+
+            if (packStdlib) {
+                const std::filesystem::path srcStd = (targetPath != "." && std::filesystem::is_directory(targetPath, ec))
+                    ? targetPath
+                    : stdlibDir;
+                if (outPath.empty()) {
+                    outPath = getKinetHomeDir() / "lib" / "kinet-std.kar";
+                }
+                KarArchive arch;
+                const std::string manifest =
+                    std::string("{\n  \"name\": \"kinet-std\",\n  \"version\": \"") + KINET_VERSION +
+                    "\",\n  \"kind\": \"stdlib\"\n}\n";
+                arch.addTextEntry("META-INF/manifest.json", manifest);
+                size_t count = 0;
+                for (auto it = std::filesystem::recursive_directory_iterator(srcStd, ec);
+                     it != std::filesystem::recursive_directory_iterator(); ++it) {
+                    if (it->is_regular_file(ec) && it->path().extension() == ".kn") {
+                        const auto rel = std::filesystem::relative(it->path(), srcStd, ec);
+                        std::string relStr = rel.generic_string();
+                        arch.addEntry("sources/" + relStr, readBinary(it->path()));
+                        ++count;
+                    }
+                }
+                std::string wErr;
+                if (!arch.writeToFile(outPath, &wErr)) {
+                    std::cerr << "kn pack --stdlib error: " << wErr << "\n";
+                    return EXIT_FAILURE;
+                }
+                if (!quiet) {
+                    std::cout << "[kinet] packed stdlib (" << count << " files) -> " << outPath.string() << "\n";
+                }
+                return EXIT_SUCCESS;
+            }
+
+            std::filesystem::path propsFile = std::filesystem::is_directory(targetPath, ec)
+                ? (targetPath / "props.kn")
+                : targetPath;
+            std::filesystem::path projRoot = std::filesystem::is_directory(targetPath, ec)
+                ? targetPath
+                : propsFile.parent_path();
+            if (projRoot.empty()) projRoot = std::filesystem::current_path();
+            projRoot = std::filesystem::weakly_canonical(projRoot, ec);
+
+            ProjectProps pr;
+            DiagnosticRenderer renderer(useColor);
+            if (std::filesystem::exists(propsFile, ec)) {
+                LoadedUnit pu = loadFile(propsFile, 0);
+                if (!pu.ok) {
+                    for (const auto& d : pu.diagnostics) std::cerr << renderer.render(d, pu.source);
+                    return EXIT_FAILURE;
+                }
+                pr = TypeChecker::parseProps({&pu.program});
+            }
+            const std::string pkgName = pr.name.empty() ? projRoot.filename().string() : pr.name;
+            const std::string pkgVer = pr.version.empty() ? "0.1.0" : pr.version;
+            if (outPath.empty()) {
+                outPath = projRoot / "build" / (pkgName + "-" + pkgVer + ".kar");
+            }
+
+            std::vector<LoadedUnit> coreUnits;
+            std::vector<const Program*> coreProgs;
+            if (!loadAllStdlib(stdlibDir, renderer, coreUnits, coreProgs)) return EXIT_FAILURE;
+
+            std::vector<LoadedUnit> projUnits;
+            std::vector<std::filesystem::path> projFiles;
+            auto isIgnoredDir = [](const std::filesystem::path& p) {
+                const std::string fn = p.filename().string();
+                return fn == ".git" || fn == "build" || fn == ".kinet" || fn.starts_with("cmake-build-");
+            };
+            for (auto it = std::filesystem::recursive_directory_iterator(projRoot, ec);
+                 it != std::filesystem::recursive_directory_iterator(); ++it) {
+                if (it->is_directory(ec) && isIgnoredDir(it->path())) {
+                    it.disable_recursion_pending();
+                    continue;
+                }
+                if (it->is_regular_file(ec) && it->path().extension() == ".kn" && it->path().filename() != "props.kn") {
+                    projFiles.push_back(it->path());
+                }
+            }
+            std::sort(projFiles.begin(), projFiles.end());
+
+            KarArchive arch;
+            for (const auto& pf : projFiles) {
+                const auto rel = std::filesystem::relative(pf, projRoot, ec);
+                arch.addEntry("sources/" + rel.generic_string(), readBinary(pf));
+                LoadedUnit u = loadFile(pf, static_cast<uint16_t>(projUnits.size()));
+                if (!u.ok) {
+                    for (const auto& d : u.diagnostics) std::cerr << renderer.render(d, u.source);
+                    return EXIT_FAILURE;
+                }
+                projUnits.push_back(std::move(u));
+            }
+            for (const auto& r : pr.resources) {
+                std::filesystem::path rp = std::filesystem::path(r);
+                if (rp.is_relative()) rp = projRoot / rp;
+                if (std::filesystem::is_regular_file(rp, ec)) {
+                    arch.addEntry("resources/" + std::filesystem::relative(rp, projRoot, ec).generic_string(), readBinary(rp));
+                } else if (std::filesystem::is_directory(rp, ec)) {
+                    for (auto it = std::filesystem::recursive_directory_iterator(rp, ec);
+                         it != std::filesystem::recursive_directory_iterator(); ++it) {
+                        if (it->is_regular_file(ec)) {
+                            arch.addEntry("resources/" + std::filesystem::relative(it->path(), projRoot, ec).generic_string(), readBinary(it->path()));
+                        }
+                    }
+                }
+            }
+            for (const auto& nl : pr.nativeLibs) {
+                std::filesystem::path np(nl);
+                if (np.is_relative()) np = projRoot / np;
+                if (std::filesystem::is_regular_file(np, ec)) {
+#ifdef _WIN32
+                    const std::string plat = "windows-x86_64";
+#elif defined(__APPLE__)
+                    const std::string plat = "macos-arm64";
+#else
+                    const std::string plat = "linux-x86_64";
+#endif
+                    arch.addEntry("native/" + plat + "/" + np.filename().string(), readBinary(np));
+                }
+            }
+
+            std::vector<const Program*> allProgs = coreProgs;
+            for (const auto& u : projUnits) allProgs.push_back(&u.program);
+            TypeChecker tc;
+            attachNativeMarkProcessors(tc);
+            const SemaContext sema = tc.analyze(allProgs);
+            if (sema.hasErrors()) {
+                for (const auto& d : sema.diagnostics) {
+                    if (!d.isWarning) {
+                        const std::string fname = d.span.fileId < projUnits.size() ? projUnits[d.span.fileId].filename : "";
+                        const std::string_view src = d.span.fileId < projUnits.size() ? std::string_view(projUnits[d.span.fileId].source) : std::string_view{};
+                        std::cerr << renderer.render(Diagnostic{
+                            .severity = DiagSeverity::Error,
+                            .code = "E2001",
+                            .message = d.message,
+                            .filename = fname,
+                            .span = d.span
+                        }, src);
+                    }
+                }
+                return EXIT_FAILURE;
+            }
+            Compiler comp;
+            const CompileResult cres = comp.compile(allProgs, sema);
+            if (!cres.ok()) {
+                for (const auto& e : cres.errors) std::cerr << "Compile error: " << e.message << "\n";
+                return EXIT_FAILURE;
+            }
+            std::string resolvedEntry = pr.entry;
+            if (resolvedEntry.empty()) resolvedEntry = resolveEntryPoint(cres.module, "", false);
+            arch.addEntry("classes.kbc", KbcSerializer::serialize(cres.module));
+
+            const std::string kindStr = (pr.kind == ProjectKind::Library) ? "library"
+                                      : (pr.kind == ProjectKind::Plugin) ? "plugin" : "app";
+            std::string manifest = "{\n"
+                "  \"name\": \"" + KarArchive::jsonEscape(pkgName) + "\",\n"
+                "  \"version\": \"" + KarArchive::jsonEscape(pkgVer) + "\",\n"
+                "  \"kind\": \"" + kindStr + "\",\n"
+                "  \"entry\": \"" + KarArchive::jsonEscape(resolvedEntry) + "\",\n"
+                "  \"kinetVersion\": \"" + KarArchive::jsonEscape(pr.kinetVersion.empty() ? KINET_VERSION : pr.kinetVersion) + "\"\n"
+                "}\n";
+            arch.addTextEntry("META-INF/manifest.json", manifest);
+
+            std::string wErr;
+            if (!arch.writeToFile(outPath, &wErr)) {
+                std::cerr << "kn pack error: " << wErr << "\n";
+                return EXIT_FAILURE;
+            }
+            if (!quiet) {
+                std::cout << "[kinet] packed " << pkgName << "@" << pkgVer << " (" << kindStr << ") -> " << outPath.string() << "\n";
+            }
+            if (installToRepo) {
+                const std::filesystem::path repoDest = getLocalRepoDir() / pkgName / pkgVer / (pkgName + "-" + pkgVer + ".kar");
+                if (!arch.writeToFile(repoDest, &wErr)) {
+                    std::cerr << "kn pack --install error: " << wErr << "\n";
+                    return EXIT_FAILURE;
+                }
+                if (!quiet) {
+                    std::cout << "[kinet] installed -> " << repoDest.string() << "\n";
+                }
+            }
+            return EXIT_SUCCESS;
+        }
         if (cmd == "run" || cmd == "check" || cmd == "build") {
             DiagnosticRenderer renderer(useColor);
             std::vector<LoadedUnit> coreUnits;
             std::vector<const Program*> coreProgs;
-            if (!loadAllStdlib(stdlibDir, renderer, coreUnits, coreProgs)) {
-                return EXIT_FAILURE;
+            const bool explicitStdDir = (std::getenv("KINET_STDLIB_DIR") != nullptr);
+            const std::filesystem::path stdKar = explicitStdDir ? std::filesystem::path{} : resolveStdlibKar(argv[0]);
+            if (!stdKar.empty() && loadAllStdlibFromKar(stdKar, renderer, coreUnits, coreProgs)) {
+                // Loaded immutable stdlib from kinet-std.kar
+            } else {
+                coreUnits.clear();
+                coreProgs.clear();
+                if (!loadAllStdlib(stdlibDir, renderer, coreUnits, coreProgs)) {
+                    return EXIT_FAILURE;
+                }
             }
             std::vector<std::string> rest;
             for (int i = 2; i < argc; ++i) rest.emplace_back(argv[i]);
             return runCliCommand(coreUnits, stdlibDir, cmd, rest);
         }
-        if (cmd.ends_with(".kn") || cmd.ends_with(".kbc")) {
+        if (cmd.ends_with(".kn") || cmd.ends_with(".kbc") || cmd.ends_with(".kar")) {
             DiagnosticRenderer renderer(useColor);
             std::vector<LoadedUnit> coreUnits;
             std::vector<const Program*> coreProgs;
-            if (!loadAllStdlib(stdlibDir, renderer, coreUnits, coreProgs)) {
-                return EXIT_FAILURE;
+            const bool explicitStdDir = (std::getenv("KINET_STDLIB_DIR") != nullptr);
+            const std::filesystem::path stdKar = explicitStdDir ? std::filesystem::path{} : resolveStdlibKar(argv[0]);
+            if (!stdKar.empty() && loadAllStdlibFromKar(stdKar, renderer, coreUnits, coreProgs)) {
+                // Loaded immutable stdlib from kinet-std.kar
+            } else {
+                coreUnits.clear();
+                coreProgs.clear();
+                if (!loadAllStdlib(stdlibDir, renderer, coreUnits, coreProgs)) {
+                    return EXIT_FAILURE;
+                }
             }
             std::vector<std::string> rest;
             for (int i = 1; i < argc; ++i) rest.emplace_back(argv[i]);

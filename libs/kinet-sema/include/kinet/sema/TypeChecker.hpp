@@ -21,8 +21,8 @@ public:
                                                const SemaContext&,
                                                MarkRegistry&)>;
 
-    explicit TypeChecker(bool globalNoGc = false, bool checkInfiniteLoops = true) noexcept
-        : globalNoGc_(globalNoGc), checkInfiniteLoops_(checkInfiniteLoops) {}
+    explicit TypeChecker(bool checkInfiniteLoops = true) noexcept
+        : checkInfiniteLoops_(checkInfiniteLoops) {}
 
     void setProcessorBinder(ProcessorBinder binder) noexcept { processorBinder_ = std::move(binder); }
 
@@ -233,7 +233,6 @@ private:
                      std::string secondaryLabel = {});
     void reportWarning(std::string message, core::Span span);
 
-    bool globalNoGc_ = false;
     bool checkInfiniteLoops_ = true;
     ProcessorBinder processorBinder_{};
     MarkRegistry marks_{};
