@@ -1,0 +1,137 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build libssl-dev libsodium-dev libcrypt-dev
+
+      - name: Configure & Build
+        run: |
+          cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-release --target kn -j
+
+      - name: Package tarball
+        run: |
+          TAG="${GITHUB_REF_NAME:-v1.6.0}"
+          PKG="kinet-${TAG}-linux-x64"
+          mkdir -p "dist/${PKG}/bin"
+          cp build-release/kn "dist/${PKG}/bin/kn"
+          cp -r stdlib "dist/${PKG}/stdlib"
+          cp LICENSE README.md "dist/${PKG}/"
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          (cd dist && sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x64
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: brew install cmake ninja openssl libsodium
+
+      - name: Configure & Build
+        run: |
+          OPENSSL_ROOT="$(brew --prefix openssl)"
+          cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DOPENSSL_ROOT_DIR="${OPENSSL_ROOT}"
+          cmake --build build-release --target kn -j
+
+      - name: Package tarball
+        run: |
+          TAG="${GITHUB_REF_NAME:-v1.6.0}"
+          PKG="kinet-${TAG}-macos-arm64"
+          mkdir -p "dist/${PKG}/bin"
+          cp build-release/kn "dist/${PKG}/bin/kn"
+          cp -r stdlib "dist/${PKG}/stdlib"
+          cp LICENSE README.md "dist/${PKG}/"
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          (cd dist && shasum -a 256 "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Inno Setup
+        run: choco install innosetup -y --no-progress
+
+      - name: Configure & Build
+        shell: pwsh
+        run: |
+          cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-release --config Release --target kn
+
+      - name: Package portable ZIP & .exe installer
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "v1.6.0" }
+          $ver = $tag.TrimStart('v')
+          $pkg = "kinet-$tag-windows-x64"
+          New-Item -ItemType Directory -Force -Path "dist/$pkg/bin" | Out-Null
+          $knExe = if (Test-Path "build-release/Release/kn.exe") { "build-release/Release/kn.exe" } else { "build-release/kn.exe" }
+          Copy-Item $knExe "dist/$pkg/bin/kn.exe"
+          Copy-Item -Recurse stdlib "dist/$pkg/stdlib"
+          Copy-Item LICENSE, README.md "dist/$pkg/"
+          Compress-Archive -Path "dist/$pkg/*" -DestinationPath "dist/$pkg.zip" -Force
+
+          # Build Windows .exe setup installer via Inno Setup
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" `
+            "/DMyAppVersion=$ver" `
+            "/DSourceDir=$(Resolve-Path "dist/$pkg")" `
+            "/DOutputDir=$(Resolve-Path "dist")" `
+            "/DOutputBaseName=$pkg-setup" `
+            packaging/windows/kinet.iss
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: |
+            dist/*.zip
+            dist/*-setup.exe
+
+  publish-release:
+    needs: [ build-linux, build-macos, build-windows ]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/*/*.tar.gz
+            artifacts/*/*.sha256
+            artifacts/*/*.zip
+            artifacts/*/*-setup.exe
+          generate_release_notes: true

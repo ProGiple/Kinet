@@ -1,0 +1,31 @@
+# Maintainer: progiple <progiple@users.noreply.github.com>
+pkgname=kinet
+pkgver=1.6.0
+pkgrel=1
+pkgdesc="Modern statically typed programming language with flow calls, tri-color memory, packed frames, and VM/JIT/AOT backends"
+arch=('x86_64')
+url="https://github.com/progiple/Kinet"
+license=('MIT')
+depends=('openssl' 'libsodium' 'libxcrypt')
+makedepends=('cmake' 'ninja' 'gcc')
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cmake -S "Kinet-${pkgver}" -B build -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/usr
+  cmake --build build --target kn -j
+}
+
+check() {
+  cmake --build build --target kn_tests -j
+  ./build/kn_tests
+}
+
+package() {
+  install -Dm755 build/kn "${pkgdir}/usr/bin/kn"
+  install -d "${pkgdir}/usr/share/kinet/stdlib"
+  cp -r "Kinet-${pkgver}/stdlib/"* "${pkgdir}/usr/share/kinet/stdlib/"
+  install -Dm644 "Kinet-${pkgver}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}
