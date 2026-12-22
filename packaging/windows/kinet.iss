@@ -27,7 +27,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
 
 [Files]
-Source: "{#SourceDir}\bin\kn.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
+Source: "{#SourceDir}\bin\*"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "{#SourceDir}\stdlib\*"; DestDir: "{app}\stdlib"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#SourceDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion

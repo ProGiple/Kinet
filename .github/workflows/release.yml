@@ -78,17 +78,33 @@ jobs:
 
   build-windows:
     runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
     steps:
       - uses: actions/checkout@v4
 
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-openssl
+            mingw-w64-x86_64-libsodium
+
       - name: Install Inno Setup
+        shell: pwsh
         run: choco install innosetup -y --no-progress
 
       - name: Configure & Build
-        shell: pwsh
         run: |
-          cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-release --config Release --target kn
+          cmake -S . -B build-release -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_EXE_LINKER_FLAGS="-static-libgcc -static-libstdc++"
+          cmake --build build-release --target kn -j
 
       - name: Package portable ZIP & .exe installer
         shell: pwsh
@@ -97,10 +113,16 @@ jobs:
           $ver = $tag.TrimStart('v')
           $pkg = "kinet-$tag-windows-x64"
           New-Item -ItemType Directory -Force -Path "dist/$pkg/bin" | Out-Null
-          $knExe = if (Test-Path "build-release/Release/kn.exe") { "build-release/Release/kn.exe" } else { "build-release/kn.exe" }
-          Copy-Item $knExe "dist/$pkg/bin/kn.exe"
+          Copy-Item "build-release/kn.exe" "dist/$pkg/bin/kn.exe"
           Copy-Item -Recurse stdlib "dist/$pkg/stdlib"
           Copy-Item LICENSE, README.md "dist/$pkg/"
+          # Bundle runtime DLLs from mingw64 if present (for OpenSSL / libsodium)
+          $mingwBin = "D:\a\_temp\msys64\mingw64\bin"
+          if (-not (Test-Path $mingwBin)) { $mingwBin = "C:\msys64\mingw64\bin" }
+          if (Test-Path $mingwBin) {
+            Get-ChildItem "$mingwBin\libssl-*.dll", "$mingwBin\libcrypto-*.dll", "$mingwBin\libsodium*.dll", "$mingwBin\libwinpthread-*.dll" -ErrorAction SilentlyContinue |
+              Copy-Item -Destination "dist/$pkg/bin/"
+          }
           Compress-Archive -Path "dist/$pkg/*" -DestinationPath "dist/$pkg.zip" -Force
 
           # Build Windows .exe setup installer via Inno Setup
