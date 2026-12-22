@@ -1215,9 +1215,27 @@ static void lspPublishDiagnostics(const std::string& uri,
     }
 
     if (lexRes.errors.empty() && parser.errors().empty()) {
+        auto normalizeTail = [](std::string p) {
+            for (char& ch : p) if (ch == '\\') ch = '/';
+            return p;
+        };
+        const std::string normFile = normalizeTail(filename);
         std::vector<const Program*> allProgs;
         allProgs.reserve(coreUnits.size() + 1);
-        for (const auto& cu : coreUnits) allProgs.push_back(&cu.program);
+        for (const auto& cu : coreUnits) {
+            const std::string normCore = normalizeTail(cu.filename);
+            // Avoid duplicate declaration errors when editing a stdlib file directly
+            if (!normCore.empty() && !normFile.empty()) {
+                if (normCore == normFile) continue;
+                const size_t stdPos = normFile.find("/stdlib/");
+                const size_t corePos = normCore.find("/stdlib/");
+                if (stdPos != std::string::npos && corePos != std::string::npos &&
+                    normFile.substr(stdPos) == normCore.substr(corePos)) {
+                    continue;
+                }
+            }
+            allProgs.push_back(&cu.program);
+        }
         allProgs.push_back(&prog);
         TypeChecker checker;
         checker.marks().setStrictUnknownMarks(true);
@@ -1225,8 +1243,10 @@ static void lspPublishDiagnostics(const std::string& uri,
         SemaContext sema = checker.analyze(allProgs);
         for (const auto& d : sema.diagnostics) {
             if (d.span.fileId != 0) continue;
+            // Keep error span tightly bounded on the exact token (avoid whole-class squiggles)
+            const int diagLen = (d.span.length > 0 && d.span.length <= 80) ? static_cast<int>(d.span.length) : 1;
             appendDiag(static_cast<int>(d.span.line), static_cast<int>(d.span.column),
-                       static_cast<int>(d.span.length), d.isWarning ? 2 : 1,
+                       diagLen, d.isWarning ? 2 : 1,
                        d.isWarning ? "W2001" : "E2001", d.message);
         }
     }
