@@ -1194,9 +1194,15 @@ static void lspPublishDiagnostics(const std::string& uri,
                                   const std::vector<LoadedUnit>& coreUnits) {
     const std::string filename = lspUriToPath(uri);
     std::string diagsJson;
+    int totalLines = 1;
+    for (char ch : text) {
+        if (ch == '\n') ++totalLines;
+    }
+
     auto appendDiag = [&](int line, int col, int len, int severity, std::string_view code, std::string_view msg) {
         if (!diagsJson.empty()) diagsJson += ",";
-        const int l0 = std::max(0, line - 1);
+        const int clampedLine = std::clamp(line, 1, totalLines);
+        const int l0 = clampedLine - 1;
         const int c0 = std::max(0, col - 1);
         const int c1 = c0 + std::max(1, len);
         diagsJson += "{\"range\":{\"start\":{\"line\":" + std::to_string(l0) +
@@ -1229,15 +1235,91 @@ static void lspPublishDiagnostics(const std::string& uri,
         };
         const std::string normFile = normalizeTail(filename);
         std::unordered_set<std::string_view> editedDecls;
+        std::vector<std::pair<std::string, Span>> declSpans;
         for (const auto& d : prog.declarations) {
             if (d) {
                 if (const auto* cd = std::get_if<ClassDecl>(&d->node)) {
-                    if (!cd->name.empty()) editedDecls.insert(cd->name);
+                    if (!cd->name.empty()) {
+                        editedDecls.insert(cd->name);
+                        declSpans.emplace_back(std::string(cd->name), d->span);
+                    }
                 }
             }
         }
+
+        // Load sibling project `.kn` files so user classes/contracts/frames across files are visible
+        std::vector<LoadedUnit> peerUnits;
+        std::unordered_set<std::string> seenCanon;
+        std::error_code ec;
+        std::filesystem::path filePath(filename);
+        if (!filename.empty() && std::filesystem::exists(filePath, ec)) {
+            const auto selfCanon = std::filesystem::weakly_canonical(filePath, ec);
+            if (!ec) seenCanon.insert(normalizeTail(selfCanon.string()));
+        }
+        if (!filename.empty() && filePath.has_parent_path()) {
+            std::filesystem::path root = filePath.parent_path();
+            std::filesystem::path cur = root;
+            for (int depth = 0; depth < 5 && !cur.empty(); ++depth) {
+                std::error_code rec;
+                if (std::filesystem::exists(cur / "props.kn", rec) ||
+                    std::filesystem::is_directory(cur / "src", rec)) {
+                    root = cur;
+                    break;
+                }
+                const auto parent = cur.parent_path();
+                if (parent == cur) break;
+                cur = parent;
+            }
+            const bool isInStdlib = (normFile.find("/stdlib/") != std::string::npos);
+            if (!isInStdlib) {
+                std::error_code rec;
+                const std::filesystem::path scanRoot = std::filesystem::is_directory(root / "src", rec)
+                    ? (root / "src") : root;
+                if (std::filesystem::is_directory(scanRoot, rec)) {
+                    uint16_t nextFileId = 1;
+                    std::filesystem::recursive_directory_iterator it(
+                        scanRoot, std::filesystem::directory_options::skip_permission_denied, rec);
+                    std::filesystem::recursive_directory_iterator endIt;
+                    for (; !rec && it != endIt; it.increment(rec)) {
+                        const auto& entry = *it;
+                        const auto name = entry.path().filename().string();
+                        if (entry.is_directory(rec)) {
+                            if (name == ".git" || name == ".gradle" || name == ".idea" ||
+                                name == ".kinet" || name == ".intellijPlatform" ||
+                                name == "build" || name == "build-release" ||
+                                name.rfind("cmake-build-", 0) == 0) {
+                                it.disable_recursion_pending();
+                            }
+                            continue;
+                        }
+                        if (!entry.is_regular_file(rec)) continue;
+                        if (entry.path().extension() != ".kn" || name == "props.kn") continue;
+                        const auto canon = std::filesystem::weakly_canonical(entry.path(), rec);
+                        if (rec) { rec.clear(); continue; }
+                        const std::string canonStr = normalizeTail(canon.string());
+                        if (!seenCanon.insert(canonStr).second) continue;
+
+                        std::ifstream in(entry.path(), std::ios::binary);
+                        if (!in) continue;
+                        std::ostringstream ss;
+                        ss << in.rdbuf();
+                        LoadedUnit peer;
+                        peer.filename = entry.path().string();
+                        peer.source = ss.str();
+                        Lexer pLex(peer.source, nextFileId++);
+                        LexResult pLexRes = pLex.tokenize();
+                        if (!pLexRes.errors.empty()) continue;
+                        Parser pParser(pLexRes.tokens, peer.source);
+                        peer.program = pParser.parseProgram();
+                        if (!pParser.errors().empty()) continue;
+                        peerUnits.push_back(std::move(peer));
+                    }
+                }
+            }
+        }
+
         std::vector<const Program*> allProgs;
-        allProgs.reserve(coreUnits.size() + 1);
+        allProgs.reserve(coreUnits.size() + peerUnits.size() + 1);
         for (const auto& cu : coreUnits) {
             const std::string normCore = normalizeTail(cu.filename);
             // Avoid duplicate declaration errors when editing a stdlib file directly
@@ -1270,6 +1352,9 @@ static void lspPublishDiagnostics(const std::string& uri,
             if (isSameFile) continue;
             allProgs.push_back(&cu.program);
         }
+        for (const auto& pu : peerUnits) {
+            allProgs.push_back(&pu.program);
+        }
         allProgs.push_back(&prog);
         TypeChecker checker;
         checker.marks().setStrictUnknownMarks(true);
@@ -1277,10 +1362,30 @@ static void lspPublishDiagnostics(const std::string& uri,
         SemaContext sema = checker.analyze(allProgs);
         for (const auto& d : sema.diagnostics) {
             if (d.span.fileId != 0) continue;
-            // Keep error span tightly bounded on the exact token (avoid whole-class squiggles)
-            const int diagLen = (d.span.length > 0 && d.span.length <= 80) ? static_cast<int>(d.span.length) : 1;
-            appendDiag(static_cast<int>(d.span.line), static_cast<int>(d.span.column),
-                       diagLen, d.isWarning ? 2 : 1,
+            int diagLine = static_cast<int>(d.span.line);
+            int diagCol = static_cast<int>(d.span.column);
+            int diagLen = (d.span.length > 0 && d.span.length <= 80) ? static_cast<int>(d.span.length) : 1;
+            if (diagLine <= 0 || (d.span.offset == 0 && d.span.length == 0 && d.span.line == 1 && d.span.column == 1)) {
+                bool resolved = false;
+                for (const auto& [clsName, clsSpan] : declSpans) {
+                    if (clsSpan.line > 0 && d.message.find("'" + clsName + "'") != std::string::npos) {
+                        diagLine = static_cast<int>(clsSpan.line);
+                        diagCol = std::max(1, static_cast<int>(clsSpan.column));
+                        diagLen = static_cast<int>(clsName.size());
+                        resolved = true;
+                        break;
+                    }
+                }
+                if (!resolved && !declSpans.empty() && declSpans.front().second.line > 0) {
+                    diagLine = static_cast<int>(declSpans.front().second.line);
+                    diagCol = std::max(1, static_cast<int>(declSpans.front().second.column));
+                    diagLen = static_cast<int>(declSpans.front().first.size());
+                } else if (!resolved) {
+                    diagLine = 1;
+                    diagCol = 1;
+                }
+            }
+            appendDiag(diagLine, diagCol, diagLen, d.isWarning ? 2 : 1,
                        d.isWarning ? "W2001" : "E2001", d.message);
         }
     }
