@@ -1,8 +1,8 @@
 # Kinet
 
-A modern statically typed programming language with flow-call syntax (`<-`), tri-color memory management (`safe`, `scoped`, `manual`, `arena`), packed bit-level frames (`*packed`, `bit[N]`, `sbit[N]`), and three execution backends (**VM**, **JIT**, and **LLVM AOT**).
+A statically typed programming language with flow-call syntax (`<-`), tri-color memory management (`safe`, `scoped`, `manual`, `arena`), bit-packed frames (`*packed`, `bit[N]`, `sbit[N]`), and three execution backends (**VM**, **JIT**, and **LLVM AOT**).
 
-> **Version:** `1.6.0` · **Docs:** Official documentation link coming soon (see [Specification.md](Specification.md) in the meantime).
+> **Version:** `1.6.0` · **Docs:** Official documentation coming soon (see [Specification.md](Specification.md) in the meantime).
 
 ## Quick Example
 
@@ -20,31 +20,53 @@ frame Packet {
 *no-gc
 class App {
     main {
-        p := new Packet {
+        packet = new Packet {
             size = 10,
             active = true,
-            exists = 1,
+            exists = true,
             index = -3
         };
-        Console.log <- "size=$[p.size], bytes=$[sizeOf(Packet)]";
+        Console.log <- "size=$[packet.size], bytes=$[sizeOf(Packet)]";
     }
 }
 ```
 
-## Build & Install
+## Installation
 
-Requires CMake 3.20+, Ninja (or Make), and a C++20 compiler.
+Prebuilt binaries are published on [GitHub Releases](https://github.com/ProGiple/Kinet/releases).
 
+### Linux
+**Script (recommended):**
 ```bash
-cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release
-cmake --build build-release -j
-./build-release/kn_tests
+curl -fsSL https://raw.githubusercontent.com/ProGiple/Kinet/main/scripts/install.sh | bash
 ```
 
-Or use the installer script:
+**Prebuilt archive:**
+Download `kinet-<tag>-linux-x64.tar.gz` from [Releases](https://github.com/ProGiple/Kinet/releases), extract it, and add `bin/` to your `PATH`.
+
+**Arch Linux (AUR):**
+```bash
+yay -S kinet
+# or
+paru -S kinet
+```
+*(PKGBUILD is located in [packaging/aur/PKGBUILD](packaging/aur/PKGBUILD).)*
+
+### macOS (Apple Silicon)
+Download `kinet-<tag>-macos-arm64.tar.gz` from [Releases](https://github.com/ProGiple/Kinet/releases), extract it, and add `bin/` to your `PATH` (or run `./scripts/install.sh`).
+
+### Windows (x64)
+Download `kinet-<tag>-windows-x64-setup.exe` from [Releases](https://github.com/ProGiple/Kinet/releases) and run the installer — it installs `kn.exe`, `stdlib`, sets `KINET_STDLIB_DIR`, and updates `PATH` automatically.
+
+A portable `kinet-<tag>-windows-x64.zip` is also available.
+
+### Build from Source
+Requires CMake 3.20+, Ninja (or Make), OpenSSL, libsodium, libxcrypt (Linux), and a C++20 compiler.
 
 ```bash
-./scripts/install.sh
+cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build-release -j
+./build-release/kn_tests
 ```
 
 ## CLI
@@ -63,7 +85,7 @@ kn keywords            # print lexer keywords & primitive types
 
 - [Language Specification](Specification.md)
 - [Roadmap](ROADMAP.md)
-- [IDE Support — VS Code](tools/kinet-vscode)
+- [VS Code Extension](tools/kinet-vscode)
 - [AI Agent Guide](llms.txt)
 
 ## License
