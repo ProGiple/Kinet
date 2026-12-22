@@ -6123,16 +6123,18 @@ uint8_t Compiler::compileBinary(const frontend::Expr& exprNode,
                 }
             } else if (varCopy.isOwnedHeap) {
                 emitDestroyAndFree(varCopy.reg, varCopy.type, span.line);
-            } else if (varCopy.isOwnedConcurrency) {
-                const auto ck = sema_->types.get(varCopy.type).kind;
-                HostFuncId freeId = HostFuncId::ChannelFree;
-                if (ck == sema::TypeKind::Shared)        freeId = HostFuncId::SharedFree;
-                else if (ck == sema::TypeKind::Incoming) freeId = HostFuncId::IncomingFree;
-                emit(encodeABx(OpCode::HostCall, varCopy.reg, static_cast<uint16_t>(freeId)), span.line);
             }
+            const bool deferConcurrencyFree = varCopy.isOwnedConcurrency;
             const uint8_t savedTop = regTop_;
             if (sema_->arenaEscapeMoves.contains(expr.right.get())) {
                 const uint8_t srcReg = compileExpr(*expr.right);
+                if (deferConcurrencyFree) {
+                    const auto ck = sema_->types.get(varCopy.type).kind;
+                    HostFuncId freeId = HostFuncId::ChannelFree;
+                    if (ck == sema::TypeKind::Shared)        freeId = HostFuncId::SharedFree;
+                    else if (ck == sema::TypeKind::Incoming) freeId = HostFuncId::IncomingFree;
+                    emit(encodeABx(OpCode::HostCall, varCopy.reg, static_cast<uint16_t>(freeId)), span.line);
+                }
                 const uint8_t dstIsOwned = (varCopy.isOwnedHeap || varCopy.isManualHeap) ? 1u : 0u;
                 emit(encodeABC(OpCode::PromoteArenaObj, varCopy.reg, srcReg, dstIsOwned), span.line);
                 if (const auto* rhsId = std::get_if<frontend::IdentExpr>(&expr.right->node)) {
@@ -6158,7 +6160,16 @@ uint8_t Compiler::compileBinary(const frontend::Expr& exprNode,
                         return varCopy.reg;
                     }
                 }
-                const uint8_t rhsReg = compileExpr(*expr.right, needBox ? std::nullopt : std::optional<uint8_t>(varCopy.reg), varCopy.type, varCopy.isOwnedHeap);
+                const std::optional<uint8_t> targetHint =
+                    (needBox || deferConcurrencyFree) ? std::nullopt : std::optional<uint8_t>(varCopy.reg);
+                const uint8_t rhsReg = compileExpr(*expr.right, targetHint, varCopy.type, varCopy.isOwnedHeap);
+                if (deferConcurrencyFree) {
+                    const auto ck = sema_->types.get(varCopy.type).kind;
+                    HostFuncId freeId = HostFuncId::ChannelFree;
+                    if (ck == sema::TypeKind::Shared)        freeId = HostFuncId::SharedFree;
+                    else if (ck == sema::TypeKind::Incoming) freeId = HostFuncId::IncomingFree;
+                    emit(encodeABx(OpCode::HostCall, varCopy.reg, static_cast<uint16_t>(freeId)), span.line);
+                }
                 if (needBox) {
                     emitBoxValueIfNeeded(varCopy.reg, varCopy.type, rhsReg, rhsT, span.line);
                 } else if (rhsReg != varCopy.reg) {
