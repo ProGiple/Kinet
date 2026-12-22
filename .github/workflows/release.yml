@@ -93,7 +93,6 @@ jobs:
             mingw-w64-x86_64-cmake
             mingw-w64-x86_64-ninja
             mingw-w64-x86_64-openssl
-            mingw-w64-x86_64-libsodium
 
       - name: Install Inno Setup
         shell: pwsh
