@@ -134,3 +134,32 @@ public class Tasks {
         -arg action: TaskScopeAction;
     }
 }
+
+/// Executor contract for submitting background `Action` tasks and shutting down cleanly.
+*no-gc
+public contract Executor {
+    embody submit {
+        -arg action: Action;
+    }
+    embody shutdown;
+}
+
+/// Native fixed-size OS thread pool implementing `Executor`.
+/// Can be passed to `Incoming.supplyAsync` or `*async-thread <- pool` to run async work on a dedicated pool.
+*no-gc
+*native
+public scoped class ThreadPool {
+    contract this public Executor;
+
+    constructor {
+        -arg size: int = 4;
+    }
+
+    public override submit {
+        -arg action: Action;
+    }
+    public override shutdown {}
+    public size (int) => 0;
+
+    destructor {}
+}

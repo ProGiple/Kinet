@@ -5710,6 +5710,85 @@ TypeID TypeChecker::checkCallExpr(const frontend::CallExpr& expr, core::Span spa
     if (const auto* id = std::get_if<frontend::IdentExpr>(&target->node); id && currentClass_) {
         hintMethod = pickHintMethod(collectMethodCandidates(currentClass_->typeId, id->name, unifier));
     } else if (const auto* mem = std::get_if<frontend::MemberExpr>(&target->node)) {
+        if (const auto* objId = std::get_if<frontend::IdentExpr>(&mem->object->node); objId && objId->name == "Incoming") {
+            const std::string_view sm = mem->member;
+            if (sm == "completed" || sm == "failed" || sm == "supplyAsync" || sm == "allOf" || sm == "anyOf") {
+                std::vector<TypeID> sArgTypes;
+                sArgTypes.reserve(expr.args.size());
+                for (size_t i = 0; i < expr.args.size(); ++i) {
+                    TypeID expParam = kErrorType;
+                    if (i == 0 && sm == "completed" && ctx_.types.get(expectedType).kind == TypeKind::Incoming) {
+                        expParam = ctx_.types.get(expectedType).inner;
+                    }
+                    if (i == 0 && sm == "supplyAsync") {
+                        TypeID retT = kIntType;
+                        if (ctx_.types.get(expectedType).kind == TypeKind::Incoming) {
+                            retT = ctx_.types.get(expectedType).inner;
+                        }
+                        if (auto supTid = ctx_.types.lookupByFqn("kinet.core.Supplier")) {
+                            if (const ClassSymbol* supSym = findClassByType(*supTid)) {
+                                expParam = instantiateGenericClass(supSym, {retT}, {}, span);
+                            }
+                        }
+                    }
+                    sArgTypes.push_back(checkExpr(*expr.args[i].value, expParam));
+                }
+                if (sm == "completed") {
+                    if (expr.args.size() != 1) {
+                        reportError("'Incoming.completed' expects 1 argument", span);
+                        return ctx_.types.getOrCreateIncoming(kAnyType);
+                    }
+                    TypeID elemT = sArgTypes[0];
+                    if (ctx_.types.get(expectedType).kind == TypeKind::Incoming) {
+                        elemT = ctx_.types.get(expectedType).inner;
+                    } else if (elemT == kUntypedIntType) {
+                        elemT = kIntType;
+                    } else if (elemT == kUntypedFloatType) {
+                        elemT = kDoubleType;
+                    }
+                    return ctx_.types.getOrCreateIncoming(elemT);
+                }
+                if (sm == "failed") {
+                    if (expr.args.size() != 1 || sArgTypes[0] != kStringType) {
+                        reportError("'Incoming.failed' expects 1 string error message", span);
+                    }
+                    TypeID innerT = kAnyType;
+                    if (ctx_.types.get(expectedType).kind == TypeKind::Incoming) {
+                        innerT = ctx_.types.get(expectedType).inner;
+                    }
+                    return ctx_.types.getOrCreateIncoming(innerT);
+                }
+                if (sm == "supplyAsync") {
+                    if (expr.args.empty() || expr.args.size() > 2) {
+                        reportError("'Incoming.supplyAsync' expects 1 or 2 arguments (supplier[, pool])", span);
+                        return ctx_.types.getOrCreateIncoming(kAnyType);
+                    }
+                    TypeID retInner = kAnyType;
+                    if (ctx_.types.get(expectedType).kind == TypeKind::Incoming) {
+                        retInner = ctx_.types.get(expectedType).inner;
+                    } else if (const ClassSymbol* sCls = findClassByType(sArgTypes[0])) {
+                        for (const auto& m : sCls->methods) {
+                            if (m.name == "get") { retInner = m.returnType; break; }
+                        }
+                    }
+                    return ctx_.types.getOrCreateIncoming(retInner);
+                }
+                if (sm == "allOf") {
+                    return ctx_.types.getOrCreateIncoming(kNoneType);
+                }
+                if (sm == "anyOf") {
+                    TypeID innerT = kAnyType;
+                    if (!sArgTypes.empty()) {
+                        const TypeInfo& fi = ctx_.types.get(sArgTypes[0]);
+                        if (fi.kind == TypeKind::Incoming) innerT = fi.inner;
+                        else if (fi.kind == TypeKind::Array && ctx_.types.get(fi.inner).kind == TypeKind::Incoming) {
+                            innerT = ctx_.types.get(fi.inner).inner;
+                        }
+                    }
+                    return ctx_.types.getOrCreateIncoming(innerT);
+                }
+            }
+        }
         const TypeID ot = checkExpr(*mem->object);
         cachedMemObjType = ot;
         if (ot != kErrorType) {
@@ -5718,6 +5797,30 @@ TypeID TypeChecker::checkCallExpr(const frontend::CallExpr& expr, core::Span spa
             const TypeInfo& actInfo = ctx_.types.get(actualOt);
             if (actInfo.kind == TypeKind::Channel && mem->member == "send") {
                 hintFirstParam = actInfo.inner;
+            } else if (actInfo.kind == TypeKind::Incoming && mem->member == "complete") {
+                hintFirstParam = actInfo.inner;
+            } else if (actInfo.kind == TypeKind::Incoming && mem->member == "then") {
+                TypeID outInner = kAnyType;
+                if (ctx_.types.get(expectedType).kind == TypeKind::Incoming) {
+                    outInner = ctx_.types.get(expectedType).inner;
+                }
+                if (auto fnTid = ctx_.types.lookupByFqn("kinet.core.Function")) {
+                    if (const ClassSymbol* fnSym = findClassByType(*fnTid)) {
+                        hintFirstParam = instantiateGenericClass(fnSym, {actInfo.inner, outInner}, {}, span);
+                    }
+                }
+            } else if (actInfo.kind == TypeKind::Incoming && mem->member == "thenAccept") {
+                if (auto cTid = ctx_.types.lookupByFqn("kinet.core.Consumer")) {
+                    if (const ClassSymbol* cSym = findClassByType(*cTid)) {
+                        hintFirstParam = instantiateGenericClass(cSym, {actInfo.inner}, {}, span);
+                    }
+                }
+            } else if (actInfo.kind == TypeKind::Incoming && mem->member == "catchError") {
+                if (auto fnTid = ctx_.types.lookupByFqn("kinet.core.Function")) {
+                    if (const ClassSymbol* fnSym = findClassByType(*fnTid)) {
+                        hintFirstParam = instantiateGenericClass(fnSym, {kStringType, actInfo.inner}, {}, span);
+                    }
+                }
             } else {
                 hintMethod = pickHintMethod(collectMethodCandidates(ot, mem->member, unifier));
             }
@@ -5881,8 +5984,10 @@ TypeID TypeChecker::checkCallExpr(const frontend::CallExpr& expr, core::Span spa
             return clsType;
         }
         if (cInfo.kind == TypeKind::Incoming) {
-            reportError("Cannot instantiate 'Incoming<T>' directly with 'new'", span);
-            return kErrorType;
+            if (!expr.args.empty()) {
+                reportError("'Incoming<T>' constructor takes no arguments", span);
+            }
+            return clsType;
         }
         if (cInfo.kind == TypeKind::RawPointer) {
             if (expr.args.size() != 1) {
@@ -6231,8 +6336,7 @@ TypeID TypeChecker::checkNewExpr(const frontend::Expr& exprNode, const frontend:
         return kErrorType;
     }
     if (tInfo.kind == TypeKind::Incoming) {
-        reportError("Cannot instantiate 'Incoming<T>' directly with 'new'", expr.type.span);
-        return kErrorType;
+        return tid;
     }
     if (const ClassSymbol* cls = findClassByType(tid)) {
         if (cls->isEnum) {
@@ -6847,6 +6951,56 @@ std::optional<TypeID> TypeChecker::checkConcurrencyMethod(TypeID objType,
         if (methodName == "isReady") {
             if (!args.empty()) reportError("'Incoming.isReady' takes no arguments", span);
             return kBoolType;
+        }
+        if (methodName == "isFailed") {
+            if (!args.empty()) reportError("'Incoming.isFailed' takes no arguments", span);
+            return kBoolType;
+        }
+        if (methodName == "complete") {
+            if (info.inner == kNoneType) {
+                if (!args.empty()) reportError("'Incoming<none>.complete' takes no arguments", span);
+            } else if (args.size() != 1) {
+                reportError("'Incoming.complete' expects 1 argument, got " + std::to_string(args.size()), span);
+            } else if (!isAssignableWithHierarchy(info.inner, argTypes[0])) {
+                reportError("'Incoming<" + ctx_.types.get(info.inner).name + ">.complete' expects '" +
+                            ctx_.types.get(info.inner).name + "', got '" +
+                            ctx_.types.get(argTypes[0]).name + "'", args[0].span);
+            }
+            return kNoneType;
+        }
+        if (methodName == "fail") {
+            if (args.size() != 1) {
+                reportError("'Incoming.fail' expects 1 string message argument", span);
+            } else if (argTypes[0] != kStringType) {
+                reportError("'Incoming.fail' expects 'string', got '" +
+                            ctx_.types.get(argTypes[0]).name + "'", args[0].span);
+            }
+            return kNoneType;
+        }
+        if (methodName == "then") {
+            if (args.size() != 1) {
+                reportError("'Incoming.then' expects 1 Function<T, R> argument", span);
+                return ctx_.types.getOrCreateIncoming(kAnyType);
+            }
+            TypeID retInner = kAnyType;
+            if (const ClassSymbol* fCls = findClassByType(argTypes[0])) {
+                for (const auto& m : fCls->methods) {
+                    if (m.name == "apply") { retInner = m.returnType; break; }
+                }
+            }
+            return ctx_.types.getOrCreateIncoming(retInner);
+        }
+        if (methodName == "thenAccept") {
+            if (args.size() != 1) {
+                reportError("'Incoming.thenAccept' expects 1 Consumer<T> argument", span);
+            }
+            return ctx_.types.getOrCreateIncoming(kNoneType);
+        }
+        if (methodName == "catchError") {
+            if (args.size() != 1) {
+                reportError("'Incoming.catchError' expects 1 Function<string, T> argument", span);
+            }
+            return objType;
         }
         return std::nullopt;
     }

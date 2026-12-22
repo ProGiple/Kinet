@@ -431,7 +431,11 @@ class Rect {
 * **Ветки `else` и `after` у циклов:** `else` выполняется, если цикл не сделал ни одной итерации (запрещён для `do-while`); `after` выполняется всегда (включая выход по `return` или `break`).
 * **Циклы как выражения:** `ran: bool = for i in 1..3 { }` (`true`, если $\ge 1$ итерация), `cnt: int = for i in 1..4 { }` (число итераций).
 * **Именованные выходы `loop^N`:** `loop^0.break;` / `loop^0.proceed;` обращаются к циклу по индексу вложенности от внешнего (`0`) к внутреннему.
-* **`async` / `wait` / `lazy`:** `async` оборачивает возврат в `Incoming<T>`, `lazy` — в кэшируемый `Lazy<T>` (сброс через `.suppress`).
+* **`async` / `wait` / `lazy`:** `async` оборачивает возврат в `Incoming<T>` (аналог `CompletableFuture<T>`), `lazy` — в кэшируемый `Lazy<T>` (сброс через `.suppress`).
+  * `Incoming<T>` доступен и в **синхронном** коде: `new Incoming<T>`, `Incoming.completed <- value`, `Incoming.failed <- msg`.
+  * Методы экземпляра: `wait`, `isReady`, `isFailed`, `complete <- val`, `fail <- msg`, `then <- fn`, `thenAccept <- consumer`, `catchError <- handler`.
+  * Комбинаторы и запуск: `Incoming.allOf <- a, b, ...`, `Incoming.anyOf <- a, b, ...`, `Incoming.supplyAsync <- supplier` (или `supplier, pool`).
+  * **`Executor` / `ThreadPool` / `*async-thread`:** `new ThreadPool <- N` реализует `Executor` (`submit`, `shutdown`, `size`). Голый `*async-thread` запускает метод в отдельном потоке ОС; `*async-thread <- pool` отправляет задачу в указанный `ThreadPool`.
 * **Null-безопасность:** `obj?member`, `a ?? b`, `a ?= b`, `nonNull! = expr;`.
 * **Методы расширения:** `string:toInt (int) { -arg head: string; ... }` и статические `class-manage string:fromInt (string) { ... }`.
 

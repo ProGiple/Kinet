@@ -8853,6 +8853,109 @@ public class Counter {
 }
 )kn", "Counter::main", {"14", "42"});
 
+    // 303. Incoming<T> synchronous creation, complete, fail, isReady, isFailed, completed, failed
+    t.expectVmOutput("303. Incoming: sync new, complete, fail, completed, failed", R"kn(
+namespace test;
+
+class Main {
+    main {
+        p: Incoming<int> = new Incoming<int>;
+        Console.log <- p.isReady;
+        Console.log <- p.isFailed;
+        p.complete <- 42;
+        Console.log <- p.isReady;
+        Console.log <- p.isFailed;
+        Console.log <- p.wait;
+
+        c: Incoming<string> = Incoming.completed <- "ok";
+        Console.log <- c.isReady;
+        Console.log <- c.wait;
+
+        f: Incoming<int> = Incoming.failed <- "boom";
+        Console.log <- f.isReady;
+        Console.log <- f.isFailed;
+    }
+}
+)kn", "Main::main", {"false", "false", "true", "false", "42", "true", "ok", "true", "true"});
+
+    // 304. Incoming<T> chaining: then, thenAccept, catchError
+    t.expectVmOutput("304. Incoming: then, thenAccept, catchError", R"kn(
+namespace test;
+
+class Main {
+    main {
+        p: Incoming<int> = new Incoming<int>;
+        doubled: Incoming<int> = p.then <- [x] => x * 2;
+        p.complete <- 21;
+        Console.log <- doubled.wait;
+
+        c: Incoming<int> = Incoming.completed <- 7;
+        done: Incoming<none> = c.thenAccept <- [v] => {
+            Console.log <- "accept:$[v]";
+        };
+        done.wait;
+
+        f: Incoming<int> = Incoming.failed <- "oops";
+        recovered: Incoming<int> = f.catchError <- [err] => 99;
+        Console.log <- recovered.wait;
+    }
+}
+)kn", "Main::main", {"42", "accept:7", "99"});
+
+    // 305. Incoming combinators: allOf, anyOf, supplyAsync (default + ThreadPool)
+    t.expectVmOutput("305. Incoming: allOf, anyOf, supplyAsync", R"kn(
+namespace test;
+
+class Main {
+    main {
+        pool: ThreadPool = new ThreadPool <- 2;
+        Console.log <- pool.size;
+
+        a: Incoming<int> = Incoming.supplyAsync <- [] => 10;
+        b: Incoming<int> = Incoming.supplyAsync <- [] => 20, pool;
+
+        both: Incoming<none> = Incoming.allOf <- a, b;
+        both.wait;
+        Console.log <- (a.wait + b.wait);
+
+        c: Incoming<int> = Incoming.completed <- 55;
+        d: Incoming<int> = new Incoming<int>;
+        first: Incoming<int> = Incoming.anyOf <- c, d;
+        Console.log <- first.wait;
+        d.complete <- 66;
+
+        pool.shutdown;
+    }
+}
+)kn", "Main::main", {"2", "30", "55"});
+
+    // 306. ThreadPool submit + *async-thread (dedicated and with pool)
+    t.expectVmOutput("306. ThreadPool submit and *async-thread", R"kn(
+namespace test;
+
+class Main {
+    *async-thread
+    async computeDedicated (int) {
+        -arg x: int;
+        return x + 100;
+    }
+
+    main {
+        r: Incoming<int> = computeDedicated <- 23;
+        Console.log <- r.wait;
+
+        counter: AtomicInt = new AtomicInt <- 0;
+        pool: ThreadPool = new ThreadPool <- 2;
+        pool.submit <- [] => {
+            counter.add <- 5;
+        };
+        Thread.sleep <- 50;
+        pool.shutdown;
+        Console.log <- counter.get;
+    }
+}
+)kn", "Main::main", {"123", "5"});
+
     return t.summary();
 }
 
