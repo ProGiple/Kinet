@@ -69,8 +69,8 @@ bool Lexer::isIdentContinue(char c) noexcept {
     return std::isalnum(uc) != 0 || c == '_';
 }
 
-TokenKind Lexer::lookupKeyword(std::string_view word) noexcept {
-    static const std::unordered_map<std::string_view, TokenKind> kKeywords = {
+const std::vector<std::pair<std::string_view, TokenKind>>& Lexer::allKeywords() noexcept {
+    static const std::vector<std::pair<std::string_view, TokenKind>> kList = {
         {"namespace",       TokenKind::KwNamespace},
         {"import",          TokenKind::KwImport},
         {"class",           TokenKind::KwClass},
@@ -151,6 +151,15 @@ TokenKind Lexer::lookupKeyword(std::string_view word) noexcept {
         {"sbit",            TokenKind::KwSbit},
         {"none",            TokenKind::KwNone}
     };
+    return kList;
+}
+
+TokenKind Lexer::lookupKeyword(std::string_view word) noexcept {
+    static const std::unordered_map<std::string_view, TokenKind> kKeywords = [] {
+        std::unordered_map<std::string_view, TokenKind> m;
+        for (const auto& [k, v] : allKeywords()) m.emplace(k, v);
+        return m;
+    }();
 
     if (auto it = kKeywords.find(word); it != kKeywords.end()) {
         return it->second;

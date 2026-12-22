@@ -24,6 +24,7 @@ namespace kinet::frontend {
     public:
         explicit Lexer(std::string_view source, uint16_t fileId = 0) noexcept;
         LexResult tokenize();
+        static const std::vector<std::pair<std::string_view, TokenKind>>& allKeywords() noexcept;
 
     private:
         bool isAtEnd() const noexcept;

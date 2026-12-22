@@ -1057,6 +1057,256 @@ void printCliUsage(std::ostream& out) {
 
 } // namespace
 
+static std::string lspJsonEscape(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+        }
+    }
+    return out;
+}
+
+static std::optional<std::string> lspExtractJsonString(std::string_view json, std::string_view key, size_t startPos = 0) {
+    const std::string needle = "\"" + std::string(key) + "\"";
+    size_t pos = json.find(needle, startPos);
+    if (pos == std::string_view::npos) return std::nullopt;
+    pos = json.find(':', pos + needle.size());
+    if (pos == std::string_view::npos) return std::nullopt;
+    ++pos;
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n')) ++pos;
+    if (pos >= json.size() || json[pos] != '"') return std::nullopt;
+    ++pos;
+    std::string res;
+    while (pos < json.size()) {
+        char c = json[pos++];
+        if (c == '"') return res;
+        if (c == '\\' && pos < json.size()) {
+            char e = json[pos++];
+            switch (e) {
+                case '"':  res.push_back('"'); break;
+                case '\\': res.push_back('\\'); break;
+                case '/':  res.push_back('/'); break;
+                case 'b':  res.push_back('\b'); break;
+                case 'f':  res.push_back('\f'); break;
+                case 'n':  res.push_back('\n'); break;
+                case 'r':  res.push_back('\r'); break;
+                case 't':  res.push_back('\t'); break;
+                case 'u':
+                    if (pos + 4 <= json.size()) {
+                        unsigned code = 0;
+                        std::string_view hex = json.substr(pos, 4);
+                        for (char hc : hex) {
+                            code <<= 4;
+                            if (hc >= '0' && hc <= '9') code |= static_cast<unsigned>(hc - '0');
+                            else if (hc >= 'a' && hc <= 'f') code |= static_cast<unsigned>(10 + hc - 'a');
+                            else if (hc >= 'A' && hc <= 'F') code |= static_cast<unsigned>(10 + hc - 'A');
+                        }
+                        pos += 4;
+                        if (code < 0x80) res.push_back(static_cast<char>(code));
+                        else res.push_back('?');
+                    }
+                    break;
+                default: res.push_back(e); break;
+            }
+        } else {
+            res.push_back(c);
+        }
+    }
+    return std::nullopt;
+}
+
+static std::string lspExtractJsonId(std::string_view json) {
+    size_t pos = json.find("\"id\"");
+    if (pos == std::string_view::npos) return {};
+    pos = json.find(':', pos + 4);
+    if (pos == std::string_view::npos) return {};
+    ++pos;
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n')) ++pos;
+    if (pos >= json.size()) return {};
+    if (json[pos] == '"') {
+        size_t end = pos + 1;
+        while (end < json.size() && json[end] != '"') {
+            if (json[end] == '\\') ++end;
+            ++end;
+        }
+        return std::string(json.substr(pos, (end < json.size() ? end - pos + 1 : json.size() - pos)));
+    }
+    size_t end = pos;
+    while (end < json.size() && (std::isdigit(static_cast<unsigned char>(json[end])) || json[end] == '-')) ++end;
+    return std::string(json.substr(pos, end - pos));
+}
+
+static void lspSendMessage(const std::string& payload) {
+    std::cout << "Content-Length: " << payload.size() << "\r\n\r\n" << payload << std::flush;
+}
+
+static std::string lspUriToPath(std::string_view uri) {
+    std::string p(uri);
+    if (p.rfind("file://", 0) == 0) p = p.substr(7);
+    std::string out;
+    out.reserve(p.size());
+    for (size_t i = 0; i < p.size(); ++i) {
+        if (p[i] == '%' && i + 2 < p.size()) {
+            auto hexVal = [](char c) -> int {
+                if (c >= '0' && c <= '9') return c - '0';
+                if (c >= 'a' && c <= 'f') return 10 + c - 'a';
+                if (c >= 'A' && c <= 'F') return 10 + c - 'A';
+                return -1;
+            };
+            int hi = hexVal(p[i + 1]), lo = hexVal(p[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(p[i]);
+    }
+    return out;
+}
+
+static void lspPublishDiagnostics(const std::string& uri,
+                                  const std::string& text,
+                                  const std::vector<LoadedUnit>& coreUnits) {
+    const std::string filename = lspUriToPath(uri);
+    std::string diagsJson;
+    auto appendDiag = [&](int line, int col, int len, int severity, std::string_view code, std::string_view msg) {
+        if (!diagsJson.empty()) diagsJson += ",";
+        const int l0 = std::max(0, line - 1);
+        const int c0 = std::max(0, col - 1);
+        const int c1 = c0 + std::max(1, len);
+        diagsJson += "{\"range\":{\"start\":{\"line\":" + std::to_string(l0) +
+                     ",\"character\":" + std::to_string(c0) +
+                     "},\"end\":{\"line\":" + std::to_string(l0) +
+                     ",\"character\":" + std::to_string(c1) +
+                     "}},\"severity\":" + std::to_string(severity) +
+                     ",\"code\":\"" + lspJsonEscape(code) +
+                     "\",\"source\":\"kinet\",\"message\":\"" + lspJsonEscape(msg) + "\"}";
+    };
+
+    Lexer lexer(text, 0);
+    LexResult lexRes = lexer.tokenize();
+    for (const auto& d : lexRes.errors) {
+        appendDiag(static_cast<int>(d.span.line), static_cast<int>(d.span.column),
+                   static_cast<int>(d.span.length), 1, "E0001", d.message);
+    }
+
+    Parser parser(lexRes.tokens, text);
+    Program prog = parser.parseProgram();
+    for (const auto& d : parser.errors()) {
+        appendDiag(static_cast<int>(d.span.line), static_cast<int>(d.span.column),
+                   static_cast<int>(d.span.length), 1, "E1001", d.message);
+    }
+
+    if (lexRes.errors.empty() && parser.errors().empty()) {
+        std::vector<const Program*> allProgs;
+        allProgs.reserve(coreUnits.size() + 1);
+        for (const auto& cu : coreUnits) allProgs.push_back(&cu.program);
+        allProgs.push_back(&prog);
+        TypeChecker checker;
+        checker.marks().setStrictUnknownMarks(true);
+        attachNativeMarkProcessors(checker);
+        SemaContext sema = checker.analyze(allProgs);
+        for (const auto& d : sema.diagnostics) {
+            if (d.span.fileId != 0) continue;
+            appendDiag(static_cast<int>(d.span.line), static_cast<int>(d.span.column),
+                       static_cast<int>(d.span.length), d.isWarning ? 2 : 1,
+                       d.isWarning ? "W2001" : "E2001", d.message);
+        }
+    }
+
+    const std::string notif = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"" +
+                              lspJsonEscape(uri) + "\",\"diagnostics\":[" + diagsJson + "]}}";
+    lspSendMessage(notif);
+    (void)filename;
+}
+
+static int runLspServer(const std::vector<LoadedUnit>& coreUnits) {
+    bool shutdownRequested = false;
+    while (true) {
+        size_t contentLength = 0;
+        std::string headerLine;
+        bool gotHeader = false;
+        while (std::getline(std::cin, headerLine)) {
+            if (!headerLine.empty() && headerLine.back() == '\r') headerLine.pop_back();
+            if (headerLine.empty()) {
+                gotHeader = true;
+                break;
+            }
+            constexpr std::string_view kCL = "Content-Length:";
+            if (headerLine.size() >= kCL.size() && headerLine.substr(0, kCL.size()) == kCL) {
+                std::string val = headerLine.substr(kCL.size());
+                contentLength = static_cast<size_t>(std::strtoull(val.c_str(), nullptr, 10));
+            }
+        }
+        if (!gotHeader || contentLength == 0) break;
+        std::string body(contentLength, '\0');
+        std::cin.read(body.data(), static_cast<std::streamsize>(contentLength));
+        if (static_cast<size_t>(std::cin.gcount()) < contentLength) break;
+
+        const auto methodOpt = lspExtractJsonString(body, "method");
+        const std::string idStr = lspExtractJsonId(body);
+        if (!methodOpt) continue;
+        const std::string& method = *methodOpt;
+
+        if (method == "initialize") {
+            const std::string resp = "{\"jsonrpc\":\"2.0\",\"id\":" + (idStr.empty() ? "null" : idStr) +
+                ",\"result\":{\"capabilities\":{\"textDocumentSync\":1},"
+                "\"serverInfo\":{\"name\":\"kinet-lsp\",\"version\":\"1.6.0\"}}}";
+            lspSendMessage(resp);
+        } else if (method == "shutdown") {
+            shutdownRequested = true;
+            const std::string resp = "{\"jsonrpc\":\"2.0\",\"id\":" + (idStr.empty() ? "null" : idStr) + ",\"result\":null}";
+            lspSendMessage(resp);
+        } else if (method == "exit") {
+            return shutdownRequested ? 0 : 1;
+        } else if (method == "textDocument/didOpen") {
+            const auto uri = lspExtractJsonString(body, "uri");
+            const auto text = lspExtractJsonString(body, "text");
+            if (uri && text) lspPublishDiagnostics(*uri, *text, coreUnits);
+        } else if (method == "textDocument/didChange") {
+            const auto uri = lspExtractJsonString(body, "uri");
+            const size_t ccPos = body.find("\"contentChanges\"");
+            const auto text = (ccPos != std::string::npos) ? lspExtractJsonString(body, "text", ccPos) : std::nullopt;
+            if (uri && text) lspPublishDiagnostics(*uri, *text, coreUnits);
+        } else if (method == "textDocument/didSave") {
+            const auto uri = lspExtractJsonString(body, "uri");
+            if (uri) {
+                const std::string path = lspUriToPath(*uri);
+                std::ifstream f(path, std::ios::binary);
+                if (f) {
+                    std::ostringstream ss;
+                    ss << f.rdbuf();
+                    lspPublishDiagnostics(*uri, ss.str(), coreUnits);
+                }
+            }
+        } else if (method == "textDocument/didClose") {
+            const auto uri = lspExtractJsonString(body, "uri");
+            if (uri) {
+                lspSendMessage("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"" +
+                               lspJsonEscape(*uri) + "\",\"diagnostics\":[]}}");
+            }
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     bool useColor = true;
     for (int i = 1; i < argc; ++i) {
@@ -1977,6 +2227,37 @@ int main(int argc, char** argv) {
                 }
             }
             return EXIT_SUCCESS;
+        }
+        if (cmd == "keywords") {
+            for (const auto& [kw, kind] : Lexer::allKeywords()) {
+                const bool isType = (kind == TokenKind::KwInt || kind == TokenKind::KwLong ||
+                    kind == TokenKind::KwShort || kind == TokenKind::KwByte ||
+                    kind == TokenKind::KwUint || kind == TokenKind::KwUlong ||
+                    kind == TokenKind::KwUshort || kind == TokenKind::KwUbyte ||
+                    kind == TokenKind::KwFloat || kind == TokenKind::KwDouble ||
+                    kind == TokenKind::KwBool || kind == TokenKind::KwBit ||
+                    kind == TokenKind::KwSbit || kind == TokenKind::KwNone ||
+                    kind == TokenKind::KwAny);
+                std::cout << (isType ? "type:" : "kw:") << kw << "\n";
+            }
+            return EXIT_SUCCESS;
+        }
+        if (cmd == "lsp") {
+            DiagnosticRenderer renderer(false);
+            std::vector<LoadedUnit> coreUnits;
+            std::vector<const Program*> coreProgs;
+            const bool explicitStdDir = (std::getenv("KINET_STDLIB_DIR") != nullptr);
+            const std::filesystem::path stdKar = explicitStdDir ? std::filesystem::path{} : resolveStdlibKar(argv[0]);
+            if (!stdKar.empty() && loadAllStdlibFromKar(stdKar, renderer, coreUnits, coreProgs)) {
+                // Loaded immutable stdlib from kinet-std.kar
+            } else {
+                coreUnits.clear();
+                coreProgs.clear();
+                if (!loadAllStdlib(stdlibDir, renderer, coreUnits, coreProgs)) {
+                    return EXIT_FAILURE;
+                }
+            }
+            return runLspServer(coreUnits);
         }
         if (cmd == "run" || cmd == "check" || cmd == "build") {
             DiagnosticRenderer renderer(useColor);
