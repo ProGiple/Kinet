@@ -872,6 +872,10 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
             const std::filesystem::path outExe = outExePath.empty()
                 ? std::filesystem::path(files.back().stem().string() + defaultExt)
                 : std::filesystem::path(outExePath);
+            if (const auto parent = outExe.parent_path(); !parent.empty()) {
+                std::error_code ec;
+                std::filesystem::create_directories(parent, ec);
+            }
             AotBuildOptions aotOpts;
             aotOpts.emitLlvmOnly = emitLlvmOnly;
             aotOpts.target = effTarget;
@@ -893,6 +897,10 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
             return EXIT_SUCCESS;
         }
         const std::string outPath = outExePath.empty() ? (files.back().stem().string() + ".kbc") : outExePath;
+        if (const auto parent = std::filesystem::path(outPath).parent_path(); !parent.empty()) {
+            std::error_code ec;
+            std::filesystem::create_directories(parent, ec);
+        }
         if (!KbcSerializer::saveToFile(outPath, compiled.module)) {
             std::cerr << "Failed to write " << outPath << '\n';
             return EXIT_FAILURE;
