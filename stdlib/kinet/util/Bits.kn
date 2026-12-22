@@ -1,0 +1,553 @@
+namespace kinet.util;
+
+/// Educational and utility helper for bit manipulation, radix conversions (2..36),
+/// signed integer representations (sign-magnitude, ones' complement, two's complement),
+/// Boolean truth tables (SDNF/SKNF), and Karnaugh maps (АЛОВТ).
+public class Bits {
+    // === Masks & Single-Bit Operations ===
+
+    /// Returns a bitmask with the lowest `width` bits set to 1 (for 1..62).
+    public class-manage mask (int) {
+        -arg width: int;
+
+        if width <= 0 => return 0;
+        if width >= 31 => return -1;
+        return (1 << width) - 1;
+    }
+
+    /// Returns `0` or `1` for bit at `index` (LSB-first: index 0 is the least significant bit).
+    public class-manage getBit (int) {
+        -arg value: int;
+        -arg index: int;
+
+        if index < 0 => return 0;
+        return (value >> index) & 1;
+    }
+
+    /// Returns `true` if bit at `index` is set to 1.
+    public class-manage testBit (bool) {
+        -arg value: int;
+        -arg index: int;
+
+        return (Bits.getBit <- value, index) == 1;
+    }
+
+    /// Sets bit at `index` to 1.
+    public class-manage setBit (int) {
+        -arg value: int;
+        -arg index: int;
+
+        if index < 0 => return value;
+        return value | (1 << index);
+    }
+
+    /// Clears bit at `index` to 0.
+    public class-manage clearBit (int) {
+        -arg value: int;
+        -arg index: int;
+
+        if index < 0 => return value;
+        bitMask = 1 << index;
+        return value - (value & bitMask);
+    }
+
+    /// Flips bit at `index` (0 -> 1, 1 -> 0).
+    public class-manage toggleBit (int) {
+        -arg value: int;
+        -arg index: int;
+
+        if index < 0 => return value;
+        bitMask = 1 << index;
+        if (value & bitMask) != 0 => return value - bitMask;
+        return value | bitMask;
+    }
+
+    /// Bitwise XOR computed via `(a | b) - (a & b)`.
+    public class-manage xor (int) {
+        -arg a: int;
+        -arg b: int;
+
+        return (a | b) - (a & b);
+    }
+
+    /// Bitwise NOT within the lowest `width` bits.
+    public class-manage notBits (int) {
+        -arg value: int;
+        -arg width: int;
+
+        m = Bits.mask <- width;
+        if m == -1 => return -1 - value;
+        return m - (value & m);
+    }
+
+    /// Counts how many bits are set to 1 in the lowest `width` bits.
+    public class-manage popCount (int) {
+        -arg value: int;
+        -arg width: int;
+
+        count: int = 0;
+        for i in 0 ..< width {
+            if ((value >> i) & 1) == 1 {
+                count = count + 1;
+            }
+        }
+        return count;
+    }
+
+    /// Counts leading zero bits in the lowest `width` bits.
+    public class-manage leadingZeros (int) {
+        -arg value: int;
+        -arg width: int;
+
+        count: int = 0;
+        i: int = width - 1;
+        while i >= 0do {
+            if ((value >> i) & 1) == 1 => return count;
+            count = count + 1;
+            i = i - 1;
+        }
+        return count;
+    }
+
+    /// Counts trailing zero bits in the lowest `width` bits.
+    public class-manage trailingZeros (int) {
+        -arg value: int;
+        -arg width: int;
+
+        count: int = 0;
+        for i in 0 ..< width {
+            if ((value >> i) & 1) == 1 => return count;
+            count = count + 1;
+        }
+        return count;
+    }
+
+    /// Circular left shift within `width` bits.
+    public class-manage rotl (int) {
+        -arg value: int;
+        -arg shift: int;
+        -arg width: int;
+
+        if width <= 0 => return 0;
+        m = Bits.mask <- width;
+        s = shift % width;
+        if s < 0 => s = s + width;
+        v = value & m;
+        return ((v << s) | (v >> (width - s))) & m;
+    }
+
+    /// Circular right shift within `width` bits.
+    public class-manage rotr (int) {
+        -arg value: int;
+        -arg shift: int;
+        -arg width: int;
+
+        if width <= 0 => return 0;
+        m = Bits.mask <- width;
+        s = shift % width;
+        if s < 0 => s = s + width;
+        v = value & m;
+        return ((v >> s) | (v << (width - s))) & m;
+    }
+
+    // === Bit Array Conversions (LSB-first) ===
+
+    /// Returns the exact minimum number of bits required to represent non-negative `value` (`0` -> `1`).
+    public class-manage minBitWidth (int) {
+        -arg value: int;
+
+        v: int = value;
+        if v < 0 => v = -v;
+        if v == 0 => return 1;
+        w: int = 0;
+        while v > 0do {
+            w = w + 1;
+            v = v >> 1;
+        }
+        return w;
+    }
+
+    /// Converts non-negative `value` into an LSB-first array of 0/1 bits of exact minimum length.
+    public class-manage toBits (int[]) {
+        -arg value: int;
+
+        w = Bits.minBitWidth <- value;
+        return Bits.toBitsWidth <- value, w;
+    }
+
+    /// Converts `value` into an LSB-first array of 0/1 bits of fixed length `width`.
+    public class-manage toBitsWidth (int[]) {
+        -arg value: int;
+        -arg width: int;
+
+        if width <= 0 => return [];
+        res: int[] = new int[width];
+        for i in 0 ..< width {
+            res[i] = (value >> i) & 1;
+        }
+        return res;
+    }
+
+    /// Reconstructs an integer from an LSB-first array of 0/1 bits.
+    public class-manage fromBits (int) {
+        -arg bits: int[];
+
+        acc: int = 0;
+        for i in 0 ..< bits.len {
+            if bits[i] != 0 {
+                acc = acc | (1 << i);
+            }
+        }
+        return acc;
+    }
+
+    // === Radix Conversions (2..36) & Step-by-Step Explanations ===
+
+    private class-manage digitChar (string) {
+        -arg d: int;
+
+        digits: string = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        if d < 0 || d >= 36 => return "?";
+        return digits.substring <- d, d + 1;
+    }
+
+    private class-manage digitValue (int) {
+        -arg ch: string;
+
+        digits: string = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        u = ch.toUpperCase;
+        for i in 0 ..< 36 {
+            if (digits.substring <- i, i + 1) == u => return i;
+        }
+        return -1;
+    }
+
+    /// Formats `value` as an MSB-first binary string padded to `width` bits.
+    public class-manage toBin (string) {
+        -arg value: int;
+        -arg width: int;
+
+        out: string = "";
+        for idx in 0 ..< width {
+            i = width - 1 - idx;
+            b = (value >> i) & 1;
+            out = out + "$[b]";
+        }
+        return out;
+    }
+
+    /// Formats `value` as an MSB-first binary string split into groups of `groupSize` (e.g., 4).
+    public class-manage toBinGrouped (string) {
+        -arg value: int;
+        -arg width: int;
+        -arg groupSize: int;
+
+        raw = Bits.toBin <- value, width;
+        if groupSize <= 0 => return raw;
+        out: string = "";
+        for i in 0 ..< raw.len {
+            rem = (raw.len - i) % groupSize;
+            if i > 0 && rem == 0 {
+                out = out + " ";
+            }
+            out = out + (raw.substring <- i, i + 1);
+        }
+        return out;
+    }
+
+    /// Converts integer `value` to a string in radix `base` (2..36).
+    public class-manage toBase (string) {
+        -arg value: int;
+        -arg base: int;
+
+        if base < 2 || base > 36 => return "";
+        if value == 0 => return "0";
+        neg: bool = value < 0;
+        v: int = value;
+        if neg => v = -v;
+        rev: string = "";
+        while v > 0do {
+            rem = v % base;
+            rev = (Bits.digitChar <- rem) + rev;
+            v = v / base;
+        }
+        if neg => return "-" + rev;
+        return rev;
+    }
+
+    /// Parses a string in radix `base` (2..36) into an integer.
+    public class-manage fromBase (int) {
+        -arg text: string;
+        -arg base: int;
+
+        if base < 2 || base > 36 || text.len == 0 => return 0;
+        start: int = 0;
+        neg: bool = false;
+        first = text.substring <- 0, 1;
+        if first == "-" {
+            neg = true;
+            start = 1;
+        }
+        acc: int = 0;
+        for i in start ..< text.len {
+            ch = text.substring <- i, i + 1;
+            if ch != "_" && ch != " " {
+                dv = Bits.digitValue <- ch;
+                if dv < 0 || dv >= base => break;
+                acc = acc * base + dv;
+            }
+        }
+        if neg => return -acc;
+        return acc;
+    }
+
+    /// Returns a step-by-step explanation of converting `value` from decimal to radix `base`.
+    public class-manage explainToBase (string) {
+        -arg value: int;
+        -arg base: int;
+
+        if base < 2 || base > 36 => return "Base must be in 2..36";
+        if value == 0 => return "0 (base 10) = 0 (base $[base])";
+        v: int = value;
+        if v < 0 => v = -v;
+        log: string = "Converting $[value] (base 10) -> base $[base]:\n";
+        while v > 0do {
+            q = v / base;
+            rem = v % base;
+            dc = Bits.digitChar <- rem;
+            log = log + "  $[v] / $[base] = $[q], rem = $[rem] ($[dc])\n";
+            v = q;
+        }
+        res = Bits.toBase <- value, base;
+        log = log + "Read remainders bottom-to-top => $[res]";
+        return log;
+    }
+
+    /// Returns a step-by-step explanation of converting `text` from radix `base` to decimal.
+    public class-manage explainFromBase (string) {
+        -arg text: string;
+        -arg base: int;
+
+        if base < 2 || base > 36 => return "Base must be in 2..36";
+        log: string = "Converting '$[text]' (base $[base]) -> base 10:\n";
+        n = text.len;
+        total: int = 0;
+        for i in 0 ..< n {
+            ch = text.substring <- i, i + 1;
+            dv = Bits.digitValue <- ch;
+            pow = n - 1 - i;
+            weight: int = 1;
+            for p in 0 ..< pow {
+                weight = weight * base;
+            }
+            term = dv * weight;
+            total = total + term;
+            log = log + "  $[ch] ($[dv]) * $[base]^$[pow] = $[term]\n";
+        }
+        log = log + "Sum => $[total]";
+        return log;
+    }
+
+    // === Signed Integer Representations (АЛОВТ) ===
+
+    /// Sign-magnitude representation (прямой код) of `value` in `width` bits.
+    public class-manage signMagnitude (string) {
+        -arg value: int;
+        -arg width: int;
+
+        if width <= 1 => return Bits.toBin <- value, width;
+        if value >= 0 => return Bits.toBin <- value, width;
+        mag = -value;
+        magBits = Bits.toBin <- mag, width - 1;
+        return "1" + magBits;
+    }
+
+    /// Ones' complement representation (обратный код) of `value` in `width` bits.
+    public class-manage onesComplement (string) {
+        -arg value: int;
+        -arg width: int;
+
+        if value >= 0 => return Bits.toBin <- value, width;
+        mag = -value;
+        inv = Bits.notBits <- mag, width;
+        return Bits.toBin <- inv, width;
+    }
+
+    /// Two's complement representation (дополнительный код) of `value` in `width` bits.
+    public class-manage twosComplement (string) {
+        -arg value: int;
+        -arg width: int;
+
+        return Bits.toBin <- value, width;
+    }
+
+    /// Prints all three signed representations (direct, ones' complement, two's complement).
+    public class-manage explainSigned (string) {
+        -arg value: int;
+        -arg width: int;
+
+        sm = Bits.signMagnitude <- value, width;
+        oc = Bits.onesComplement <- value, width;
+        tc = Bits.twosComplement <- value, width;
+        return "Value $[value] in $[width] bits:\n" +
+               "  Direct (sign-magnitude): $[sm]\n" +
+               "  Ones' complement:        $[oc]\n" +
+               "  Two's complement:        $[tc]";
+    }
+
+    // === Truth Tables, SDNF, SKNF & Karnaugh Maps ===
+
+    private class-manage varName (string) {
+        -arg idx: int;
+
+        names: string = "ABCDEFGH";
+        if idx >= 0 && idx < 8 => return names.substring <- idx, idx + 1;
+        return "x$[idx]";
+    }
+
+    /// Formats a truth table for `varCount` variables given `outputs` (array of 0/1 of length 2^varCount).
+    public class-manage truthTable (string) {
+        -arg varCount: int;
+        -arg outputs: int[];
+
+        rows = 1 << varCount;
+        header: string = "";
+        for v in 0 ..< varCount {
+            header = header + (Bits.varName <- v) + " ";
+        }
+        out: string = header + "| F\n";
+        limit = rows;
+        if outputs.len < limit => limit = outputs.len;
+        for r in 0 ..< limit {
+            line: string = "";
+            for v in 0 ..< varCount {
+                shift = varCount - 1 - v;
+                b = (r >> shift) & 1;
+                line = line + "$[b] ";
+            }
+            fv = 0;
+            if outputs[r] != 0 => fv = 1;
+            out = out + line + "| $[fv]\n";
+        }
+        return out;
+    }
+
+    /// Builds SDNF (СДНФ) formula from output vector of length 2^varCount.
+    public class-manage buildSdnf (string) {
+        -arg varCount: int;
+        -arg outputs: int[];
+
+        rows = 1 << varCount;
+        terms: string = "";
+        first: bool = true;
+        limit = rows;
+        if outputs.len < limit => limit = outputs.len;
+        for r in 0 ..< limit {
+            if outputs[r] != 0 {
+                term: string = "";
+                for v in 0 ..< varCount {
+                    shift = varCount - 1 - v;
+                    vn = Bits.varName <- v;
+                    if ((r >> shift) & 1) == 1 {
+                        term = term + vn;
+                    } else {
+                        term = term + "!" + vn;
+                    }
+                }
+                if first {
+                    terms = term;
+                    first = false;
+                } else {
+                    terms = terms + " v " + term;
+                }
+            }
+        }
+        if first => return "0";
+        return terms;
+    }
+
+    /// Builds SKNF (СКНФ) formula from output vector of length 2^varCount.
+    public class-manage buildSknf (string) {
+        -arg varCount: int;
+        -arg outputs: int[];
+
+        rows = 1 << varCount;
+        terms: string = "";
+        first: bool = true;
+        limit = rows;
+        if outputs.len < limit => limit = outputs.len;
+        for r in 0 ..< limit {
+            if outputs[r] == 0 {
+                clause: string = "(";
+                for v in 0 ..< varCount {
+                    if v > 0 => clause = clause + " v ";
+                    shift = varCount - 1 - v;
+                    vn = Bits.varName <- v;
+                    if ((r >> shift) & 1) == 0 {
+                        clause = clause + vn;
+                    } else {
+                        clause = clause + "!" + vn;
+                    }
+                }
+                clause = clause + ")";
+                if first {
+                    terms = clause;
+                    first = false;
+                } else {
+                    terms = terms + " & " + clause;
+                }
+            }
+        }
+        if first => return "1";
+        return terms;
+    }
+
+    /// Renders a Gray-coded Karnaugh map for 2, 3, or 4 variables.
+    public class-manage karnaughMap (string) {
+        -arg varCount: int;
+        -arg outputs: int[];
+
+        if varCount == 2 {
+            f0 = outputs[0]; f1 = outputs[1]; f2 = outputs[2]; f3 = outputs[3];
+            return "A\\B | 0 | 1\n" +
+                   "----+---+---\n" +
+                   "  0 | $[f0] | $[f1]\n" +
+                   "  1 | $[f2] | $[f3]\n";
+        }
+        if varCount == 3 {
+            cols: int[] = [0, 1, 3, 2];
+            out: string = "A\\BC | 00 | 01 | 11 | 10\n" +
+                          "-----+----+----+----+----\n";
+            for a in 0 ..< 2 {
+                row: string = "   $[a] |";
+                for c in 0 ..< 4 {
+                    idx = (a << 2) | cols[c];
+                    fv = 0;
+                    if idx < outputs.len && outputs[idx] != 0 => fv = 1;
+                    row = row + "  $[fv] |";
+                }
+                out = out + row + "\n";
+            }
+            return out;
+        }
+        if varCount == 4 {
+            gray: int[] = [0, 1, 3, 2];
+            labels: string[] = ["00", "01", "11", "10"];
+            out: string = "AB\\CD | 00 | 01 | 11 | 10\n" +
+                          "------+----+----+----+----\n";
+            for r in 0 ..< 4 {
+                rl = labels[r];
+                row: string = "   $[rl] |";
+                for c in 0 ..< 4 {
+                    idx = (gray[r] << 2) | gray[c];
+                    fv = 0;
+                    if idx < outputs.len && outputs[idx] != 0 => fv = 1;
+                    row = row + "  $[fv] |";
+                }
+                out = out + row + "\n";
+            }
+            return out;
+        }
+        return "Karnaugh map supports 2, 3, or 4 variables.";
+    }
+}

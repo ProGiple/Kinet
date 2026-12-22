@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kinet/core/Target.hpp"
 #include "kinet/frontend/Ast.hpp"
 #include "kinet/sema/Marks.hpp"
 #include "kinet/sema/SemaContext.hpp"
@@ -23,6 +24,12 @@ public:
 
     explicit TypeChecker(bool checkInfiniteLoops = true) noexcept
         : checkInfiniteLoops_(checkInfiniteLoops) {}
+
+    void setTarget(core::TargetSpec target) noexcept {
+        targetSpec_ = target;
+        targetExplicitlySet_ = true;
+    }
+    const core::TargetSpec& target() const noexcept { return targetSpec_; }
 
     void setProcessorBinder(ProcessorBinder binder) noexcept { processorBinder_ = std::move(binder); }
 
@@ -72,6 +79,7 @@ private:
     void markExceptionalHandled(const frontend::Expr& expr) noexcept;
     void warnIfUncheckedExceptional(const frontend::Expr& expr, core::Span span);
     void registerUserMark(const frontend::ClassDecl& cls, ClassSymbol& sym);
+    const MarkDefinition* resolveMarkDefinition(std::string_view markName, core::Span span, bool reportIfMissing = true);
     bool isAllowedMarkFieldType(TypeID type) const noexcept;
     bool matchMarkArgs(const MarkDefinition& def,
                        const frontend::Mark& mark,
@@ -104,10 +112,10 @@ private:
                       const std::vector<frontend::Mark>& stmtMarks,
                       core::Span span);
     void checkIfStmt(const frontend::IfStmt& stmt);
-    void checkWhileStmt(const frontend::WhileStmt& stmt, core::Span span);
-    void checkDoWhileStmt(const frontend::DoWhileStmt& stmt, core::Span span);
-    void checkForCStmt(const frontend::ForCStmt& stmt, core::Span span);
-    void checkForInStmt(const frontend::ForInStmt& stmt);
+    void checkWhileStmt(const frontend::Stmt& stmtNode, const frontend::WhileStmt& stmt, core::Span span);
+    void checkDoWhileStmt(const frontend::Stmt& stmtNode, const frontend::DoWhileStmt& stmt, core::Span span);
+    void checkForCStmt(const frontend::Stmt& stmtNode, const frontend::ForCStmt& stmt, core::Span span);
+    void checkForInStmt(const frontend::Stmt& stmtNode, const frontend::ForInStmt& stmt);
     void checkTryStmt(const frontend::TryStmt& stmt);
     void checkDeleteStmt(const frontend::DeleteStmt& stmt, core::Span span);
     void checkLoopControlStmt(const frontend::LoopControlStmt& stmt, core::Span span);
@@ -138,13 +146,19 @@ private:
     void checkFieldInits(TypeID targetType, const std::vector<frontend::CallArg>& inits, core::Span span);
     TypeID checkLiteralExpr(const frontend::LiteralExpr& expr);
     TypeID checkIdentExpr(const frontend::Expr& exprNode, const frontend::IdentExpr& expr, TypeID expectedType);
-    TypeID checkUnaryExpr(const frontend::UnaryExpr& expr, core::Span span);
+    TypeID checkUnaryExpr(const frontend::Expr& exprNode, const frontend::UnaryExpr& expr, core::Span span);
     TypeID checkBinaryExpr(const frontend::Expr& exprNode, const frontend::BinaryExpr& expr, core::Span span);
     TypeID checkTernaryExpr(const frontend::TernaryExpr& expr, core::Span span, TypeID expectedType);
     TypeID checkMemberExpr(const frontend::Expr& exprNode, const frontend::MemberExpr& expr, TypeID expectedType);
     TypeID checkIndexExpr(const frontend::Expr& exprNode, const frontend::IndexExpr& expr, core::Span span);
     TypeID checkCallExpr(const frontend::CallExpr& expr, core::Span span, TypeID expectedType);
-    TypeID checkNewExpr(const frontend::Expr& exprNode, const frontend::NewExpr& expr);
+    TypeID checkNewExpr(const frontend::Expr& exprNode, const frontend::NewExpr& expr, TypeID expectedType = kErrorType);
+    TypeID resolveNewType(const frontend::NewExpr& nw, TypeID expectedType, core::Span span);
+    TypeID instantiateGenericClass(const ClassSymbol* baseSym,
+                                   const std::vector<TypeID>& argTids,
+                                   const std::vector<frontend::TypeRef>& argRefs,
+                                   core::Span span);
+    frontend::TypeRef typeIdToTypeRef(TypeID tid, core::Span span);
     TypeID checkUnifierExpr(const frontend::Expr& exprNode, const frontend::UnifierExpr& expr, TypeID expectedType);
     TypeID checkCastExpr(const frontend::CastExpr& expr, core::Span span, TypeID expectedType);
     TypeID checkArrayLiteralExpr(const frontend::ArrayLiteralExpr& expr, core::Span span, TypeID expectedType);
@@ -154,6 +168,13 @@ private:
     TypeID checkCopyExpr(const frontend::CopyExpr& expr);
     TypeID checkWaitExpr(const frontend::WaitExpr& expr, core::Span span);
     TypeID checkLambdaExpr(const frontend::LambdaExpr& expr, core::Span span, TypeID expectedType);
+    TypeID tryResolveMethodRef(const frontend::Expr& exprNode,
+                               TypeID ownerType,
+                               std::string_view methodName,
+                               TypeID expectedType,
+                               bool allowInstance,
+                               bool allowStatic,
+                               bool isImplicitThis);
     TypeID checkExceptionalWrapExpr(const frontend::ExceptionalWrapExpr& expr, core::Span span, TypeID expectedType);
     TypeID checkCascadeExpr(const frontend::Expr& exprNode, const frontend::CascadeExpr& expr, TypeID expectedType);
 
@@ -174,7 +195,8 @@ private:
                                                           std::optional<std::string_view> unifier) const;
     std::optional<ResolvedOverload> matchOverloadArgs(const MethodSig& sig,
                                                       const std::vector<frontend::CallArg>& args,
-                                                      const std::vector<TypeID>& argTypes) const;
+                                                      const std::vector<TypeID>& argTypes,
+                                                      TypeID receiverType = kErrorType);
     TypeID invokeMethodOnReceiver(const frontend::Expr* callSite,
                                   TypeID receiverType,
                                   std::string_view methodName,
@@ -214,6 +236,9 @@ private:
     bool isLockTarget(const frontend::Expr& expr) const noexcept;
     bool isSubtypeOf(TypeID sub, TypeID super) const noexcept;
     bool isAssignableWithHierarchy(TypeID target, TypeID source) const noexcept;
+    bool containsSelfType(TypeID tid) const noexcept;
+    TypeID substituteSelf(TypeID tid, TypeID selfType);
+    bool typesMatchWithSelf(TypeID a, TypeID aSelf, TypeID b, TypeID bSelf) const noexcept;
     MemoryColor inferExprColor(const frontend::Expr& expr, TypeID type) const noexcept;
     bool checkColorCompatible(ParamMode expected, MemoryColor actual, TypeID argType, core::Span span);
     void validateAndTransferOwnership(MemoryColor targetColor,
@@ -223,7 +248,9 @@ private:
 
     void checkObviousInfiniteLoop(const frontend::Expr& cond,
                                   const frontend::Stmt& body,
+                                  const frontend::Stmt* init,
                                   const frontend::Expr* step,
+                                  bool allowInfinite,
                                   core::Span span);
     void markTemplateLambdaCapturesUsed(const frontend::LambdaExpr& expr);
 
@@ -233,7 +260,11 @@ private:
                      std::string secondaryLabel = {});
     void reportWarning(std::string message, core::Span span);
 
+    bool matchesTargetMark(const std::vector<frontend::Mark>& marks) const;
+
     bool checkInfiniteLoops_ = true;
+    core::TargetSpec targetSpec_ = core::TargetSpec::host();
+    bool targetExplicitlySet_ = false;
     ProcessorBinder processorBinder_{};
     MarkRegistry marks_{};
     SemaContext ctx_{};
@@ -261,6 +292,7 @@ private:
     std::unordered_set<const MethodSig*> checkedMethods_{};
     std::vector<std::string_view> activeMethodGenericParams_{};
     uint64_t nextGenericMethodId_ = 1;
+    bool inSignatureType_ = false;
 };
 
 }

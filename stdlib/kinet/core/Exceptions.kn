@@ -111,13 +111,8 @@ public class ObjectIsExceptionOccuredException {
 public lock class Exceptional<T> {
     lock field err: Exception? = null;
 
-    hasException (bool) {
-        return err != null;
-    }
-
-    exception (Exception?) {
-        return err;
-    }
+    hasException (bool) => err != null;
+    exception (Exception?) => err;
 
     *native
     suppress {}

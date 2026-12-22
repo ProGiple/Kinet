@@ -1,0 +1,143 @@
+namespace kinet.core;
+
+/// Auto-boxed wrapper for `int` values when passed dynamically as an operator template or intersection type.
+public class BoxedInt {
+    public field val: int = 0;
+
+    constructor {
+        -arg v: int = 0;
+        this.val = v;
+    }
+
+    public operator+ (this) { -arg other: this; return new BoxedInt <- (this.val + other.val); }
+    public operator- (this) { -arg other: this; return new BoxedInt <- (this.val - other.val); }
+    public operator- (this) => new BoxedInt <- (0 - this.val);
+    public operator* (this) { -arg other: this; return new BoxedInt <- (this.val * other.val); }
+    public operator/ (this) { -arg other: this; return new BoxedInt <- (this.val / other.val); }
+    public operator% (this) { -arg other: this; return new BoxedInt <- (this.val % other.val); }
+    public operator** (this) { -arg other: this; return new BoxedInt <- (this.val ** other.val); }
+    public operator== (bool) { -arg other: this; return this.val == other.val; }
+    public operator!= (bool) { -arg other: this; return this.val != other.val; }
+    public operator< (bool) { -arg other: this; return this.val < other.val; }
+    public operator<= (bool) { -arg other: this; return this.val <= other.val; }
+    public operator> (bool) { -arg other: this; return this.val > other.val; }
+    public operator>= (bool) { -arg other: this; return this.val >= other.val; }
+    public operator& (this) { -arg other: this; return new BoxedInt <- (this.val & other.val); }
+    public operator| (this) { -arg other: this; return new BoxedInt <- (this.val | other.val); }
+    public operator<< (this) { -arg bits: int; return new BoxedInt <- (this.val << bits); }
+    public operator>> (this) { -arg bits: int; return new BoxedInt <- (this.val >> bits); }
+    public toString (string) => this.val.toString;
+}
+
+/// Auto-boxed wrapper for `long` values when passed dynamically as an operator template or intersection type.
+public class BoxedLong {
+    public field val: long = 0L;
+
+    constructor {
+        -arg v: long = 0L;
+        this.val = v;
+    }
+
+    public operator+ (this) { -arg other: this; return new BoxedLong <- (this.val + other.val); }
+    public operator- (this) { -arg other: this; return new BoxedLong <- (this.val - other.val); }
+    public operator- (this) => new BoxedLong <- (0L - this.val);
+    public operator* (this) { -arg other: this; return new BoxedLong <- (this.val * other.val); }
+    public operator/ (this) { -arg other: this; return new BoxedLong <- (this.val / other.val); }
+    public operator% (this) { -arg other: this; return new BoxedLong <- (this.val % other.val); }
+    public operator** (this) { -arg other: this; return new BoxedLong <- (this.val ** other.val); }
+    public operator== (bool) { -arg other: this; return this.val == other.val; }
+    public operator!= (bool) { -arg other: this; return this.val != other.val; }
+    public operator< (bool) { -arg other: this; return this.val < other.val; }
+    public operator<= (bool) { -arg other: this; return this.val <= other.val; }
+    public operator> (bool) { -arg other: this; return this.val > other.val; }
+    public operator>= (bool) { -arg other: this; return this.val >= other.val; }
+    public operator& (this) { -arg other: this; return new BoxedLong <- (this.val & other.val); }
+    public operator| (this) { -arg other: this; return new BoxedLong <- (this.val | other.val); }
+    public operator<< (this) { -arg bits: int; return new BoxedLong <- (this.val << (bits as long)); }
+    public operator>> (this) { -arg bits: int; return new BoxedLong <- (this.val >> (bits as long)); }
+    public toString (string) => this.val.toString;
+}
+
+/// Auto-boxed wrapper for `double` values when passed dynamically as an operator template or intersection type.
+public class BoxedDouble {
+    public field val: double = 0.0;
+
+    constructor {
+        -arg v: double = 0.0;
+        this.val = v;
+    }
+
+    public operator+ (this) { -arg other: this; return new BoxedDouble <- (this.val + other.val); }
+    public operator- (this) { -arg other: this; return new BoxedDouble <- (this.val - other.val); }
+    public operator- (this) => new BoxedDouble <- (0.0 - this.val);
+    public operator* (this) { -arg other: this; return new BoxedDouble <- (this.val * other.val); }
+    public operator/ (this) { -arg other: this; return new BoxedDouble <- (this.val / other.val); }
+    public operator% (this) { -arg other: this; return new BoxedDouble <- (this.val % other.val); }
+    public operator** (this) { -arg other: this; return new BoxedDouble <- (this.val ** other.val); }
+    public operator== (bool) { -arg other: this; return this.val == other.val; }
+    public operator!= (bool) { -arg other: this; return this.val != other.val; }
+    public operator< (bool) { -arg other: this; return this.val < other.val; }
+    public operator<= (bool) { -arg other: this; return this.val <= other.val; }
+    public operator> (bool) { -arg other: this; return this.val > other.val; }
+    public operator>= (bool) { -arg other: this; return this.val >= other.val; }
+    public toString (string) => this.val.toString;
+}
+
+/// Auto-boxed wrapper for `float` values when passed dynamically as an operator template or intersection type.
+public class BoxedFloat {
+    public field val: float = 0.0;
+
+    constructor {
+        -arg v: float = 0.0;
+        this.val = v;
+    }
+
+    public operator+ (this) { -arg other: this; return new BoxedFloat <- (this.val + other.val); }
+    public operator- (this) { -arg other: this; return new BoxedFloat <- (this.val - other.val); }
+    public operator- (this) => new BoxedFloat <- ((0.0 as float) - this.val);
+    public operator* (this) { -arg other: this; return new BoxedFloat <- (this.val * other.val); }
+    public operator/ (this) { -arg other: this; return new BoxedFloat <- (this.val / other.val); }
+    public operator% (this) { -arg other: this; return new BoxedFloat <- (this.val % other.val); }
+    public operator** (this) { -arg other: this; return new BoxedFloat <- (this.val ** other.val); }
+    public operator== (bool) { -arg other: this; return this.val == other.val; }
+    public operator!= (bool) { -arg other: this; return this.val != other.val; }
+    public operator< (bool) { -arg other: this; return this.val < other.val; }
+    public operator<= (bool) { -arg other: this; return this.val <= other.val; }
+    public operator> (bool) { -arg other: this; return this.val > other.val; }
+    public operator>= (bool) { -arg other: this; return this.val >= other.val; }
+    public toString (string) => this.val.toString;
+}
+
+/// Auto-boxed wrapper for `bool` values when passed dynamically as an operator template or intersection type.
+public class BoxedBool {
+    public field val: bool = false;
+
+    constructor {
+        -arg v: bool = false;
+        this.val = v;
+    }
+
+    public operator== (bool) { -arg other: this; return this.val == other.val; }
+    public operator!= (bool) { -arg other: this; return this.val != other.val; }
+    public operator! (this) => new BoxedBool <- (!this.val);
+    public toString (string) => this.val.toString;
+}
+
+/// Auto-boxed wrapper for `string` values when passed dynamically as an operator template or intersection type.
+public class BoxedString {
+    public field val: string = "";
+
+    constructor {
+        -arg v: string = "";
+        this.val = v;
+    }
+
+    public operator+ (this) { -arg other: this; return new BoxedString <- (this.val + other.val); }
+    public operator== (bool) { -arg other: this; return this.val == other.val; }
+    public operator!= (bool) { -arg other: this; return this.val != other.val; }
+    public operator< (bool) { -arg other: this; return this.val < other.val; }
+    public operator<= (bool) { -arg other: this; return this.val <= other.val; }
+    public operator> (bool) { -arg other: this; return this.val > other.val; }
+    public operator>= (bool) { -arg other: this; return this.val >= other.val; }
+    public toString (string) => this.val;
+}

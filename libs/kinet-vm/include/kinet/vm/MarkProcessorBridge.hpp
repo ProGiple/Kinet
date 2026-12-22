@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <iostream>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -486,7 +487,8 @@ inline frontend::ExprPtr tryFoldTemplateExpr(const frontend::Expr* src,
         return nullptr;
     }
     const frontend::MemberExpr* mem = std::get_if<frontend::MemberExpr>(&src->node);
-    if (const auto* call = std::get_if<frontend::CallExpr>(&src->node)) {
+    const frontend::CallExpr* call = std::get_if<frontend::CallExpr>(&src->node);
+    if (call) {
         mem = std::get_if<frontend::MemberExpr>(&call->callee->node);
     }
     if (mem && mem->member == "select") {
@@ -494,6 +496,24 @@ inline frontend::ExprPtr tryFoldTemplateExpr(const frontend::Expr* src,
             for (const auto& cap : tpl->captures) {
                 if (cap.name == id->name && cap.isHandle) {
                     if (auto folded = makeFoldedSelect(cap, semaCtx, st, src->span)) return folded;
+                }
+            }
+        }
+    }
+    if (call && mem && mem->member == "set" && !call->args.empty()) {
+        if (const auto* id = std::get_if<frontend::IdentExpr>(&mem->object->node)) {
+            for (const auto& cap : tpl->captures) {
+                if (cap.name == id->name && cap.isHandle) {
+                    if (auto lhs = makeFoldedSelect(cap, semaCtx, st, src->span)) {
+                        const frontend::Expr* valExpr = (call->args.size() >= 2)
+                            ? call->args[1].value.get()
+                            : call->args[0].value.get();
+                        return frontend::makeExpr(src->span, frontend::BinaryExpr{
+                            .left = std::move(lhs),
+                            .op = frontend::TokenKind::Assign,
+                            .right = cloneExpr(valExpr, tpl, semaCtx, st)
+                        });
+                    }
                 }
             }
         }
@@ -641,7 +661,8 @@ inline frontend::ExprPtr cloneExpr(const frontend::Expr* src,
         } else if constexpr (std::is_same_v<T, frontend::NewExpr>) {
             return frontend::makeExpr(src->span, frontend::NewExpr{
                 .type = cloneTypeRef(node.type, semaCtx),
-                .unifier = node.unifier
+                .unifier = node.unifier,
+                .isInferredType = node.isInferredType
             });
         } else if constexpr (std::is_same_v<T, frontend::UnifierExpr>) {
             return frontend::makeExpr(src->span, frontend::UnifierExpr{
@@ -822,7 +843,8 @@ inline const frontend::Stmt* instantiateTemplateBlock(ProcessorState& st,
                                                     const ir::BytecodeModule& mod,
                                                     sema::SemaContext* semaCtx,
                                                     uint64_t tplHandle,
-                                                    core::Span span) {
+                                                    core::Span span,
+                                                    bool wrapExprAsReturn = false) {
     auto tpl = resolveTemplate(st, mod, tplHandle);
     if (!tpl || !tpl->lambda || tpl->lambda->methods.empty()) return nullptr;
     const auto& lm = tpl->lambda->methods[0];
@@ -831,9 +853,15 @@ inline const frontend::Stmt* instantiateTemplateBlock(ProcessorState& st,
         cloned = cloneStmt(lm.body.get(), &(*tpl), semaCtx, st);
     } else if (lm.exprBody) {
         frontend::BlockStmt blk;
-        blk.statements.push_back(frontend::makeStmt(span, frontend::ExprStmt{
-            .expr = cloneExpr(lm.exprBody.get(), &(*tpl), semaCtx, st)
-        }));
+        if (wrapExprAsReturn) {
+            frontend::ReturnStmt rs;
+            rs.values.push_back(cloneExpr(lm.exprBody.get(), &(*tpl), semaCtx, st));
+            blk.statements.push_back(frontend::makeStmt(span, std::move(rs)));
+        } else {
+            blk.statements.push_back(frontend::makeStmt(span, frontend::ExprStmt{
+                .expr = cloneExpr(lm.exprBody.get(), &(*tpl), semaCtx, st)
+            }));
+        }
         cloned = frontend::makeStmt(span, std::move(blk));
     }
     if (!cloned) return nullptr;
@@ -1460,7 +1488,9 @@ inline bool handleCompileTargetHostCall(sema::SemaContext* semaCtx,
             case HostFuncId::ArgHasDefault:  storeBool(ad.defaultTplHandle.has_value()); return true;
             case HostFuncId::ArgMemoryColor: baseRegs[0] = enumVal(procMod.memoryColorEnumGlobalBase, paramModeToOrd(ad.mode)); return true;
             case HostFuncId::ArgSelect:
-            case HostFuncId::ArgSelectZero:  baseRegs[0] = 0u; return true;
+            case HostFuncId::ArgSelectZero:
+            case HostFuncId::ArgSet:
+            case HostFuncId::ArgSetZero:     baseRegs[0] = 0u; return true;
             default: break;
         }
     }
@@ -1912,7 +1942,8 @@ inline bool handleCompileTargetHostCall(sema::SemaContext* semaCtx,
             }
         }
         if (pm.bodyTplHandle.has_value()) {
-            if (const frontend::Stmt* bs = instantiateTemplateBlock(st, procMod, semaCtx, *pm.bodyTplHandle, diagSpan)) {
+            const bool wrapRet = (pm.sig.returnType != sema::kNoneType);
+            if (const frontend::Stmt* bs = instantiateTemplateBlock(st, procMod, semaCtx, *pm.bodyTplHandle, diagSpan, wrapRet)) {
                 pm.sig.generatedPrepends.push_back(bs);
             }
         }
@@ -2641,6 +2672,8 @@ inline bool handleCompileTargetHostCall(sema::SemaContext* semaCtx,
             return true;
         case HostFuncId::FieldSelect:
         case HostFuncId::FieldSelectZero:
+        case HostFuncId::FieldSet:
+        case HostFuncId::FieldSetZero:
         case HostFuncId::FieldRegister:
             baseRegs[0] = (static_cast<HostFuncId>(hostId) == HostFuncId::FieldRegister) ? selfRaw : 0u;
             return true;
@@ -2796,7 +2829,9 @@ inline bool handleCompileTargetHostCall(sema::SemaContext* semaCtx,
         case HostFuncId::ParamSetLock:     if (pSym) pSym->isLock = (argRegs[0] != 0); return true;
         case HostFuncId::ParamSetAsyncThreadApplicate: if (pSym) pSym->isAsyncThreadApplicate = (argRegs[0] != 0); return true;
         case HostFuncId::ParamSelect:
-        case HostFuncId::ParamSelectZero:  baseRegs[0] = 0u; return true;
+        case HostFuncId::ParamSelectZero:
+        case HostFuncId::ParamSet:
+        case HostFuncId::ParamSetZero:   baseRegs[0] = 0u; return true;
 
         case HostFuncId::VarTypeObj:         baseRegs[0] = th.localSym ? static_cast<uint64_t>(th.localSym->type) : 0u; return true;
         case HostFuncId::VarTypeName:        storeStr(th.localSym ? typeNameOf(th.localSym->type) : std::string_view{}); return true;
@@ -2812,6 +2847,17 @@ inline bool handleCompileTargetHostCall(sema::SemaContext* semaCtx,
             if (semaCtx && th.stmt) {
                 if (argRegs[0] != 0) semaCtx->fullSplitStmts.insert(th.stmt);
                 else semaCtx->fullSplitStmts.erase(th.stmt);
+            }
+            return true;
+        case HostFuncId::MethodIsAllowInfinite: storeBool(mSym && mSym->isAllowInfinite); return true;
+        case HostFuncId::MethodSetAllowInfinite:
+            if (mSym) mSym->isAllowInfinite = (argRegs[0] != 0);
+            return true;
+        case HostFuncId::StmtIsAllowInfinite: storeBool(semaCtx && th.stmt && semaCtx->allowInfiniteStmts.contains(th.stmt)); return true;
+        case HostFuncId::StmtSetAllowInfinite:
+            if (semaCtx && th.stmt) {
+                if (argRegs[0] != 0) semaCtx->allowInfiniteStmts.insert(th.stmt);
+                else semaCtx->allowInfiniteStmts.erase(th.stmt);
             }
             return true;
 
@@ -2830,12 +2876,16 @@ inline void attachNativeMarkProcessors(sema::TypeChecker& checker) {
         ir::Compiler compiler;
         ir::CompileResult compiled = compiler.compileProcessors(programs, sema);
         if (!compiled.ok()) {
+            for (const auto& e : compiled.errors) {
+                std::cerr << "[kinet] mark-processor compile error: " << e.message << '\n';
+            }
             return;
         }
 
         auto mod = std::make_shared<ir::BytecodeModule>(std::move(compiled.module));
         std::string validErr;
         if (!VirtualMachine::validateModule(*mod, validErr)) {
+            std::cerr << "[kinet] mark-processor bytecode validation error: " << validErr << '\n';
             return;
         }
 

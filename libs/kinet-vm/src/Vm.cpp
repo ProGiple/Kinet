@@ -1,7 +1,11 @@
+#include "kinet/ir/Serializer.hpp"
 #include "kinet/vm/Vm.hpp"
 #include "kinet/vm/HttpEngine.hpp"
 #include "kinet/vm/SqliteEngine.hpp"
 #include "kinet/vm/MysqlEngine.hpp"
+#include "kinet/vm/CryptoEngine.hpp"
+#include "kinet/core/Platform.hpp"
+#include "kinet/core/Target.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -11,10 +15,9 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
-#if !defined(_WIN32)
-#include <dlfcn.h>
-#endif
+#include <ctime>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -24,9 +27,19 @@
 #include <memory>
 #include <mutex>
 #include <random>
+#include <regex>
 #include <sstream>
 #include <thread>
 #include <unordered_map>
+
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#else
+#include <process.h>
+#endif
 
 namespace kinet::vm {
 
@@ -278,6 +291,22 @@ bool validateBytecodeModule(const ir::BytecodeModule& mod, std::string& outErr) 
                 case OpCode::Ret:
                     if (b > 0 && !checkReg(static_cast<uint16_t>(a) + b - 1u)) return false;
                     break;
+                case OpCode::HostCall:
+                case OpCode::CallVirtual:
+                case OpCode::FreeObj:
+                case OpCode::Throw:
+                case OpCode::PrintI64:
+                case OpCode::PrintF64:
+                case OpCode::PrintBool:
+                    if (!checkReg(a)) return false;
+                    break;
+                case OpCode::PrintStr:
+                    if (!checkReg(static_cast<uint16_t>(a) + kStringSlots - 1u)) return false;
+                    break;
+                case OpCode::NewArr:
+                case OpCode::PromoteArenaObj:
+                    if (!checkReg(a) || !checkReg(b)) return false;
+                    break;
                 default:
                     break;
             }
@@ -363,8 +392,8 @@ struct VirtualMachine::ConcurrencyRuntime {
     std::unordered_map<uint64_t, std::shared_ptr<SharedBox>> shareds{};
     std::unordered_map<uint64_t, std::shared_ptr<IncomingBox>> incomings{};
     std::unordered_map<uint64_t, std::string> filePaths{};
-    std::unordered_map<uint64_t, std::unique_ptr<std::ifstream>> fileReaders{};
-    std::unordered_map<uint64_t, std::unique_ptr<std::ofstream>> fileWriters{};
+    std::unordered_map<uint64_t, std::shared_ptr<std::ifstream>> fileReaders{};
+    std::unordered_map<uint64_t, std::shared_ptr<std::ofstream>> fileWriters{};
     uint64_t nextIoId = 1;
     struct HttpResponseBox {
         int statusCode = 200;
@@ -445,6 +474,7 @@ struct VirtualMachine::ConcurrencyRuntime {
     std::unordered_map<uint64_t, std::shared_ptr<DbStmtBox>> dbStmts{};
     std::unordered_map<uint64_t, std::shared_ptr<DbResultBox>> dbResults{};
     std::unordered_map<uint64_t, std::shared_ptr<DbTxBox>> dbTxs{};
+    std::unordered_map<uint64_t, http::sock::SocketHandle> tcpSockets{};
     std::unordered_map<ObjectHeader*, std::shared_ptr<ThreadBox>> threads{};
 
     ~ConcurrencyRuntime() {
@@ -494,6 +524,12 @@ struct VirtualMachine::ConcurrencyRuntime {
         dbStmts.clear();
         dbTxs.clear();
         dbConns.clear();
+        for (auto& [id, fd] : tcpSockets) {
+            if (fd != http::sock::kInvalid) {
+                http::sock::close(fd);
+            }
+        }
+        tcpSockets.clear();
         nextIoId = 1;
         nextHandle = 1;
     }
@@ -588,6 +624,10 @@ void VirtualMachine::scanGcRoots(const ir::BytecodeModule& module,
             }
         }
     }
+    for (const auto& [protoObj, entry] : prototypeHandlers_) {
+        if (protoObj) markRoot(protoObj);
+        if (entry.handlerObj) markRoot(entry.handlerObj);
+    }
     auto scanContext = [&](const ExecContext& ec) {
         if (ec.activeException) markRoot(ec.activeException);
         const size_t fc = std::min(ec.frameCount, ec.frames.size());
@@ -664,17 +704,15 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
             return result;
         }
     }
-    const FunctionChunk* entry = module.findFunction(entryFunc);
-    if (!entry) {
-        result.ok = false;
-        result.error = "Entry function not found: " + std::string(entryFunc);
-        return result;
-    }
+    ir::BytecodeModule activeMod = module;
+    const auto entryIt = activeMod.funcIndex.find(entryFunc);
+    const uint16_t entryIdx = (entryIt != activeMod.funcIndex.end()) ? entryIt->second : 0;
+    const FunctionChunk* entry = &activeMod.functions[entryIdx];
 
     heap_.reset();
     rt_->reset();
     dynReflectTypes_.clear();
-    globals_.assign(module.globalSlots, 0u);
+    globals_.assign(activeMod.globalSlots, 0u);
     activeOutput_ = &result.output;
     activeConfig_ = &config;
     activeInput_ = config.stdinStream ? config.stdinStream : &std::cin;
@@ -696,17 +734,18 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
     if (mainCtx_.stack.size() < kStackSlots) mainCtx_.stack.assign(kStackSlots, 0u);
 
     mainCtx_.bootstrapNext = 0;
-    const bool hasInit = module.initFuncIdx.has_value();
-    const bool hasBoot = !module.runtimeBootstrap.empty();
+    const bool hasInit = activeMod.initFuncIdx.has_value();
+    const bool hasBoot = !activeMod.runtimeBootstrap.empty();
     mainCtx_.runningInit = hasInit || hasBoot;
     mainCtx_.entryFn = entry;
     if (hasInit) {
-        const FunctionChunk* startFn = &module.functions[*module.initFuncIdx];
+        const uint16_t initIdx = *activeMod.initFuncIdx;
+        const FunctionChunk* startFn = &activeMod.functions[initIdx];
         std::fill_n(mainCtx_.stack.begin(), startFn->maxRegs + 4, 0u);
-        mainCtx_.frames[mainCtx_.frameCount++] = CallFrame{.fn = startFn, .base = 0, .ip = 0, .arenaBaseDepth = 0};
+        mainCtx_.frames[mainCtx_.frameCount++] = CallFrame{.fn = startFn, .fnIdx = initIdx, .base = 0, .ip = 0, .arenaBaseDepth = 0};
     } else if (hasBoot) {
         mainCtx_.frameCount = 1;
-        setupBootstrapFrame(module, mainCtx_, 0);
+        setupBootstrapFrame(activeMod, mainCtx_, 0);
         mainCtx_.bootstrapNext = 1;
     } else {
         std::fill_n(mainCtx_.stack.begin(), entry->maxRegs + 4, 0u);
@@ -715,8 +754,8 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
             result.error = "OutOfMemoryError";
             return result;
         }
-        if (config.initRegs) config.initRegs(heap_, module, mainCtx_.stack.data());
-        mainCtx_.frames[mainCtx_.frameCount++] = CallFrame{.fn = entry, .base = 0, .ip = 0, .arenaBaseDepth = 0};
+        if (config.initRegs) config.initRegs(heap_, activeMod, mainCtx_.stack.data());
+        mainCtx_.frames[mainCtx_.frameCount++] = CallFrame{.fn = entry, .fnIdx = entryIdx, .base = 0, .ip = 0, .arenaBaseDepth = 0};
     }
 
     const bool ok = [&]() {
@@ -733,12 +772,12 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
                 if (it != vm.activeCtxs_.end()) vm.activeCtxs_.erase(it);
             }
         } guard(*this, &mainCtx_);
-        return runLoop<DebugTrace>(module, mainCtx_, &config, &result.output);
+        return runLoop<DebugTrace>(activeMod, mainCtx_, &config, &result.output);
     }();
     activeOutput_ = nullptr;
     activeConfig_ = nullptr;
     activeInput_ = nullptr;
-    rt_->shutdownAll(heap_, module);
+    rt_->shutdownAll(heap_, activeMod);
 
     result.ok = ok;
     result.error = std::move(mainCtx_.error);
@@ -762,7 +801,7 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
 }
 
 template <bool DebugTrace>
-bool VirtualMachine::runLoop(const ir::BytecodeModule& module,
+bool VirtualMachine::runLoop(ir::BytecodeModule& module,
                              ExecContext& ctx,
                              const VmConfig* config,
                              std::vector<std::string>* outOutput) {
@@ -859,6 +898,37 @@ bool VirtualMachine::runLoop(const ir::BytecodeModule& module,
         return false;
     };
 
+    auto throwBuiltinTrap = [&](const char* exName, const std::string& msg) -> bool {
+        syncIp();
+        bool hasCatch = false;
+        for (size_t fi = ctx.frameCount; fi > 0 && !hasCatch; --fi) {
+            const CallFrame& f = ctx.frames[fi - 1];
+            const uint32_t tip = (f.ip > 0) ? static_cast<uint32_t>(f.ip - 1) : 0u;
+            for (const auto& h : f.fn->exceptionHandlers) {
+                if (!h.isUnwind && tip >= h.tryStart && tip < h.tryEnd) {
+                    hasCatch = true;
+                    break;
+                }
+            }
+        }
+        if (!hasCatch) return false;
+        uint16_t exClsIdx = 0xFFFFu;
+        for (uint16_t ci = 0; ci < module.classes.size(); ++ci) {
+            if (module.classes[ci].name == exName) { exClsIdx = ci; break; }
+            if (exClsIdx == 0xFFFFu && (module.classes[ci].name == "RuntimeException" || module.classes[ci].name == "Exception")) {
+                exClsIdx = ci;
+            }
+        }
+        if (exClsIdx == 0xFFFFu || exClsIdx >= module.classes.size()) return false;
+        ObjectHeader* exObj = heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Safe, &module);
+        if (!exObj) return false;
+        if (!module.classes[exClsIdx].stringFieldOffsets.empty()) {
+            const uint16_t msgOff = module.classes[exClsIdx].stringFieldOffsets[0];
+            StringFrame::storeToSlots(heap_.objectSlots(exObj) + msgOff, StringFrame::makeFromView(msg));
+        }
+        return dispatchException(exObj);
+    };
+
     bool pendingInlineOutput = false;
     auto appendOutput = [&](std::string_view sv, bool newline = true) {
         auto pushOut = [&]() {
@@ -911,7 +981,7 @@ bool VirtualMachine::runLoop(const ir::BytecodeModule& module,
         &&OP_CALL, &&OP_RET,
         &&OP_PRINT_I64, &&OP_PRINT_F64, &&OP_PRINT_BOOL, &&OP_PRINT_STR,
         &&OP_TRAP_REQUIRE, &&OP_TRAP_ENSURE,
-        &&OP_LOAD_GLOBAL, &&OP_SET_GLOBAL, &&OP_HOST_CALL, &&OP_IS_INSTANCE, &&OP_CALL_VIRTUAL, &&OP_CLONE_OBJ,
+        &&OP_LOAD_GLOBAL, &&OP_SET_GLOBAL, &&OP_HOST_CALL, &&OP_IS_INSTANCE, &&OP_IS_INSTANCE_WIDE, &&OP_CALL_VIRTUAL, &&OP_CLONE_OBJ,
         &&OP_ARENA_ENTER, &&OP_ARENA_EXIT, &&OP_NEW_OBJ_ARENA, &&OP_PROMOTE_ARENA_OBJ, &&OP_GC_COLLECT,
         &&OP_THROW, &&OP_RETHROW, &&OP_TRAP_EXCEPTIONAL,
         &&OP_GET_BITS, &&OP_SET_BITS,
@@ -1040,7 +1110,9 @@ bool VirtualMachine::runLoop(const ir::BytecodeModule& module,
     CASE_OP(NEW_OBJ_SAFE) {
         const uint16_t clsIdx = decodeBx(inst);
         if (clsIdx >= module.classes.size()) return fail("InvalidClassIndexError");
-        heap_.gcStep(module, rootScanner);
+        if (heap_.needsGcStep()) [[unlikely]] {
+            heap_.gcStep(module, rootScanner);
+        }
         ObjectHeader* obj = heap_.allocObject(clsIdx, module.classes[clsIdx].totalSlots, HeapColor::Safe, &module);
         if (!obj) return fail("OutOfMemoryError");
         regs[decodeA(inst)] = fromObjPtr(obj);
@@ -1167,8 +1239,12 @@ bool VirtualMachine::runLoop(const ir::BytecodeModule& module,
         if (!arr) return fail("NullPointerException on array read");
         const int64_t idx = asI64(regs[decodeC(inst)]);
         if (idx < 0 || static_cast<uint64_t>(idx) >= arr->length) {
-            return fail("IndexOutOfBoundsException: index " + std::to_string(idx) +
-                        " out of bounds for length " + std::to_string(arr->length));
+            {
+                const std::string msg = "IndexOutOfBoundsException: index " + std::to_string(idx) +
+                                        " out of bounds for length " + std::to_string(arr->length);
+                if (!throwBuiltinTrap("IndexOutOfBoundsException", msg)) return fail(msg);
+            }
+            DISPATCH();
         }
         uint64_t* elemPtr = heap_.arrayData(arr) + static_cast<uint64_t>(idx) * arr->elemSlots;
         if ((arr->header.flags & kHdrFlagStringElem) != 0) {
@@ -1187,8 +1263,12 @@ bool VirtualMachine::runLoop(const ir::BytecodeModule& module,
         if (!arr) return fail("NullPointerException on array write");
         const int64_t idx = asI64(regs[decodeB(inst)]);
         if (idx < 0 || static_cast<uint64_t>(idx) >= arr->length) {
-            return fail("IndexOutOfBoundsException: index " + std::to_string(idx) +
-                        " out of bounds for length " + std::to_string(arr->length));
+            {
+                const std::string msg = "IndexOutOfBoundsException: index " + std::to_string(idx) +
+                                        " out of bounds for length " + std::to_string(arr->length);
+                if (!throwBuiltinTrap("IndexOutOfBoundsException", msg)) return fail(msg);
+            }
+            DISPATCH();
         }
         uint64_t* elemPtr = heap_.arrayData(arr) + static_cast<uint64_t>(idx) * arr->elemSlots;
         if ((arr->header.flags & kHdrFlagStringElem) != 0) {
@@ -1419,7 +1499,7 @@ bool VirtualMachine::runLoop(const ir::BytecodeModule& module,
                         static_cast<size_t>(callee->maxRegs - callee->paramSlots) * sizeof(uint64_t));
         }
         frame->ip = static_cast<size_t>(ip - code);
-        ctx.frames[ctx.frameCount++] = CallFrame{.fn = callee, .base = newBase, .ip = 0, .arenaBaseDepth = heap_.arenaDepth(&ctx.arena)};
+        ctx.frames[ctx.frameCount++] = CallFrame{.fn = callee, .fnIdx = decodeBx(inst), .base = newBase, .ip = 0, .arenaBaseDepth = heap_.arenaDepth(&ctx.arena)};
         frame = &ctx.frames[ctx.frameCount - 1];
         code = frame->fn->code.data();
         ip = code;
@@ -1499,11 +1579,17 @@ bool VirtualMachine::runLoop(const ir::BytecodeModule& module,
     }
 
     CASE_OP(TRAP_REQUIRE)
-        if (regs[decodeA(inst)] == 0) return fail("RequireMaskThrownException");
+        if (regs[decodeA(inst)] == 0) {
+            if (throwBuiltinTrap("RequireMaskThrownException", "RequireMaskThrownException")) { DISPATCH(); }
+            return fail("RequireMaskThrownException");
+        }
         DISPATCH();
 
     CASE_OP(TRAP_ENSURE)
-        if (regs[decodeA(inst)] == 0) return fail("EnsureMaskThrownException");
+        if (regs[decodeA(inst)] == 0) {
+            if (throwBuiltinTrap("EnsureMaskThrownException", "EnsureMaskThrownException")) { DISPATCH(); }
+            return fail("EnsureMaskThrownException");
+        }
         DISPATCH();
 
     CASE_OP(LOAD_GLOBAL)
@@ -1540,7 +1626,19 @@ bool VirtualMachine::runLoop(const ir::BytecodeModule& module,
         } else {
             std::string hostErr;
             ObjectHeader* hostEx = nullptr;
-            if (!handleRuntimeHostCall(module, ctx, hostId, regs + decodeA(inst), hostErr, &hostEx)) {
+            const size_t savedIpOff = static_cast<size_t>(ip - code);
+            const size_t prevFnCount = module.functions.size();
+            const bool hostOk = handleRuntimeHostCall(module, ctx, hostId, regs + decodeA(inst), hostErr, &hostEx);
+            if (module.functions.size() != prevFnCount) {
+                for (size_t fi = 0; fi < ctx.frameCount; ++fi) {
+                    ctx.frames[fi].fn = &module.functions[ctx.frames[fi].fnIdx];
+                }
+                frame = &ctx.frames[ctx.frameCount - 1];
+                code = frame->fn->code.data();
+                ip = code + savedIpOff;
+                regs = ctx.stack.data() + frame->base;
+            }
+            if (!hostOk) {
                 if (hostEx) {
                     syncIp();
                     std::vector<std::string> savedTrace;
@@ -1578,7 +1676,23 @@ bool VirtualMachine::runLoop(const ir::BytecodeModule& module,
         ObjectHeader* obj = asObjPtr(regs[decodeB(inst)]);
         const uint16_t targetCls = decodeC(inst);
         bool match = false;
-        if (heap_.isLiveObjectPtr(obj) && obj->kind == static_cast<uint8_t>(HeapKind::Object) && obj->classIdx < module.classes.size()) {
+        if (heap_.isLiveObjectPtr(obj, &ctx.arena) && obj->kind == static_cast<uint8_t>(HeapKind::Object) && obj->classIdx < module.classes.size()) {
+            if (obj->classIdx == targetCls) {
+                match = true;
+            } else {
+                const auto& bases = module.classes[obj->classIdx].baseClassIndices;
+                match = std::find(bases.begin(), bases.end(), targetCls) != bases.end();
+            }
+        }
+        regs[decodeA(inst)] = match ? 1u : 0u;
+    }
+    DISPATCH();
+
+    CASE_OP(IS_INSTANCE_WIDE) {
+        ObjectHeader* obj = asObjPtr(regs[decodeA(inst)]);
+        const uint16_t targetCls = decodeBx(inst);
+        bool match = false;
+        if (heap_.isLiveObjectPtr(obj, &ctx.arena) && obj->kind == static_cast<uint8_t>(HeapKind::Object) && obj->classIdx < module.classes.size()) {
             if (obj->classIdx == targetCls) {
                 match = true;
             } else {
@@ -1599,9 +1713,106 @@ bool VirtualMachine::runLoop(const ir::BytecodeModule& module,
         if (obj->classIdx >= module.classes.size()) return fail("InvalidClassIndexError on virtual call");
         const auto& vt = module.classes[obj->classIdx].vtable;
         if (vslot >= vt.size() || vt[vslot] == 0xFFFFu || vt[vslot] >= module.functions.size()) {
+            bool protoDispatched = false;
+            auto pit = prototypeHandlers_.find(obj);
+            if (pit != prototypeHandlers_.end() &&
+                pit->second.invokeFnIdx < module.functions.size() &&
+                pit->second.targetTypeIdx > 0 &&
+                pit->second.targetTypeIdx <= module.reflectTypes.size()) {
+                const auto& entry = pit->second;
+                const ir::ReflectMethodEntry* rm = nullptr;
+                {
+                    std::vector<uint32_t> stack{entry.targetTypeIdx};
+                    while (!stack.empty() && !rm) {
+                        const uint32_t rtIdx1Based = stack.back();
+                        stack.pop_back();
+                        if (rtIdx1Based == 0 || rtIdx1Based > module.reflectTypes.size()) continue;
+                        const auto& crt = module.reflectTypes[rtIdx1Based - 1];
+                        for (uint32_t mi : crt.methodIndices) {
+                            if (mi < module.reflectMethods.size() && module.reflectMethods[mi].vtableSlot == vslot) {
+                                rm = &module.reflectMethods[mi];
+                                break;
+                            }
+                        }
+                        if (!rm) {
+                            for (uint32_t ci : crt.contractTypeIndices) stack.push_back(ci);
+                            for (uint32_t pi : crt.parentTypeIndices) stack.push_back(pi);
+                        }
+                    }
+                }
+                if (!rm) {
+                    return fail("AbstractMethodError: prototype method not found for vtable slot " + std::to_string(vslot));
+                }
+                const FunctionChunk* callee = &module.functions[entry.invokeFnIdx];
+                const uint32_t newBase = frame->base + callBaseOff;
+                if (newBase + callee->maxRegs >= ctx.stack.size()) return fail("RegisterStackOverflowError");
+
+                const uint32_t argc = static_cast<uint32_t>(rm->paramIndices.size());
+                ArrayHeader* rawArgsArr = heap_.allocArray(argc, 1, false, HeapColor::Safe, false);
+                ArrayHeader* strArgsArr = heap_.allocArray(argc, ir::kStringSlots, true, HeapColor::Safe, false);
+                if (!rawArgsArr || !strArgsArr) return fail("OutOfMemoryError in prototype dispatch");
+                uint64_t* rawData = heap_.arrayData(rawArgsArr);
+                uint64_t* strData = heap_.arrayData(strArgsArr);
+
+                uint32_t cursor = callBaseOff + 1;
+                for (uint32_t i = 0; i < argc; ++i) {
+                    const uint32_t pIdx = rm->paramIndices[i];
+                    const std::string& pType = (pIdx < module.reflectParams.size()) ? module.reflectParams[pIdx].typeName : std::string{};
+                    if (pType == "string" || pType == "string?") {
+                        const StringFrame sf = StringFrame::loadFromSlots(regs + cursor);
+                        StringFrame::storeToSlots(strData + i * ir::kStringSlots, sf.clone());
+                        rawData[i] = 0u;
+                        cursor += ir::kStringSlots;
+                    } else if (pType == "int" || pType == "long" || pType == "i32" || pType == "i64" || pType == "short" || pType == "byte") {
+                        rawData[i] = regs[cursor];
+                        StringFrame::storeToSlots(strData + i * ir::kStringSlots,
+                            StringFrame::makeFromView(std::to_string(static_cast<int64_t>(regs[cursor]))));
+                        cursor += 1u;
+                    } else if (pType == "bool") {
+                        rawData[i] = regs[cursor];
+                        StringFrame::storeToSlots(strData + i * ir::kStringSlots,
+                            StringFrame::makeFromView(regs[cursor] ? "true" : "false"));
+                        cursor += 1u;
+                    } else if (pType == "double" || pType == "float") {
+                        rawData[i] = regs[cursor];
+                        double dv = 0.0;
+                        std::memcpy(&dv, &regs[cursor], sizeof(double));
+                        StringFrame::storeToSlots(strData + i * ir::kStringSlots,
+                            StringFrame::makeFromView(std::to_string(dv)));
+                        cursor += 1u;
+                    } else {
+                        rawData[i] = regs[cursor];
+                        StringFrame::storeToSlots(strData + i * ir::kStringSlots, StringFrame::makeFromView(""));
+                        cursor += 1u;
+                    }
+                }
+
+                uint64_t* calleeRegs = ctx.stack.data() + newBase;
+                calleeRegs[0] = fromObjPtr(entry.handlerObj);
+                StringFrame::storeToSlots(calleeRegs + 1, StringFrame::makeFromView(rm->name));
+                calleeRegs[1 + ir::kStringSlots] = fromObjPtr(reinterpret_cast<ObjectHeader*>(rawArgsArr));
+                calleeRegs[2 + ir::kStringSlots] = fromObjPtr(reinterpret_cast<ObjectHeader*>(strArgsArr));
+
+                if (callee->maxRegs > callee->paramSlots &&
+                    (!callee->refRegSlots.empty() || !callee->unionRegSlots.empty())) {
+                    std::memset(calleeRegs + callee->paramSlots, 0,
+                                static_cast<size_t>(callee->maxRegs - callee->paramSlots) * sizeof(uint64_t));
+                }
+                frame->ip = static_cast<size_t>(ip - code);
+                ctx.frames[ctx.frameCount++] = CallFrame{.fn = callee, .fnIdx = entry.invokeFnIdx, .base = newBase, .ip = 0, .arenaBaseDepth = heap_.arenaDepth(&ctx.arena)};
+                frame = &ctx.frames[ctx.frameCount - 1];
+                code = frame->fn->code.data();
+                ip = code;
+                regs = ctx.stack.data() + frame->base;
+                protoDispatched = true;
+            }
+            if (protoDispatched) {
+                DISPATCH();
+            }
             return fail("AbstractMethodError: vtable slot " + std::to_string(vslot) + " not implemented in " + module.classes[obj->classIdx].name);
         }
-        const FunctionChunk* callee = &module.functions[vt[vslot]];
+        const uint16_t vFnIdx = vt[vslot];
+        const FunctionChunk* callee = &module.functions[vFnIdx];
         const uint32_t newBase = frame->base + callBaseOff;
         if (newBase + callee->maxRegs >= ctx.stack.size()) return fail("RegisterStackOverflowError");
         if (callee->maxRegs > callee->paramSlots &&
@@ -1610,7 +1821,7 @@ bool VirtualMachine::runLoop(const ir::BytecodeModule& module,
                         static_cast<size_t>(callee->maxRegs - callee->paramSlots) * sizeof(uint64_t));
         }
         frame->ip = static_cast<size_t>(ip - code);
-        ctx.frames[ctx.frameCount++] = CallFrame{.fn = callee, .base = newBase, .ip = 0, .arenaBaseDepth = heap_.arenaDepth(&ctx.arena)};
+        ctx.frames[ctx.frameCount++] = CallFrame{.fn = callee, .fnIdx = vFnIdx, .base = newBase, .ip = 0, .arenaBaseDepth = heap_.arenaDepth(&ctx.arena)};
         frame = &ctx.frames[ctx.frameCount - 1];
         code = frame->fn->code.data();
         ip = code;
@@ -1879,19 +2090,25 @@ bool VirtualMachine::runLoop(const ir::BytecodeModule& module,
             return fail("Invalid extern function index");
         }
         const auto& ef = module.externFuncs[extIdx];
-        void* dlh = RTLD_DEFAULT;
-        if (!ef.libPath.empty()) {
+        void* dlh = nullptr;
+        if (ef.libPath.empty()) {
+            dlh = kinet::core::platform::openLibraryPortable("", false);
+        } else {
+            std::unique_lock<std::mutex> dlLk(rt_->regMutex, std::defer_lock);
+            if (heap_.isMultithreaded()) dlLk.lock();
             if (auto it = dlHandles_.find(ef.libPath); it != dlHandles_.end()) {
                 dlh = it->second;
             } else {
-                dlh = dlopen(ef.libPath.c_str(), RTLD_LAZY);
+                dlh = kinet::core::platform::openLibraryPortable(ef.libPath, true);
                 if (!dlh) {
-                    return fail("dlopen failed for '" + ef.libPath + "'");
+                    const std::string err = kinet::core::platform::lastLibraryError();
+                    return fail("Failed to load extern library '" + ef.libPath + "'" +
+                                (err.empty() ? "" : (": " + err)));
                 }
                 dlHandles_.emplace(ef.libPath, dlh);
             }
         }
-        void* sym = dlsym(dlh, ef.symbolName.c_str());
+        void* sym = kinet::core::platform::findSymbol(dlh, ef.symbolName.c_str());
         if (!sym) {
             return fail("Unresolved extern symbol '" + ef.symbolName + "'");
         }
@@ -2038,9 +2255,30 @@ uint64_t VirtualMachine::materializeMarkObject(const ir::BytecodeModule& module,
     ObjectHeader* obj = heap_.allocObject(rme.markClassIdx, module.classes[rme.markClassIdx].totalSlots, HeapColor::Safe);
     if (!obj) return 0u;
     uint64_t* slots = heap_.objectSlots(obj);
+    for (const uint16_t strOff : module.classes[rme.markClassIdx].stringFieldOffsets) {
+        StringFrame::storeToSlots(slots + strOff, StringFrame::makeFromView(""));
+    }
     for (const auto& fv : rme.fields) {
         if (fv.kind == 2) {
             StringFrame::storeToSlots(slots + fv.slotOffset, StringFrame::makeFromView(fv.strVal));
+        } else if (fv.kind == 3) {
+            slots[fv.slotOffset] = (fv.rawVal < globals_.size()) ? globals_[static_cast<size_t>(fv.rawVal)] : 0u;
+        } else if (fv.kind == 4) {
+            const uint64_t len = fv.rawVal;
+            ArrayHeader* arr = heap_.allocArray(len, ir::kStringSlots, true, HeapColor::Safe, false);
+            if (arr) {
+                uint64_t* data = heap_.arrayData(arr);
+                size_t start = 0;
+                for (uint64_t i = 0; i < len; ++i) {
+                    size_t nl = fv.strVal.find('\n', start);
+                    std::string_view item = (nl == std::string::npos)
+                        ? std::string_view(fv.strVal).substr(start)
+                        : std::string_view(fv.strVal).substr(start, nl - start);
+                    StringFrame::storeToSlots(data + i * ir::kStringSlots, StringFrame::makeFromView(item));
+                    start = (nl == std::string::npos) ? fv.strVal.size() : (nl + 1);
+                }
+                slots[fv.slotOffset] = fromObjPtr(reinterpret_cast<ObjectHeader*>(arr));
+            }
         } else {
             slots[fv.slotOffset] = fv.rawVal;
         }
@@ -2060,10 +2298,298 @@ void VirtualMachine::setupBootstrapFrame(const ir::BytecodeModule& module, ExecC
     ctx.stack[0] = 0u;
     ctx.stack[1] = markObj;
     ctx.stack[2] = rb.targetHandle;
-    ctx.frames[0] = CallFrame{.fn = fn, .base = 0, .ip = 0, .arenaBaseDepth = 0};
+    ctx.frames[0] = CallFrame{.fn = fn, .fnIdx = rb.funcIdx, .base = 0, .ip = 0, .arenaBaseDepth = 0};
 }
 
-bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
+bool VirtualMachine::linkDynamicModule(ir::BytecodeModule& host,
+                                       const ir::BytecodeModule& plugin,
+                                       std::vector<std::string>& outLoadedClasses,
+                                       std::string& outError) {
+    using namespace ir;
+
+    const size_t intOff = host.constants.ints.size();
+    const size_t fltOff = host.constants.floats.size();
+    const size_t strOff = host.constants.strings.size();
+    host.constants.ints.insert(host.constants.ints.end(), plugin.constants.ints.begin(), plugin.constants.ints.end());
+    host.constants.floats.insert(host.constants.floats.end(), plugin.constants.floats.begin(), plugin.constants.floats.end());
+    host.constants.strings.insert(host.constants.strings.end(), plugin.constants.strings.begin(), plugin.constants.strings.end());
+
+    const uint16_t globalOff = host.globalSlots;
+    if (static_cast<uint32_t>(host.globalSlots) + plugin.globalSlots > 0xFFFFu) {
+        outError = "Global slot overflow while linking dynamic .kar module";
+        return false;
+    }
+    host.globalSlots = static_cast<uint16_t>(host.globalSlots + plugin.globalSlots);
+    globals_.resize(host.globalSlots, 0u);
+    for (const uint16_t gr : plugin.globalRefSlots) {
+        host.globalRefSlots.push_back(static_cast<uint16_t>(gr + globalOff));
+    }
+
+    const size_t phaseOff = host.phaseSpecs.size();
+    host.phaseSpecs.insert(host.phaseSpecs.end(), plugin.phaseSpecs.begin(), plugin.phaseSpecs.end());
+    const size_t extOff = host.externFuncs.size();
+    host.externFuncs.insert(host.externFuncs.end(), plugin.externFuncs.begin(), plugin.externFuncs.end());
+
+    std::unordered_map<std::string, uint32_t> hostTypeByFqn;
+    std::unordered_map<std::string, uint32_t> hostTypeByName;
+    std::unordered_map<std::string, uint16_t> hostClsByFqn;
+    std::unordered_map<std::string, uint16_t> hostClsByName;
+    uint32_t maxHostTypeId = 20u;
+    for (const auto& cm : host.classes) {
+        if (cm.typeId > maxHostTypeId) maxHostTypeId = cm.typeId;
+    }
+    for (size_t i = 0; i < host.classes.size(); ++i) {
+        hostClsByName.try_emplace(host.classes[i].name, static_cast<uint16_t>(i));
+    }
+    for (size_t i = 0; i < host.reflectTypes.size(); ++i) {
+        const auto& rt = host.reflectTypes[i];
+        const uint32_t rtIdx1 = static_cast<uint32_t>(i + 1);
+        if (!rt.fqn.empty()) hostTypeByFqn.try_emplace(rt.fqn, rtIdx1);
+        if (!rt.name.empty()) hostTypeByName.try_emplace(rt.name, rtIdx1);
+        if (rt.classIdx != 0xFFFFu && rt.classIdx < host.classes.size()) {
+            if (!rt.fqn.empty()) hostClsByFqn.try_emplace(rt.fqn, rt.classIdx);
+            if (!rt.name.empty()) hostClsByName.try_emplace(rt.name, rt.classIdx);
+        }
+    }
+    std::unordered_map<uint16_t, uint32_t> hostClsIdxToTypeId;
+    for (size_t i = 0; i < host.classes.size(); ++i) {
+        hostClsIdxToTypeId[static_cast<uint16_t>(i)] = host.classes[i].typeId;
+    }
+
+    std::vector<uint16_t> clsRemap(plugin.classes.size(), 0xFFFFu);
+    std::vector<bool> clsIsShared(plugin.classes.size(), false);
+    std::unordered_map<uint32_t, uint32_t> typeIdRemap;
+    std::unordered_map<uint16_t, std::string> pluginClsIdxToFqn;
+    for (const auto& rt : plugin.reflectTypes) {
+        if (rt.classIdx != 0xFFFFu && rt.classIdx < plugin.classes.size() && !rt.fqn.empty()) {
+            pluginClsIdxToFqn[rt.classIdx] = rt.fqn;
+        }
+    }
+
+    uint32_t nextNewTypeId = maxHostTypeId + 1u;
+    for (size_t i = 0; i < plugin.classes.size(); ++i) {
+        const auto& pc = plugin.classes[i];
+        uint16_t sharedHostIdx = 0xFFFFu;
+        if (auto fit = pluginClsIdxToFqn.find(static_cast<uint16_t>(i)); fit != pluginClsIdxToFqn.end()) {
+            if (auto hit = hostClsByFqn.find(fit->second); hit != hostClsByFqn.end()) {
+                sharedHostIdx = hit->second;
+            }
+        }
+        if (sharedHostIdx == 0xFFFFu) {
+            if (auto hit = hostClsByName.find(pc.name); hit != hostClsByName.end()) {
+                sharedHostIdx = hit->second;
+            }
+        }
+        if (sharedHostIdx != 0xFFFFu) {
+            clsRemap[i] = sharedHostIdx;
+            clsIsShared[i] = true;
+            if (pc.typeId > 20u) {
+                typeIdRemap[pc.typeId] = hostClsIdxToTypeId[sharedHostIdx];
+            }
+        } else {
+            const uint16_t newIdx = static_cast<uint16_t>(host.classes.size());
+            clsRemap[i] = newIdx;
+            clsIsShared[i] = false;
+            const uint32_t newTid = (pc.typeId > 20u) ? nextNewTypeId++ : pc.typeId;
+            if (pc.typeId > 20u) typeIdRemap[pc.typeId] = newTid;
+            host.classes.push_back(pc);
+            host.classes.back().typeId = newTid;
+        }
+    }
+
+    auto remapVtableKey = [&](const std::string& key) -> std::string {
+        const size_t hashPos = key.find('#');
+        if (hashPos == std::string::npos) return key;
+        std::string out = key.substr(0, hashPos + 1);
+        std::string_view rest(key.c_str() + hashPos + 1, key.size() - hashPos - 1);
+        size_t i = 0;
+        while (i < rest.size()) {
+            if (rest[i] >= '0' && rest[i] <= '9') {
+                size_t j = i;
+                uint32_t num = 0;
+                while (j < rest.size() && rest[j] >= '0' && rest[j] <= '9') {
+                    num = num * 10u + static_cast<uint32_t>(rest[j] - '0');
+                    ++j;
+                }
+                if (auto it = typeIdRemap.find(num); it != typeIdRemap.end()) num = it->second;
+                out += std::to_string(num);
+                i = j;
+            } else {
+                out.push_back(rest[i++]);
+            }
+        }
+        return out;
+    };
+
+    const uint16_t maxPluginVslot = plugin.nextVtableSlot;
+    std::vector<uint16_t> vslotRemap(maxPluginVslot, 0xFFFFu);
+    for (const auto& [pkey, pslot] : plugin.vtableKeyToSlot) {
+        if (pslot >= vslotRemap.size()) vslotRemap.resize(pslot + 1, 0xFFFFu);
+        const std::string rkey = remapVtableKey(pkey);
+        vslotRemap[pslot] = host.getOrCreateVtableSlot(rkey);
+    }
+    for (auto& cm : host.classes) {
+        if (cm.vtable.size() < host.nextVtableSlot) {
+            cm.vtable.resize(host.nextVtableSlot, 0xFFFFu);
+        }
+    }
+
+    const uint16_t fnOff = static_cast<uint16_t>(host.functions.size());
+    host.functions.reserve(host.functions.size() + plugin.functions.size());
+    for (size_t fi = 0; fi < plugin.functions.size(); ++fi) {
+        FunctionChunk fn = plugin.functions[fi];
+        for (uint32_t& inst : fn.code) {
+            const OpCode op = decodeOp(inst);
+            const uint8_t a = decodeA(inst);
+            const uint16_t bx = decodeBx(inst);
+            switch (op) {
+                case OpCode::LoadKI64:
+                    inst = encodeABx(op, a, static_cast<uint16_t>(bx + intOff));
+                    break;
+                case OpCode::LoadKF64:
+                    inst = encodeABx(op, a, static_cast<uint16_t>(bx + fltOff));
+                    break;
+                case OpCode::LoadKStr:
+                    inst = encodeABx(op, a, static_cast<uint16_t>(bx + strOff));
+                    break;
+                case OpCode::LoadGlobal:
+                case OpCode::SetGlobal:
+                    inst = encodeABx(op, a, static_cast<uint16_t>(bx + globalOff));
+                    break;
+                case OpCode::Call:
+                    inst = encodeABx(op, a, static_cast<uint16_t>(bx + fnOff));
+                    break;
+                case OpCode::NewObjSafe:
+                case OpCode::NewObjOwned:
+                case OpCode::NewObjArena:
+                case OpCode::IsInstance:
+                case OpCode::IsInstanceWide:
+                    if (bx < clsRemap.size()) inst = encodeABx(op, a, clsRemap[bx]);
+                    break;
+                case OpCode::CallVirtual:
+                    if (bx < vslotRemap.size() && vslotRemap[bx] != 0xFFFFu) {
+                        inst = encodeABx(op, a, vslotRemap[bx]);
+                    }
+                    break;
+                case OpCode::PhaseCas:
+                    inst = encodeABx(op, a, static_cast<uint16_t>(bx + phaseOff));
+                    break;
+                case OpCode::CallExtern:
+                    inst = encodeABx(op, a, static_cast<uint16_t>(bx + extOff));
+                    break;
+                default:
+                    break;
+            }
+        }
+        const uint16_t newFnIdx = static_cast<uint16_t>(host.functions.size());
+        host.funcIndex.try_emplace(fn.name, newFnIdx);
+        host.functions.push_back(std::move(fn));
+    }
+
+    for (size_t i = 0; i < plugin.classes.size(); ++i) {
+        if (clsIsShared[i]) continue;
+        const auto& pc = plugin.classes[i];
+        auto& hc = host.classes[clsRemap[i]];
+        hc.baseClassIndices.clear();
+        for (const uint16_t pb : pc.baseClassIndices) {
+            if (pb < clsRemap.size()) hc.baseClassIndices.push_back(clsRemap[pb]);
+        }
+        hc.zeroArgCtorFuncIdx = (pc.zeroArgCtorFuncIdx != 0xFFFFu)
+            ? static_cast<uint16_t>(pc.zeroArgCtorFuncIdx + fnOff)
+            : 0xFFFFu;
+        hc.ctorFuncIndices.clear();
+        for (const uint16_t cf : pc.ctorFuncIndices) {
+            hc.ctorFuncIndices.push_back(static_cast<uint16_t>(cf + fnOff));
+        }
+        hc.vtable.assign(host.nextVtableSlot, 0xFFFFu);
+        for (size_t ps = 0; ps < pc.vtable.size(); ++ps) {
+            if (pc.vtable[ps] == 0xFFFFu) continue;
+            if (ps < vslotRemap.size() && vslotRemap[ps] != 0xFFFFu) {
+                hc.vtable[vslotRemap[ps]] = static_cast<uint16_t>(pc.vtable[ps] + fnOff);
+            }
+        }
+    }
+
+    const uint32_t paramOff = static_cast<uint32_t>(host.reflectParams.size());
+    const uint32_t fieldOff = static_cast<uint32_t>(host.reflectFields.size());
+    const uint32_t methOff  = static_cast<uint32_t>(host.reflectMethods.size());
+    const uint32_t typeOff  = static_cast<uint32_t>(host.reflectTypes.size());
+
+    std::vector<uint32_t> typeIdxRemap(plugin.reflectTypes.size() + 1, 0);
+    for (size_t i = 0; i < plugin.reflectTypes.size(); ++i) {
+        const auto& prt = plugin.reflectTypes[i];
+        uint32_t existing = 0;
+        if (!prt.fqn.empty()) {
+            if (auto it = hostTypeByFqn.find(prt.fqn); it != hostTypeByFqn.end()) existing = it->second;
+        }
+        if (existing == 0 && !prt.name.empty()) {
+            if (auto it = hostTypeByName.find(prt.name); it != hostTypeByName.end()) existing = it->second;
+        }
+        if (existing != 0) {
+            typeIdxRemap[i + 1] = existing;
+        } else {
+            typeIdxRemap[i + 1] = typeOff + static_cast<uint32_t>(i + 1);
+        }
+    }
+    auto mapTypeIdx = [&](uint32_t ti) -> uint32_t {
+        return (ti > 0 && ti < typeIdxRemap.size()) ? typeIdxRemap[ti] : ti;
+    };
+
+    for (auto rp : plugin.reflectParams) {
+        rp.typeIdx = mapTypeIdx(rp.typeIdx);
+        host.reflectParams.push_back(std::move(rp));
+    }
+    for (auto rf : plugin.reflectFields) {
+        rf.ownerTypeIdx = mapTypeIdx(rf.ownerTypeIdx);
+        rf.typeIdx = mapTypeIdx(rf.typeIdx);
+        host.reflectFields.push_back(std::move(rf));
+    }
+    for (auto rm : plugin.reflectMethods) {
+        rm.ownerTypeIdx = mapTypeIdx(rm.ownerTypeIdx);
+        rm.returnTypeIdx = mapTypeIdx(rm.returnTypeIdx);
+        for (uint32_t& pi : rm.paramIndices) pi += paramOff;
+        if (rm.funcIdx != 0xFFFFu) rm.funcIdx = static_cast<uint16_t>(rm.funcIdx + fnOff);
+        if (rm.vtableSlot != 0xFFFFu && rm.vtableSlot < vslotRemap.size() && vslotRemap[rm.vtableSlot] != 0xFFFFu) {
+            rm.vtableSlot = vslotRemap[rm.vtableSlot];
+        }
+        host.reflectMethods.push_back(std::move(rm));
+    }
+    for (size_t i = 0; i < plugin.reflectTypes.size(); ++i) {
+        auto rt = plugin.reflectTypes[i];
+        const bool isNew = (typeIdxRemap[i + 1] >= typeOff + 1u);
+        if (rt.classIdx != 0xFFFFu && rt.classIdx < clsRemap.size()) rt.classIdx = clsRemap[rt.classIdx];
+        rt.innerTypeIdx = mapTypeIdx(rt.innerTypeIdx);
+        for (uint32_t& e : rt.elementTypeIndices) e = mapTypeIdx(e);
+        for (uint32_t& fi : rt.fieldIndices) fi += fieldOff;
+        for (uint32_t& mi : rt.methodIndices) mi += methOff;
+        for (uint32_t& ci : rt.constructorIndices) ci += methOff;
+        for (uint32_t& pi : rt.parentTypeIndices) pi = mapTypeIdx(pi);
+        for (uint32_t& ci : rt.contractTypeIndices) ci = mapTypeIdx(ci);
+        if (isNew && !rt.isContract && !rt.isFrame && !rt.isEnum &&
+            !(rt.namespaceName == "kinet" || rt.namespaceName.starts_with("kinet."))) {
+            outLoadedClasses.push_back(rt.fqn.empty() ? rt.name : rt.fqn);
+        }
+        host.reflectTypes.push_back(std::move(rt));
+    }
+    if (plugin.reflectTypes.empty()) {
+        for (size_t i = 0; i < plugin.classes.size(); ++i) {
+            if (clsIsShared[i]) continue;
+            const uint16_t mappedIdx = clsRemap[i];
+            const auto& hc = host.classes[mappedIdx];
+            ir::ReflectTypeEntry rt;
+            rt.name = hc.name;
+            rt.fqn = hc.name;
+            rt.kind = 0;
+            rt.classIdx = mappedIdx;
+            rt.sizeOfBytes = static_cast<int32_t>(hc.totalSlots) * 8;
+            outLoadedClasses.push_back(hc.name);
+            host.reflectTypes.push_back(std::move(rt));
+        }
+    }
+    return true;
+}
+
+bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
                                            ExecContext& ctx,
                                            uint16_t hostId,
                                            uint64_t* baseRegs,
@@ -2222,7 +2748,10 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
             uint64_t objH = 0u;
             if (ms) {
                 for (const auto& m : *ms) {
-                    if ((mTypeH != 0 && m.markTypeIdx == mTypeH) || (!key.empty() && m.kebabName == key)) {
+                    const bool match = (mTypeH != 0 && m.markTypeIdx != 0)
+                        ? (m.markTypeIdx == mTypeH)
+                        : (!key.empty() && m.kebabName == key);
+                    if (match) {
                         objH = materializeMark(m);
                         break;
                     }
@@ -2519,6 +3048,45 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
             }
             return storeU64Arr(ids);
         }
+        case HostFuncId::TypesForName: {
+            const StringFrame sf = StringFrame::loadFromSlots(argRegs);
+            const std::string_view q = sf.view();
+            uint64_t found = 0u;
+            for (size_t i = 0; i < module.reflectTypes.size(); ++i) {
+                if (module.reflectTypes[i].fqn == q) {
+                    found = static_cast<uint64_t>(i + 1);
+                    break;
+                }
+            }
+            if (found == 0u) {
+                for (size_t i = 0; i < module.reflectTypes.size(); ++i) {
+                    if (module.reflectTypes[i].name == q) {
+                        found = static_cast<uint64_t>(i + 1);
+                        break;
+                    }
+                }
+            }
+            baseRegs[0] = found;
+            return true;
+        }
+        case HostFuncId::ClassOfValue: {
+            const uint64_t valH = baseRegs[0];
+            const uint64_t fallbackH = baseRegs[1];
+            uint64_t outH = fallbackH;
+            if (valH != 0u) {
+                if (const auto* hdr = asObjPtr(valH)) {
+                    for (size_t i = 0; i < module.reflectTypes.size(); ++i) {
+                        const auto& rtEntry = module.reflectTypes[i];
+                        if (rtEntry.kind == 0 && !rtEntry.isPrimitive && rtEntry.classIdx == hdr->classIdx) {
+                            outH = static_cast<uint64_t>(i + 1);
+                            break;
+                        }
+                    }
+                }
+            }
+            baseRegs[0] = outH;
+            return true;
+        }
         case HostFuncId::ClassFieldsWithMark: {
             const uint64_t mTypeH = argRegs[0];
             const auto* mRt = getType(mTypeH);
@@ -2575,6 +3143,346 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
             }
             baseRegs[0] = fromObjPtr(obj);
             baseRegs[1] = static_cast<uint64_t>(meta.zeroArgCtorFuncIdx);
+            return true;
+        }
+        case HostFuncId::ClassNewPrototype: {
+            if (!rt || (!rt->isContract && !rt->isAbstract) || rt->classIdx == 0xFFFFu || rt->classIdx >= module.classes.size()) {
+                baseRegs[0] = 0u;
+                return true;
+            }
+            ObjectHeader* handlerObj = asObjPtr(argRegs[0]);
+            if (!handlerObj || handlerObj->classIdx >= module.classes.size()) {
+                baseRegs[0] = 0u;
+                return true;
+            }
+            uint16_t invokeFnIdx = 0xFFFFu;
+            for (const auto& t : module.reflectTypes) {
+                if (t.name == "PrototypeHandler" || t.fqn == "kinet.core.PrototypeHandler") {
+                    for (uint32_t mi : t.methodIndices) {
+                        if (mi < module.reflectMethods.size() && module.reflectMethods[mi].name == "invoke") {
+                            const uint16_t invSlot = module.reflectMethods[mi].vtableSlot;
+                            const auto& hvt = module.classes[handlerObj->classIdx].vtable;
+                            if (invSlot < hvt.size()) {
+                                invokeFnIdx = hvt[invSlot];
+                            }
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+            if (invokeFnIdx == 0xFFFFu || invokeFnIdx >= module.functions.size()) {
+                baseRegs[0] = 0u;
+                return true;
+            }
+            const auto& meta = module.classes[rt->classIdx];
+            ObjectHeader* protoObj = heap_.allocObject(rt->classIdx, meta.totalSlots, HeapColor::Safe, &module);
+            if (!protoObj) {
+                outError = "OutOfMemoryError in Class.newPrototype";
+                return false;
+            }
+            const uint32_t rtIdx = static_cast<uint32_t>(baseRegs[0] & kReflectIdxMask);
+            prototypeHandlers_[protoObj] = PrototypeEntry{handlerObj, rtIdx, invokeFnIdx};
+            baseRegs[0] = fromObjPtr(protoObj);
+            return true;
+        }
+        case HostFuncId::FieldGetValue: {
+            const uint64_t targetH = argRegs[0];
+            if (!rf || (!rf->isClassManage && targetH == 0u)) {
+                baseRegs[0] = 0u;
+                return true;
+            }
+            if (rf->isClassManage) {
+                if (rf->slotOffset < globals_.size()) baseRegs[0] = globals_[rf->slotOffset];
+                else baseRegs[0] = 0u;
+                return true;
+            }
+            if (const auto* hdr = asObjPtr(targetH)) {
+                const uint64_t* slots = reinterpret_cast<const uint64_t*>(hdr + 1);
+                baseRegs[0] = slots[rf->slotOffset];
+            } else {
+                baseRegs[0] = 0u;
+            }
+            return true;
+        }
+        case HostFuncId::FieldSetValue: {
+            const uint64_t targetH = argRegs[0];
+            const uint64_t val = argRegs[1];
+            if (!rf || (!rf->isClassManage && targetH == 0u)) {
+                storeBool(false);
+                return true;
+            }
+            if (rf->isClassManage) {
+                if (rf->slotOffset < globals_.size()) {
+                    globals_[rf->slotOffset] = val;
+                    storeBool(true);
+                } else {
+                    storeBool(false);
+                }
+                return true;
+            }
+            if (auto* hdr = asObjPtr(targetH)) {
+                uint64_t* slots = reinterpret_cast<uint64_t*>(hdr + 1);
+                slots[rf->slotOffset] = val;
+                storeBool(true);
+            } else {
+                storeBool(false);
+            }
+            return true;
+        }
+        case HostFuncId::FieldGetString: {
+            const uint64_t targetH = argRegs[0];
+            if (!rf || (!rf->isClassManage && targetH == 0u)) {
+                StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(""));
+                return true;
+            }
+            if (rf->isClassManage) {
+                if (rf->slotOffset + 2 < globals_.size()) {
+                    const StringFrame sf = StringFrame::loadFromSlots(&globals_[rf->slotOffset]);
+                    StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(sf.view()));
+                } else {
+                    StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(""));
+                }
+                return true;
+            }
+            if (const auto* hdr = asObjPtr(targetH)) {
+                const uint64_t* slots = reinterpret_cast<const uint64_t*>(hdr + 1);
+                const StringFrame sf = StringFrame::loadFromSlots(slots + rf->slotOffset);
+                StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(sf.view()));
+            } else {
+                StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(""));
+            }
+            return true;
+        }
+        case HostFuncId::FieldSetString: {
+            const uint64_t targetH = argRegs[0];
+            const StringFrame sf = StringFrame::loadFromSlots(argRegs + 1);
+            const std::string valCopy(sf.view());
+            if (!rf || (!rf->isClassManage && targetH == 0u)) {
+                storeBool(false);
+                return true;
+            }
+            if (rf->isClassManage) {
+                if (rf->slotOffset + 2 < globals_.size()) {
+                    StringFrame::loadFromSlots(&globals_[rf->slotOffset]).destroy();
+                    StringFrame::storeToSlots(&globals_[rf->slotOffset], StringFrame::makeFromView(valCopy));
+                    storeBool(true);
+                } else {
+                    storeBool(false);
+                }
+                return true;
+            }
+            if (auto* hdr = asObjPtr(targetH)) {
+                uint64_t* slots = reinterpret_cast<uint64_t*>(hdr + 1);
+                StringFrame::loadFromSlots(slots + rf->slotOffset).destroy();
+                StringFrame::storeToSlots(slots + rf->slotOffset, StringFrame::makeFromView(valCopy));
+                storeBool(true);
+            } else {
+                storeBool(false);
+            }
+            return true;
+        }
+        case HostFuncId::MethodNewInstance: {
+            auto* argsArr = reinterpret_cast<ArrayHeader*>(asObjPtr(baseRegs[1]));
+            const ir::ReflectTypeEntry* ownerRt = rm ? resolveReflectType(module, rm->ownerTypeIdx) : nullptr;
+            if (!rm || !rm->isConstructor || rm->funcIdx >= module.functions.size() || !ownerRt) {
+                baseRegs[0] = 0u;
+                baseRegs[16] = 0xFFFFu;
+                return true;
+            }
+            if (ownerRt->kind != 0 || ownerRt->isPrimitive || ownerRt->isContract || ownerRt->isAbstract ||
+                ownerRt->isEnum || ownerRt->isFrame || ownerRt->classIdx == 0xFFFFu ||
+                ownerRt->classIdx >= module.classes.size()) {
+                baseRegs[0] = 0u;
+                baseRegs[16] = 0xFFFFu;
+                return true;
+            }
+            const uint32_t argc = argsArr ? static_cast<uint32_t>(argsArr->length) : 0u;
+            if (argc != rm->paramIndices.size() || argc > 15u) {
+                baseRegs[0] = 0u;
+                baseRegs[16] = 0xFFFFu;
+                return true;
+            }
+            const auto& meta = module.classes[ownerRt->classIdx];
+            ObjectHeader* obj = heap_.allocObject(ownerRt->classIdx, meta.totalSlots, HeapColor::Safe, &module);
+            if (!obj) {
+                outError = "OutOfMemoryError in RuntimeMethod.newInstance";
+                return false;
+            }
+            baseRegs[0] = fromObjPtr(obj);
+            const uint64_t* arrData = argsArr ? heap_.arrayData(argsArr) : nullptr;
+            for (uint32_t i = 0; i < argc; ++i) {
+                baseRegs[1u + i] = arrData[i * argsArr->elemSlots];
+            }
+            baseRegs[16] = static_cast<uint64_t>(rm->funcIdx);
+            return true;
+        }
+        case HostFuncId::MethodInvoke: {
+            const uint64_t targetH = baseRegs[1];
+            auto* argsArr = reinterpret_cast<ArrayHeader*>(asObjPtr(baseRegs[2]));
+            if (!rm || rm->funcIdx == 0xFFFFu || rm->funcIdx >= module.functions.size()) {
+                baseRegs[0] = 0u;
+                baseRegs[16] = 0xFFFFu;
+                return true;
+            }
+            const uint32_t argc = argsArr ? static_cast<uint32_t>(argsArr->length) : 0u;
+            if (argc != rm->paramIndices.size() || argc > 15u) {
+                baseRegs[0] = 0u;
+                baseRegs[16] = 0xFFFFu;
+                return true;
+            }
+            if (!rm->isClassManage && targetH == 0u) {
+                baseRegs[0] = 0u;
+                baseRegs[16] = 0xFFFFu;
+                return true;
+            }
+            const uint64_t* arrData = argsArr ? heap_.arrayData(argsArr) : nullptr;
+            if (rm->isClassManage) {
+                for (uint32_t i = 0; i < argc; ++i) {
+                    baseRegs[i] = arrData[i * argsArr->elemSlots];
+                }
+                if (argc == 0) baseRegs[0] = 0u;
+            } else {
+                baseRegs[0] = targetH;
+                for (uint32_t i = 0; i < argc; ++i) {
+                    baseRegs[1u + i] = arrData[i * argsArr->elemSlots];
+                }
+            }
+            baseRegs[16] = static_cast<uint64_t>(rm->funcIdx);
+            return true;
+        }
+        case HostFuncId::MethodInvokeStr: {
+            const uint64_t targetH = baseRegs[1];
+            const StringFrame argSf = StringFrame::loadFromSlots(baseRegs + 2);
+            const std::string argCopy(argSf.view());
+            if (!rm || rm->funcIdx == 0xFFFFu || rm->funcIdx >= module.functions.size() || rm->paramIndices.size() != 1u) {
+                baseRegs[0] = 0u;
+                baseRegs[16] = 0xFFFFu;
+                return true;
+            }
+            if (!rm->isClassManage && targetH == 0u) {
+                baseRegs[0] = 0u;
+                baseRegs[16] = 0xFFFFu;
+                return true;
+            }
+            if (rm->isClassManage) {
+                StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(argCopy));
+            } else {
+                baseRegs[0] = targetH;
+                StringFrame::storeToSlots(baseRegs + 1, StringFrame::makeFromView(argCopy));
+            }
+            baseRegs[16] = static_cast<uint64_t>(rm->funcIdx);
+            return true;
+        }
+        case HostFuncId::Base64Encode:
+        case HostFuncId::Base64UrlEncode: {
+            const StringFrame sf = StringFrame::loadFromSlots(baseRegs);
+            const std::string res = crypto::base64Encode(sf.view(), static_cast<HostFuncId>(hostId) == HostFuncId::Base64UrlEncode);
+            StringFrame::loadFromSlots(baseRegs).destroy();
+            StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(res));
+            return true;
+        }
+        case HostFuncId::Base64Decode:
+        case HostFuncId::Base64UrlDecode: {
+            const StringFrame sf = StringFrame::loadFromSlots(baseRegs);
+            const std::string res = crypto::base64Decode(sf.view());
+            StringFrame::loadFromSlots(baseRegs).destroy();
+            StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(res));
+            return true;
+        }
+        case HostFuncId::CryptoSha1:
+        case HostFuncId::CryptoSha1Base64:
+        case HostFuncId::CryptoSha256:
+        case HostFuncId::CryptoSha512: {
+            const StringFrame sf = StringFrame::loadFromSlots(baseRegs);
+            std::string res;
+            const auto hid = static_cast<HostFuncId>(hostId);
+            if (hid == HostFuncId::CryptoSha1) res = crypto::sha1Hex(sf.view());
+            else if (hid == HostFuncId::CryptoSha1Base64) res = crypto::sha1Base64(sf.view());
+            else if (hid == HostFuncId::CryptoSha256) res = crypto::sha256Hex(sf.view());
+            else res = crypto::sha512Hex(sf.view());
+            StringFrame::loadFromSlots(baseRegs).destroy();
+            StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(res));
+            return true;
+        }
+        case HostFuncId::CryptoHmacSha256: {
+            const StringFrame k = StringFrame::loadFromSlots(baseRegs);
+            const StringFrame m = StringFrame::loadFromSlots(baseRegs + ir::kStringSlots);
+            const std::string res = crypto::hmacSha256Hex(k.view(), m.view());
+            StringFrame::loadFromSlots(baseRegs).destroy();
+            StringFrame::loadFromSlots(baseRegs + ir::kStringSlots).destroy();
+            StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(res));
+            return true;
+        }
+        case HostFuncId::CryptoConstTimeEq: {
+            const StringFrame a = StringFrame::loadFromSlots(baseRegs);
+            const StringFrame b = StringFrame::loadFromSlots(baseRegs + ir::kStringSlots);
+            const bool eq = crypto::constantTimeEquals(a.view(), b.view());
+            StringFrame::loadFromSlots(baseRegs).destroy();
+            StringFrame::loadFromSlots(baseRegs + ir::kStringSlots).destroy();
+            baseRegs[0] = eq ? 1u : 0u;
+            return true;
+        }
+        case HostFuncId::CryptoPbkdf2Sha256: {
+            const StringFrame pw = StringFrame::loadFromSlots(baseRegs);
+            const StringFrame salt = StringFrame::loadFromSlots(baseRegs + ir::kStringSlots);
+            const uint32_t iters = static_cast<uint32_t>(std::max<int64_t>(1, asI64(baseRegs[2 * ir::kStringSlots])));
+            const size_t dkLen = static_cast<size_t>(std::max<int64_t>(1, asI64(baseRegs[2 * ir::kStringSlots + 1])));
+            const std::string res = crypto::pbkdf2Sha256Hex(pw.view(), salt.view(), iters, dkLen);
+            StringFrame::loadFromSlots(baseRegs).destroy();
+            StringFrame::loadFromSlots(baseRegs + ir::kStringSlots).destroy();
+            StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(res));
+            return true;
+        }
+        case HostFuncId::CryptoBcryptHash: {
+            const StringFrame pw = StringFrame::loadFromSlots(baseRegs);
+            const int cost = static_cast<int>(asI64(baseRegs[ir::kStringSlots]));
+            const std::string res = crypto::bcryptHash(pw.view(), cost);
+            StringFrame::loadFromSlots(baseRegs).destroy();
+            StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(res));
+            return true;
+        }
+        case HostFuncId::CryptoBcryptVerify: {
+            const StringFrame pw = StringFrame::loadFromSlots(baseRegs);
+            const StringFrame h = StringFrame::loadFromSlots(baseRegs + ir::kStringSlots);
+            const bool ok = crypto::bcryptVerify(pw.view(), h.view());
+            StringFrame::loadFromSlots(baseRegs).destroy();
+            StringFrame::loadFromSlots(baseRegs + ir::kStringSlots).destroy();
+            baseRegs[0] = ok ? 1u : 0u;
+            return true;
+        }
+        case HostFuncId::CryptoRandomHex: {
+            const size_t n = static_cast<size_t>(std::max<int64_t>(0, asI64(baseRegs[0])));
+            const std::string res = crypto::randomHex(n);
+            StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(res));
+            return true;
+        }
+        case HostFuncId::PlatformQuery: {
+            const int64_t q = asI64(baseRegs[0]);
+            const auto host = core::TargetSpec::host();
+            if (q == 3) {
+                baseRegs[0] = static_cast<uint64_t>(host.pointerSizeBytes());
+                return true;
+            }
+            std::string val;
+            if (q == 0) val = std::string(host.osName());
+            else if (q == 1) val = std::string(host.archName());
+            else if (q == 2) val = std::string(host.llvmTriple());
+            else if (q == 4) val = (host.os == core::TargetOS::Windows) ? "\\" : "/";
+            else if (q == 5) val = (host.os == core::TargetOS::Windows) ? "\r\n" : "\n";
+            StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(val));
+            return true;
+        }
+        case HostFuncId::PlatformEnv: {
+            const StringFrame sf = StringFrame::loadFromSlots(baseRegs);
+            const std::string nameCopy(sf.view());
+            StringFrame::loadFromSlots(baseRegs).destroy();
+            const std::string val = core::platform::envVar(nameCopy.c_str());
+            if (val.empty()) {
+                for (uint8_t si = 0; si < ir::kStringSlots; ++si) baseRegs[si] = 0;
+            } else {
+                StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(val));
+            }
             return true;
         }
         case HostFuncId::RawPtrAlloc: {
@@ -2992,7 +3900,7 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
                 std::lock_guard<std::mutex> lk(rt_->regMutex);
                 if (auto it = rt_->filePaths.find(heap_.objectSlots(obj)[0]); it != rt_->filePaths.end()) p = it->second;
             }
-            auto ifs = std::make_unique<std::ifstream>(p, std::ios::binary);
+            auto ifs = std::make_shared<std::ifstream>(p, std::ios::binary);
             if (!ifs->is_open()) {
                 baseRegs[0] = 0u;
                 ObjectHeader* exObj = (exClsIdx < module.classes.size())
@@ -3024,7 +3932,7 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
                 std::lock_guard<std::mutex> lk(rt_->regMutex);
                 if (auto it = rt_->filePaths.find(heap_.objectSlots(obj)[0]); it != rt_->filePaths.end()) p = it->second;
             }
-            auto ofs = std::make_unique<std::ofstream>(p, isApp ? (std::ios::binary | std::ios::app) : (std::ios::binary | std::ios::trunc));
+            auto ofs = std::make_shared<std::ofstream>(p, isApp ? (std::ios::binary | std::ios::app) : (std::ios::binary | std::ios::trunc));
             if (!ofs->is_open()) {
                 baseRegs[0] = 0u;
                 ObjectHeader* exObj = (exClsIdx < module.classes.size())
@@ -3050,11 +3958,17 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
             ObjectHeader* obj = asObjPtr(baseRegs[0]);
             if (!obj) { outError = "NullPointerException in FileReader"; return false; }
             const uint16_t exClsIdx = static_cast<uint16_t>(baseRegs[1]);
-            const size_t maxBytes = (static_cast<HostFuncId>(hostId) == HostFuncId::FileReaderRead)
+            constexpr size_t kMaxSingleRead = 64u * 1024u * 1024u;
+            const size_t rawReq = (static_cast<HostFuncId>(hostId) == HostFuncId::FileReaderRead)
                 ? static_cast<size_t>(std::max<int64_t>(0, asI64(baseRegs[2]))) : 0u;
-            std::lock_guard<std::mutex> lk(rt_->regMutex);
-            auto it = rt_->fileReaders.find(heap_.objectSlots(obj)[0]);
-            if (it == rt_->fileReaders.end() || !it->second || !it->second->is_open()) {
+            const size_t maxBytes = std::min(rawReq, kMaxSingleRead);
+            std::shared_ptr<std::ifstream> reader;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                auto it = rt_->fileReaders.find(heap_.objectSlots(obj)[0]);
+                if (it != rt_->fileReaders.end()) reader = it->second;
+            }
+            if (!reader || !reader->is_open()) {
                 std::memset(baseRegs, 0, ir::kStringSlots * sizeof(uint64_t));
                 ObjectHeader* exObj = (exClsIdx < module.classes.size())
                     ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots,
@@ -3064,11 +3978,11 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
             } else {
                 std::string content;
                 if (static_cast<HostFuncId>(hostId) == HostFuncId::FileReaderReadAll) {
-                    content.assign(std::istreambuf_iterator<char>(*it->second), std::istreambuf_iterator<char>());
+                    content.assign(std::istreambuf_iterator<char>(*reader), std::istreambuf_iterator<char>());
                 } else {
                     content.resize(maxBytes);
-                    it->second->read(content.data(), static_cast<std::streamsize>(maxBytes));
-                    content.resize(static_cast<size_t>(it->second->gcount()));
+                    reader->read(content.data(), static_cast<std::streamsize>(maxBytes));
+                    content.resize(static_cast<size_t>(reader->gcount()));
                 }
                 StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(content));
                 baseRegs[ir::kStringSlots] = 0u;
@@ -3095,9 +4009,13 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
             StringFrame dataSf = StringFrame::loadFromSlots(baseRegs + 2);
             const std::string data(dataSf.view());
             dataSf.destroy();
-            std::lock_guard<std::mutex> lk(rt_->regMutex);
-            auto it = rt_->fileWriters.find(heap_.objectSlots(obj)[0]);
-            if (it == rt_->fileWriters.end() || !it->second || !it->second->is_open()) {
+            std::shared_ptr<std::ofstream> writer;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                auto it = rt_->fileWriters.find(heap_.objectSlots(obj)[0]);
+                if (it != rt_->fileWriters.end()) writer = it->second;
+            }
+            if (!writer || !writer->is_open()) {
                 baseRegs[0] = 0u;
                 ObjectHeader* exObj = (exClsIdx < module.classes.size())
                     ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots,
@@ -3105,8 +4023,8 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
                 if (exObj) StringFrame::storeToSlots(heap_.objectSlots(exObj), StringFrame::makeFromView("FileWriter is closed"));
                 baseRegs[1] = fromObjPtr(exObj);
             } else {
-                it->second->write(data.data(), static_cast<std::streamsize>(data.size()));
-                baseRegs[0] = it->second->good() ? 1u : 0u;
+                writer->write(data.data(), static_cast<std::streamsize>(data.size()));
+                baseRegs[0] = writer->good() ? 1u : 0u;
                 baseRegs[1] = 0u;
             }
             return true;
@@ -3114,10 +4032,12 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
         case HostFuncId::FileWriterFlush: {
             ObjectHeader* obj = asObjPtr(baseRegs[0]);
             if (obj) {
-                std::lock_guard<std::mutex> lk(rt_->regMutex);
-                if (auto it = rt_->fileWriters.find(heap_.objectSlots(obj)[0]); it != rt_->fileWriters.end() && it->second) {
-                    it->second->flush();
+                std::shared_ptr<std::ofstream> writer;
+                {
+                    std::lock_guard<std::mutex> lk(rt_->regMutex);
+                    if (auto it = rt_->fileWriters.find(heap_.objectSlots(obj)[0]); it != rt_->fileWriters.end()) writer = it->second;
                 }
+                if (writer) writer->flush();
             }
             return true;
         }
@@ -4155,19 +5075,21 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
             std::string err;
             const bool started = sb->engine.start(
                 [this, &module, sb, wCtx, ctxClsIdx](const http::HttpRequestView& req, http::HttpResponseData& resp) {
-                    const ConcurrencyRuntime::HttpRouteEntry* matched = nullptr;
+                    ConcurrencyRuntime::HttpRouteEntry matched;
+                    bool hasMatch = false;
                     std::vector<std::pair<std::string_view, std::string_view>> params;
                     {
                         std::lock_guard<std::mutex> rlk(sb->routesMutex);
                         for (const auto& r : sb->routes) {
                             if (http::iequals(r.method, req.method) &&
                                 http::matchRoutePattern(r.pattern, req.path, params)) {
-                                matched = &r;
+                                matched = r;
+                                hasMatch = true;
                                 break;
                             }
                         }
                     }
-                    if (!matched) {
+                    if (!hasMatch) {
                         resp.statusCode = 404;
                         resp.body = "Not Found";
                         return;
@@ -4202,11 +5124,11 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
                     }
 
                     uint16_t fnIdx = 0xFFFFu;
-                    if (!matched->isController) {
-                        ObjectHeader* hObj = matched->handlerOrController;
+                    if (!matched.isController) {
+                        ObjectHeader* hObj = matched.handlerOrController;
                         if (hObj && hObj->classIdx < module.classes.size()) {
                             const auto& vt = module.classes[hObj->classIdx].vtable;
-                            if (matched->handleVslot < vt.size()) fnIdx = vt[matched->handleVslot];
+                            if (matched.handleVslot < vt.size()) fnIdx = vt[matched.handleVslot];
                         }
                         if (fnIdx != 0xFFFFu && fnIdx < module.functions.size()) {
                             wCtx->stack[0] = fromObjPtr(hObj);
@@ -4215,15 +5137,24 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
                                 .fn = &module.functions[fnIdx], .base = 0, .ip = 0, .arenaBaseDepth = 1
                             };
                             wCtx->frameCount = 1;
+                            {
+                                std::lock_guard<std::mutex> lk(activeCtxMutex_);
+                                activeCtxs_.push_back(wCtx.get());
+                            }
                             (void)runLoop<false>(module, *wCtx, nullptr, activeOutput_);
+                            {
+                                std::lock_guard<std::mutex> lk(activeCtxMutex_);
+                                auto it = std::find(activeCtxs_.begin(), activeCtxs_.end(), wCtx.get());
+                                if (it != activeCtxs_.end()) activeCtxs_.erase(it);
+                            }
                         }
                     } else {
-                        fnIdx = matched->fnIdx;
+                        fnIdx = matched.fnIdx;
                         if (fnIdx < module.functions.size()) {
-                            wCtx->stack[0] = fromObjPtr(matched->handlerOrController);
+                            wCtx->stack[0] = fromObjPtr(matched.handlerOrController);
                             uint32_t regOff = 1;
                             std::vector<uint32_t> strParamSlots;
-                            for (const auto& bind : matched->binds) {
+                            for (const auto& bind : matched.binds) {
                                 if (bind.kind == ConcurrencyRuntime::HttpRouteEntry::ParamBind::Kind::Context) {
                                     wCtx->stack[regOff++] = fromObjPtr(ctxObj);
                                 } else if (bind.kind == ConcurrencyRuntime::HttpRouteEntry::ParamBind::Kind::Path) {
@@ -4258,7 +5189,7 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
                                 if (it != activeCtxs_.end()) activeCtxs_.erase(it);
                             }
                             if (hOk &&
-                                matched->returnsString && !resp.bodyExplicitlySet &&
+                                matched.returnsString && !resp.bodyExplicitlySet &&
                                 wCtx->returnSlots.size() >= ir::kStringSlots) {
                                 StringFrame retSf = StringFrame::loadFromSlots(wCtx->returnSlots.data());
                                 resp.body.assign(retSf.view());
@@ -4273,7 +5204,7 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
 
                     if (!wCtx->ok) {
                         resp.statusCode = 500;
-                        resp.body = wCtx->error.empty() ? "Internal Server Error" : wCtx->error;
+                        resp.body = "Internal Server Error";
                     }
                     if (ctxId != 0) {
                         std::lock_guard<std::mutex> lk(rt_->regMutex);
@@ -4504,6 +5435,7 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
             return true;
         }
         case HostFuncId::DbOpenSqlite:
+        case HostFuncId::DbOpenSqliteWal:
         case HostFuncId::DbOpenUrl: {
             const uint16_t exClsIdx = static_cast<uint16_t>(baseRegs[0]);
             const uint16_t connClsIdx = static_cast<uint16_t>(baseRegs[1]);
@@ -4533,7 +5465,7 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
                     makeSqlEx(err.empty() ? "MySQL connection failed" : err);
                     return true;
                 }
-                if (connClsIdx == 0xFFFFu || connClsIdx >= module.classes.size()) {
+            if (connClsIdx == 0xFFFFu || connClsIdx >= module.classes.size()) {
                     api.close(raw);
                     outError = "Invalid Connection class index";
                     return false;
@@ -4577,6 +5509,18 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
                 if (rawDb) api.close(rawDb);
                 makeSqlEx(err);
                 return true;
+            }
+            if (static_cast<HostFuncId>(hostId) == HostFuncId::DbOpenSqliteWal) {
+                const int64_t timeoutMs = asI64(baseRegs[2 + ir::kStringSlots]);
+                char* pragmaErr = nullptr;
+                api.exec(rawDb, "PRAGMA journal_mode=WAL;", nullptr, nullptr, &pragmaErr);
+                if (pragmaErr) api.freeFn(pragmaErr);
+                if (timeoutMs > 0) {
+                    const std::string busySql = "PRAGMA busy_timeout=" + std::to_string(timeoutMs) + ";";
+                    char* busyErr = nullptr;
+                    api.exec(rawDb, busySql.c_str(), nullptr, nullptr, &busyErr);
+                    if (busyErr) api.freeFn(busyErr);
+                }
             }
             if (connClsIdx == 0xFFFFu || connClsIdx >= module.classes.size()) {
                 api.close(rawDb);
@@ -5394,6 +6338,321 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
             baseRegs[1] = 0;
             return true;
         }
+        case HostFuncId::DbOpenPostgres: {
+            const uint16_t exClsIdx = static_cast<uint16_t>(baseRegs[0]);
+            ObjectHeader* exObj = (exClsIdx != 0xFFFFu && exClsIdx < module.classes.size())
+                ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Owned, &module)
+                : nullptr;
+            if (exObj) StringFrame::storeToSlots(heap_.objectSlots(exObj), StringFrame::makeFromView("PostgreSQL runtime library not available"));
+            baseRegs[0] = 0;
+            baseRegs[1] = fromObjPtr(exObj);
+            return true;
+        }
+        case HostFuncId::DbTxSavepoint:
+        case HostFuncId::DbTxRollbackTo:
+        case HostFuncId::DbTxReleaseSavepoint: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            const uint16_t exClsIdx = static_cast<uint16_t>(baseRegs[1]);
+            const HostFuncId fid = static_cast<HostFuncId>(hostId);
+            auto makeSqlEx = [&](std::string_view msg) {
+                ObjectHeader* exObj = (exClsIdx != 0xFFFFu && exClsIdx < module.classes.size())
+                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Owned, &module)
+                    : nullptr;
+                if (exObj) StringFrame::storeToSlots(heap_.objectSlots(exObj), StringFrame::makeFromView(msg));
+                baseRegs[0] = 0;
+                baseRegs[1] = fromObjPtr(exObj);
+            };
+            if (!obj) {
+                makeSqlEx("Null database handle for savepoint");
+                return true;
+            }
+            std::string spName(StringFrame::loadFromSlots(baseRegs + 2).view());
+            bool validName = !spName.empty();
+            for (unsigned char ch : spName) {
+                if (!(std::isalnum(ch) || ch == '_')) { validName = false; break; }
+            }
+            if (!validName) {
+                makeSqlEx("Invalid savepoint identifier: " + spName);
+                return true;
+            }
+            const uint16_t hSlot = (obj->classIdx < module.classes.size() && module.classes[obj->classIdx].totalSlots > 0)
+                ? static_cast<uint16_t>(module.classes[obj->classIdx].totalSlots - 1) : 0;
+            const uint64_t id = heap_.objectSlots(obj)[hSlot];
+            std::shared_ptr<ConcurrencyRuntime::DbTxBox> tbox;
+            std::shared_ptr<ConcurrencyRuntime::DbConnBox> cbox;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->dbTxs.find(id); it != rt_->dbTxs.end()) tbox = it->second;
+                if (auto it = rt_->dbConns.find(id); it != rt_->dbConns.end()) cbox = it->second;
+            }
+            const std::string sql =
+                (fid == HostFuncId::DbTxSavepoint)      ? ("SAVEPOINT " + spName) :
+                (fid == HostFuncId::DbTxRollbackTo)     ? ("ROLLBACK TO SAVEPOINT " + spName) :
+                                                          ("RELEASE SAVEPOINT " + spName);
+            std::string err;
+            bool ok = false;
+            db::sqlite3* sqliteHandle = nullptr;
+            if (tbox && tbox->sqlite && !tbox->sqlite->finished && tbox->sqlite->db && !tbox->sqlite->db->closed) {
+                sqliteHandle = tbox->sqlite->db->handle;
+            } else if (cbox && cbox->sqlite && !cbox->sqlite->closed) {
+                sqliteHandle = cbox->sqlite->handle;
+            }
+            if (sqliteHandle) {
+                const auto& api = db::SqliteApi::instance();
+                char* errMsg = nullptr;
+                const int rc = api.exec(sqliteHandle, sql.c_str(), nullptr, nullptr, &errMsg);
+                if (rc == db::kSqliteOk) {
+                    ok = true;
+                } else {
+                    err = errMsg ? errMsg : api.errmsg(sqliteHandle);
+                    if (errMsg) api.freeFn(errMsg);
+                }
+            } else if ((tbox && tbox->isMysql && tbox->mysql && tbox->mysql->db && tbox->mysql->db->handle) ||
+                       (cbox && cbox->isMysql && cbox->mysql && cbox->mysql->handle)) {
+                db::MYSQL* myHandle = (tbox && tbox->mysql && tbox->mysql->db) ? tbox->mysql->db->handle : cbox->mysql->handle;
+                const auto& api = db::MysqlApi::instance();
+                if (api.query(myHandle, sql.c_str()) == 0) {
+                    ok = true;
+                } else {
+                    err = api.error(myHandle);
+                }
+            } else {
+                err = "Transaction or connection is closed";
+            }
+            if (!ok) {
+                makeSqlEx(err.empty() ? "Savepoint operation failed" : err);
+                return true;
+            }
+            baseRegs[0] = 1;
+            baseRegs[1] = 0;
+            return true;
+        }
+        case HostFuncId::TcpConnect: {
+            const uint16_t exClsIdx = static_cast<uint16_t>(baseRegs[0]);
+            const uint16_t sockClsIdx = static_cast<uint16_t>(baseRegs[1]);
+            const int64_t port = asI64(baseRegs[2]);
+            const int64_t timeoutMs = asI64(baseRegs[3]);
+            const std::string host(StringFrame::loadFromSlots(baseRegs + 4).view());
+            auto makeSockEx = [&](std::string_view msg) {
+                ObjectHeader* exObj = (exClsIdx != 0xFFFFu && exClsIdx < module.classes.size())
+                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Owned, &module)
+                    : nullptr;
+                if (exObj && !module.classes[exClsIdx].stringFieldOffsets.empty()) {
+                    StringFrame::storeToSlots(heap_.objectSlots(exObj) + module.classes[exClsIdx].stringFieldOffsets[0],
+                                              StringFrame::makeFromView(msg));
+                }
+                baseRegs[0] = 0;
+                baseRegs[1] = fromObjPtr(exObj);
+            };
+            if (port <= 0 || port > 65535) {
+                makeSockEx("Invalid TCP port: " + std::to_string(port));
+                return true;
+            }
+#if defined(_WIN32)
+            static bool wsaInit = []() { WSADATA wsa; return WSAStartup(MAKEWORD(2, 2), &wsa) == 0; }();
+            (void)wsaInit;
+#endif
+            struct addrinfo hints{};
+            hints.ai_family = AF_UNSPEC;
+            hints.ai_socktype = SOCK_STREAM;
+            struct addrinfo* resInfo = nullptr;
+            const std::string portStr = std::to_string(port);
+            if (::getaddrinfo(host.c_str(), portStr.c_str(), &hints, &resInfo) != 0 || !resInfo) {
+                makeSockEx("Failed to resolve host: " + host);
+                return true;
+            }
+            http::sock::SocketHandle fd = http::sock::kInvalid;
+            int lastErr = 0;
+            for (struct addrinfo* p = resInfo; p != nullptr; p = p->ai_next) {
+#if defined(_WIN32)
+                SOCKET s = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+                if (s == INVALID_SOCKET) continue;
+                u_long nb = 1;
+                ::ioctlsocket(s, FIONBIO, &nb);
+                int crc = ::connect(s, p->ai_addr, static_cast<int>(p->ai_addrlen));
+                if (crc == 0 || WSAGetLastError() == WSAEWOULDBLOCK) {
+                    WSAPOLLFD pfd{};
+                    pfd.fd = s;
+                    pfd.events = POLLOUT;
+                    int prc = ::WSAPoll(&pfd, 1, static_cast<int>(timeoutMs > 0 ? timeoutMs : 5000));
+                    int soErr = 0;
+                    int slen = sizeof(soErr);
+                    if (prc > 0 && ::getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&soErr), &slen) == 0 && soErr == 0) {
+                        u_long blk = 0;
+                        ::ioctlsocket(s, FIONBIO, &blk);
+                        fd = s;
+                        break;
+                    }
+                    lastErr = soErr;
+                }
+                ::closesocket(s);
+#else
+                int s = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+                if (s < 0) continue;
+                int flags = ::fcntl(s, F_GETFL, 0);
+                ::fcntl(s, F_SETFL, flags | O_NONBLOCK);
+                int crc = ::connect(s, p->ai_addr, p->ai_addrlen);
+                if (crc == 0 || errno == EINPROGRESS) {
+                    struct pollfd pfd{};
+                    pfd.fd = s;
+                    pfd.events = POLLOUT;
+                    int prc = ::poll(&pfd, 1, static_cast<int>(timeoutMs > 0 ? timeoutMs : 5000));
+                    int soErr = 0;
+                    socklen_t slen = sizeof(soErr);
+                    if (prc > 0 && ::getsockopt(s, SOL_SOCKET, SO_ERROR, &soErr, &slen) == 0 && soErr == 0) {
+                        ::fcntl(s, F_SETFL, flags);
+                        fd = s;
+                        break;
+                    }
+                    lastErr = (prc == 0) ? ETIMEDOUT : (soErr != 0 ? soErr : errno);
+                } else {
+                    lastErr = errno;
+                }
+                ::close(s);
+#endif
+            }
+            ::freeaddrinfo(resInfo);
+            if (fd == http::sock::kInvalid) {
+                makeSockEx("TCP connect failed to " + host + ":" + portStr + " (err=" + std::to_string(lastErr) + ")");
+                return true;
+            }
+            if (sockClsIdx == 0xFFFFu || sockClsIdx >= module.classes.size()) {
+                http::sock::close(fd);
+                outError = "Invalid TcpSocket class index";
+                return false;
+            }
+            ObjectHeader* sObj = heap_.allocObject(sockClsIdx, module.classes[sockClsIdx].totalSlots, HeapColor::Owned, &module);
+            if (!sObj) {
+                http::sock::close(fd);
+                outError = "OutOfMemoryError in TcpSocket.connect";
+                return false;
+            }
+            const uint16_t hSlot = module.classes[sockClsIdx].totalSlots > 0
+                ? static_cast<uint16_t>(module.classes[sockClsIdx].totalSlots - 1) : 0;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                const uint64_t id = rt_->nextIoId++;
+                rt_->tcpSockets.emplace(id, fd);
+                heap_.objectSlots(sObj)[hSlot] = id;
+            }
+            baseRegs[0] = fromObjPtr(sObj);
+            baseRegs[1] = 0;
+            return true;
+        }
+        case HostFuncId::TcpSend: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            const uint16_t exClsIdx = static_cast<uint16_t>(baseRegs[1]);
+            const std::string_view data = StringFrame::loadFromSlots(baseRegs + 2).view();
+            auto makeSockEx = [&](std::string_view msg) {
+                ObjectHeader* exObj = (exClsIdx != 0xFFFFu && exClsIdx < module.classes.size())
+                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Owned, &module)
+                    : nullptr;
+                if (exObj && !module.classes[exClsIdx].stringFieldOffsets.empty()) {
+                    StringFrame::storeToSlots(heap_.objectSlots(exObj) + module.classes[exClsIdx].stringFieldOffsets[0],
+                                              StringFrame::makeFromView(msg));
+                }
+                baseRegs[0] = 0;
+                baseRegs[1] = fromObjPtr(exObj);
+            };
+            http::sock::SocketHandle fd = http::sock::kInvalid;
+            if (obj && obj->classIdx < module.classes.size() && module.classes[obj->classIdx].totalSlots > 0) {
+                const uint64_t id = heap_.objectSlots(obj)[module.classes[obj->classIdx].totalSlots - 1];
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->tcpSockets.find(id); it != rt_->tcpSockets.end()) fd = it->second;
+            }
+            if (fd == http::sock::kInvalid) {
+                makeSockEx("TcpSocket is closed");
+                return true;
+            }
+            size_t totalSent = 0;
+            while (totalSent < data.size()) {
+#if defined(_WIN32)
+                const int n = ::send(fd, data.data() + totalSent, static_cast<int>(data.size() - totalSent), 0);
+#else
+                const ssize_t n = ::send(fd, data.data() + totalSent, data.size() - totalSent, 0);
+#endif
+                if (n <= 0) {
+                    makeSockEx("TcpSocket.send failed");
+                    return true;
+                }
+                totalSent += static_cast<size_t>(n);
+            }
+            baseRegs[0] = static_cast<uint64_t>(totalSent);
+            baseRegs[1] = 0;
+            return true;
+        }
+        case HostFuncId::TcpRecv: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            const uint16_t exClsIdx = static_cast<uint16_t>(baseRegs[1]);
+            const int64_t reqBytes = asI64(baseRegs[2]);
+            const size_t maxBytes = static_cast<size_t>(std::clamp<int64_t>(reqBytes, 1, 65536));
+            auto makeSockEx = [&](std::string_view msg) {
+                ObjectHeader* exObj = (exClsIdx != 0xFFFFu && exClsIdx < module.classes.size())
+                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Owned, &module)
+                    : nullptr;
+                if (exObj && !module.classes[exClsIdx].stringFieldOffsets.empty()) {
+                    StringFrame::storeToSlots(heap_.objectSlots(exObj) + module.classes[exClsIdx].stringFieldOffsets[0],
+                                              StringFrame::makeFromView(msg));
+                }
+                StringFrame::storeToSlots(baseRegs, StringFrame::makeStatic("", 0));
+                baseRegs[ir::kStringSlots] = fromObjPtr(exObj);
+            };
+            http::sock::SocketHandle fd = http::sock::kInvalid;
+            if (obj && obj->classIdx < module.classes.size() && module.classes[obj->classIdx].totalSlots > 0) {
+                const uint64_t id = heap_.objectSlots(obj)[module.classes[obj->classIdx].totalSlots - 1];
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->tcpSockets.find(id); it != rt_->tcpSockets.end()) fd = it->second;
+            }
+            if (fd == http::sock::kInvalid) {
+                makeSockEx("TcpSocket is closed");
+                return true;
+            }
+            std::string buf(maxBytes, '\0');
+#if defined(_WIN32)
+            const int n = ::recv(fd, buf.data(), static_cast<int>(maxBytes), 0);
+#else
+            const ssize_t n = ::recv(fd, buf.data(), maxBytes, 0);
+#endif
+            if (n < 0) {
+                makeSockEx("TcpSocket.recv failed");
+                return true;
+            }
+            buf.resize(static_cast<size_t>(n));
+            StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(buf));
+            baseRegs[ir::kStringSlots] = 0;
+            return true;
+        }
+        case HostFuncId::TcpIsOpen: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            bool open = false;
+            if (obj && obj->classIdx < module.classes.size() && module.classes[obj->classIdx].totalSlots > 0) {
+                const uint64_t id = heap_.objectSlots(obj)[module.classes[obj->classIdx].totalSlots - 1];
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                open = rt_->tcpSockets.contains(id);
+            }
+            baseRegs[0] = open ? 1u : 0u;
+            return true;
+        }
+        case HostFuncId::TcpClose: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (obj && obj->classIdx < module.classes.size() && module.classes[obj->classIdx].totalSlots > 0) {
+                const uint16_t hSlot = static_cast<uint16_t>(module.classes[obj->classIdx].totalSlots - 1);
+                const uint64_t id = heap_.objectSlots(obj)[hSlot];
+                http::sock::SocketHandle fd = http::sock::kInvalid;
+                {
+                    std::lock_guard<std::mutex> lk(rt_->regMutex);
+                    if (auto it = rt_->tcpSockets.find(id); it != rt_->tcpSockets.end()) {
+                        fd = it->second;
+                        rt_->tcpSockets.erase(it);
+                    }
+                }
+                if (fd != http::sock::kInvalid) {
+                    http::sock::close(fd);
+                }
+                heap_.objectSlots(obj)[hSlot] = 0;
+            }
+            return true;
+        }
         case HostFuncId::ConsoleReadLine: {
             std::istream& in = activeInput_ ? *activeInput_ : std::cin;
             std::string line;
@@ -6031,6 +7290,588 @@ bool VirtualMachine::handleRuntimeHostCall(const ir::BytecodeModule& module,
                 x = x ^ (x >> 31);
                 baseRegs[0] = fromI64(static_cast<int64_t>(x));
             }
+            return true;
+        }
+        case HostFuncId::ObjectDefaultToString: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj) {
+                StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView("null"));
+                return true;
+            }
+            const std::string_view clsName = (obj->classIdx < module.classes.size())
+                ? std::string_view(module.classes[obj->classIdx].name)
+                : std::string_view("Object");
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "@0x%llx", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(obj)));
+            std::string res(clsName);
+            res.append(buf);
+            StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(res));
+            return true;
+        }
+        case HostFuncId::StringCompare: {
+            using ir::kStringSlots;
+            StringFrame a = StringFrame::loadFromSlots(baseRegs);
+            StringFrame b = StringFrame::loadFromSlots(baseRegs + kStringSlots);
+            const int cmp = a.view().compare(b.view());
+            a.destroy();
+            b.destroy();
+            baseRegs[0] = fromI64(cmp < 0 ? -1 : (cmp > 0 ? 1 : 0));
+            return true;
+        }
+        case HostFuncId::TimeEpochToParts: {
+            const int64_t ms = asI64(baseRegs[0]);
+            const bool utc = (baseRegs[1] != 0);
+            int64_t sec = ms / 1000;
+            int64_t rem = ms % 1000;
+            if (rem < 0) { rem += 1000; sec -= 1; }
+            std::time_t tt = static_cast<std::time_t>(sec);
+            std::tm tmBuf{};
+#ifdef _WIN32
+            if (utc) gmtime_s(&tmBuf, &tt);
+            else     localtime_s(&tmBuf, &tt);
+#else
+            if (utc) gmtime_r(&tt, &tmBuf);
+            else     localtime_r(&tt, &tmBuf);
+#endif
+            ArrayHeader* arr = heap_.allocArray(9, 1, false, HeapColor::Safe, false);
+            if (!arr) { outError = "OutOfMemoryError in Time.epochToParts"; return false; }
+            uint64_t* data = heap_.arrayData(arr);
+            data[0] = fromI64(tmBuf.tm_year + 1900);
+            data[1] = fromI64(tmBuf.tm_mon + 1);
+            data[2] = fromI64(tmBuf.tm_mday);
+            data[3] = fromI64(tmBuf.tm_hour);
+            data[4] = fromI64(tmBuf.tm_min);
+            data[5] = fromI64(tmBuf.tm_sec);
+            data[6] = fromI64(rem);
+            data[7] = fromI64(tmBuf.tm_wday);
+            data[8] = fromI64(tmBuf.tm_yday + 1);
+            baseRegs[0] = fromObjPtr(reinterpret_cast<ObjectHeader*>(arr));
+            return true;
+        }
+        case HostFuncId::TimePartsToEpoch: {
+            std::tm tmBuf{};
+            tmBuf.tm_year = static_cast<int>(asI64(baseRegs[0])) - 1900;
+            tmBuf.tm_mon  = static_cast<int>(asI64(baseRegs[1])) - 1;
+            tmBuf.tm_mday = static_cast<int>(asI64(baseRegs[2]));
+            tmBuf.tm_hour = static_cast<int>(asI64(baseRegs[3]));
+            tmBuf.tm_min  = static_cast<int>(asI64(baseRegs[4]));
+            tmBuf.tm_sec  = static_cast<int>(asI64(baseRegs[5]));
+            tmBuf.tm_isdst = -1;
+            const int64_t ms = asI64(baseRegs[6]);
+            const bool utc = (baseRegs[7] != 0);
+            std::time_t tt = 0;
+#ifdef _WIN32
+            tt = utc ? _mkgmtime(&tmBuf) : std::mktime(&tmBuf);
+#else
+            tt = utc ? timegm(&tmBuf) : std::mktime(&tmBuf);
+#endif
+            baseRegs[0] = fromI64(static_cast<int64_t>(tt) * 1000LL + ms);
+            return true;
+        }
+        case HostFuncId::TimeLocalOffsetSec: {
+            std::time_t now = std::time(nullptr);
+            std::tm utcTm{};
+            std::tm locTm{};
+#ifdef _WIN32
+            gmtime_s(&utcTm, &now);
+            localtime_s(&locTm, &now);
+            const std::time_t utcEpoch = _mkgmtime(&utcTm);
+            const std::time_t locEpoch = _mkgmtime(&locTm);
+#else
+            gmtime_r(&now, &utcTm);
+            localtime_r(&now, &locTm);
+            const std::time_t utcEpoch = timegm(&utcTm);
+            const std::time_t locEpoch = timegm(&locTm);
+#endif
+            baseRegs[0] = fromI64(static_cast<int64_t>(locEpoch - utcEpoch));
+            return true;
+        }
+        case HostFuncId::ProcessExec:
+        case HostFuncId::ProcessRun:
+        case HostFuncId::ArchiveRun: {
+            using ir::kStringSlots;
+            auto makeStrArr = [&](const std::vector<std::string>& vals) -> bool {
+                ArrayHeader* arr = heap_.allocArray(vals.size(), kStringSlots, true, HeapColor::Safe, false);
+                if (!arr) { outError = "OutOfMemoryError allocating string array"; return false; }
+                uint64_t* data = heap_.arrayData(arr);
+                for (size_t i = 0; i < vals.size(); ++i) {
+                    StringFrame::storeToSlots(data + i * kStringSlots, StringFrame::makeFromView(vals[i]));
+                }
+                baseRegs[0] = fromObjPtr(reinterpret_cast<ObjectHeader*>(arr));
+                return true;
+            };
+#ifndef _WIN32
+            auto runArgv = [&](const std::vector<std::string>& argv) -> std::vector<std::string> {
+                int outPipe[2]{-1, -1};
+                int errPipe[2]{-1, -1};
+                if (pipe(outPipe) != 0 || pipe(errPipe) != 0) {
+                    if (outPipe[0] >= 0) { close(outPipe[0]); close(outPipe[1]); }
+                    if (errPipe[0] >= 0) { close(errPipe[0]); close(errPipe[1]); }
+                    return {"-1", "", "pipe() failed"};
+                }
+                pid_t pid = fork();
+                if (pid < 0) {
+                    close(outPipe[0]); close(outPipe[1]);
+                    close(errPipe[0]); close(errPipe[1]);
+                    return {"-1", "", "fork() failed"};
+                }
+                if (pid == 0) {
+                    dup2(outPipe[1], STDOUT_FILENO);
+                    dup2(errPipe[1], STDERR_FILENO);
+                    close(outPipe[0]); close(outPipe[1]);
+                    close(errPipe[0]); close(errPipe[1]);
+                    std::vector<char*> cargs;
+                    cargs.reserve(argv.size() + 1);
+                    for (const auto& s : argv) cargs.push_back(const_cast<char*>(s.c_str()));
+                    cargs.push_back(nullptr);
+                    execvp(cargs[0], cargs.data());
+                    _exit(127);
+                }
+                close(outPipe[1]);
+                close(errPipe[1]);
+                auto readFd = [](int fd) -> std::string {
+                    std::string buf;
+                    char tmp[4096];
+                    for (;;) {
+                        const ssize_t n = read(fd, tmp, sizeof(tmp));
+                        if (n <= 0) break;
+                        buf.append(tmp, static_cast<size_t>(n));
+                    }
+                    close(fd);
+                    return buf;
+                };
+                std::string outStr = readFd(outPipe[0]);
+                std::string errStr = readFd(errPipe[0]);
+                int status = 0;
+                waitpid(pid, &status, 0);
+                int code = -1;
+                if (WIFEXITED(status)) code = WEXITSTATUS(status);
+                else if (WIFSIGNALED(status)) code = 128 + WTERMSIG(status);
+                return {std::to_string(code), std::move(outStr), std::move(errStr)};
+            };
+#endif
+            if (hostId == static_cast<uint16_t>(HostFuncId::ProcessExec)) {
+                StringFrame cmdSf = StringFrame::loadFromSlots(baseRegs);
+                std::string cmd(cmdSf.view());
+                cmdSf.destroy();
+#ifndef _WIN32
+                return makeStrArr(runArgv({"/bin/sh", "-c", cmd}));
+#else
+                FILE* fp = _popen(cmd.c_str(), "r");
+                if (!fp) return makeStrArr({"-1", "", "_popen failed"});
+                std::string outStr;
+                char tmp[4096];
+                while (fgets(tmp, sizeof(tmp), fp)) outStr += tmp;
+                int code = _pclose(fp);
+                return makeStrArr({std::to_string(code), std::move(outStr), ""});
+#endif
+            }
+            if (hostId == static_cast<uint16_t>(HostFuncId::ProcessRun)) {
+                StringFrame progSf = StringFrame::loadFromSlots(baseRegs);
+                std::string prog(progSf.view());
+                progSf.destroy();
+                std::vector<std::string> argv{prog};
+                if (auto* arr = reinterpret_cast<ArrayHeader*>(asObjPtr(baseRegs[kStringSlots]))) {
+                    const uint64_t* data = heap_.arrayData(arr);
+                    for (uint64_t i = 0; i < arr->length; ++i) {
+                        StringFrame s = StringFrame::loadFromSlots(data + i * kStringSlots);
+                        argv.emplace_back(s.view());
+                    }
+                }
+#ifndef _WIN32
+                return makeStrArr(runArgv(argv));
+#else
+                return makeStrArr({"-1", "", "Process.run not supported on Windows yet"});
+#endif
+            }
+            // ArchiveRun
+            StringFrame opSf = StringFrame::loadFromSlots(baseRegs);
+            StringFrame archSf = StringFrame::loadFromSlots(baseRegs + kStringSlots);
+            StringFrame tgtSf = StringFrame::loadFromSlots(baseRegs + kStringSlots * 2);
+            StringFrame extSf = StringFrame::loadFromSlots(baseRegs + kStringSlots * 3);
+            std::string op(opSf.view()), archPath(archSf.view()), tgtPath(tgtSf.view()), extra(extSf.view());
+            opSf.destroy(); archSf.destroy(); tgtSf.destroy(); extSf.destroy();
+#ifndef _WIN32
+            std::vector<std::string> argv;
+            if (op == "zip_create") {
+                argv = {"zip", "-r", "-q", archPath, tgtPath};
+            } else if (op == "zip_extract") {
+                std::error_code ec;
+                std::filesystem::create_directories(tgtPath, ec);
+                argv = {"unzip", "-o", "-q", archPath, "-d", tgtPath};
+            } else if (op == "zip_list") {
+                argv = {"unzip", "-Z1", archPath};
+            } else if (op == "tar_create") {
+                const bool gz = archPath.ends_with(".gz") || archPath.ends_with(".tgz");
+                const std::string flag = gz ? "-czf" : "-cf";
+                if (!extra.empty()) argv = {"tar", flag, archPath, "-C", extra, tgtPath};
+                else argv = {"tar", flag, archPath, tgtPath};
+            } else if (op == "tar_extract") {
+                std::error_code ec;
+                std::filesystem::create_directories(tgtPath, ec);
+                argv = {"tar", "-xf", archPath, "-C", tgtPath};
+            } else if (op == "tar_list") {
+                argv = {"tar", "-tf", archPath};
+            } else {
+                return makeStrArr({"-1", "", "Unknown archive operation: " + op});
+            }
+            return makeStrArr(runArgv(argv));
+#else
+            return makeStrArr({"-1", "", "Archive operations not supported on Windows"});
+#endif
+        }
+        case HostFuncId::ProcessEnvGet: {
+            using ir::kStringSlots;
+            StringFrame nameSf = StringFrame::loadFromSlots(baseRegs);
+            std::string name(nameSf.view());
+            nameSf.destroy();
+            const char* val = std::getenv(name.c_str());
+            const size_t len = val ? 1 : 0;
+            ArrayHeader* arr = heap_.allocArray(len, kStringSlots, true, HeapColor::Safe, false);
+            if (!arr) { outError = "OutOfMemoryError in Process.env"; return false; }
+            if (val) {
+                StringFrame::storeToSlots(heap_.arrayData(arr), StringFrame::makeFromView(val));
+            }
+            baseRegs[0] = fromObjPtr(reinterpret_cast<ObjectHeader*>(arr));
+            return true;
+        }
+        case HostFuncId::ProcessEnvSet: {
+            using ir::kStringSlots;
+            StringFrame nameSf = StringFrame::loadFromSlots(baseRegs);
+            StringFrame valSf = StringFrame::loadFromSlots(baseRegs + kStringSlots);
+            std::string name(nameSf.view()), val(valSf.view());
+            nameSf.destroy(); valSf.destroy();
+#ifdef _WIN32
+            const bool ok = (_putenv_s(name.c_str(), val.c_str()) == 0);
+#else
+            const bool ok = (setenv(name.c_str(), val.c_str(), 1) == 0);
+#endif
+            baseRegs[0] = ok ? 1u : 0u;
+            return true;
+        }
+        case HostFuncId::ProcessCwd: {
+            std::error_code ec;
+            const auto p = std::filesystem::current_path(ec);
+            StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(ec ? "" : p.string()));
+            return true;
+        }
+        case HostFuncId::ProcessSetCwd: {
+            StringFrame pathSf = StringFrame::loadFromSlots(baseRegs);
+            std::string path(pathSf.view());
+            pathSf.destroy();
+            std::error_code ec;
+            std::filesystem::current_path(path, ec);
+            baseRegs[0] = ec ? 0u : 1u;
+            return true;
+        }
+        case HostFuncId::ProcessPid: {
+#ifdef _WIN32
+            baseRegs[0] = fromI64(static_cast<int64_t>(_getpid()));
+#else
+            baseRegs[0] = fromI64(static_cast<int64_t>(getpid()));
+#endif
+            return true;
+        }
+        case HostFuncId::ProcessExit: {
+            std::exit(static_cast<int>(asI64(baseRegs[0])));
+        }
+        case HostFuncId::RegexIsValid: {
+            StringFrame patSf = StringFrame::loadFromSlots(baseRegs);
+            std::string pat(patSf.view());
+            patSf.destroy();
+            bool valid = true;
+            try { (void)std::regex(pat); } catch (const std::regex_error&) { valid = false; }
+            baseRegs[0] = valid ? 1u : 0u;
+            return true;
+        }
+        case HostFuncId::RegexMatches:
+        case HostFuncId::RegexContains: {
+            using ir::kStringSlots;
+            StringFrame patSf = StringFrame::loadFromSlots(baseRegs);
+            StringFrame txtSf = StringFrame::loadFromSlots(baseRegs + kStringSlots);
+            std::string pat(patSf.view()), txt(txtSf.view());
+            patSf.destroy(); txtSf.destroy();
+            bool res = false;
+            try {
+                std::regex re(pat);
+                res = (hostId == static_cast<uint16_t>(HostFuncId::RegexMatches))
+                    ? std::regex_match(txt, re)
+                    : std::regex_search(txt, re);
+            } catch (const std::regex_error&) { res = false; }
+            baseRegs[0] = res ? 1u : 0u;
+            return true;
+        }
+        case HostFuncId::RegexFind:
+        case HostFuncId::RegexFindAll:
+        case HostFuncId::RegexSplit: {
+            using ir::kStringSlots;
+            StringFrame patSf = StringFrame::loadFromSlots(baseRegs);
+            StringFrame txtSf = StringFrame::loadFromSlots(baseRegs + kStringSlots);
+            std::string pat(patSf.view()), txt(txtSf.view());
+            patSf.destroy(); txtSf.destroy();
+            std::vector<std::string> items;
+            try {
+                std::regex re(pat);
+                if (hostId == static_cast<uint16_t>(HostFuncId::RegexFind)) {
+                    std::smatch m;
+                    if (std::regex_search(txt, m, re)) {
+                        items.push_back(std::to_string(m.position(0)));
+                        items.push_back(std::to_string(m.position(0) + m.length(0)));
+                        for (size_t i = 0; i < m.size(); ++i) items.push_back(m[i].str());
+                    }
+                } else if (hostId == static_cast<uint16_t>(HostFuncId::RegexFindAll)) {
+                    auto it = std::sregex_iterator(txt.begin(), txt.end(), re);
+                    auto end = std::sregex_iterator();
+                    for (; it != end; ++it) items.push_back((*it)[0].str());
+                } else {
+                    auto it = std::sregex_token_iterator(txt.begin(), txt.end(), re, -1);
+                    auto end = std::sregex_token_iterator();
+                    for (; it != end; ++it) items.push_back(it->str());
+                }
+            } catch (const std::regex_error&) { items.clear(); }
+            ArrayHeader* arr = heap_.allocArray(items.size(), kStringSlots, true, HeapColor::Safe, false);
+            if (!arr) { outError = "OutOfMemoryError in Regex"; return false; }
+            uint64_t* data = heap_.arrayData(arr);
+            for (size_t i = 0; i < items.size(); ++i) {
+                StringFrame::storeToSlots(data + i * kStringSlots, StringFrame::makeFromView(items[i]));
+            }
+            baseRegs[0] = fromObjPtr(reinterpret_cast<ObjectHeader*>(arr));
+            return true;
+        }
+        case HostFuncId::RegexReplace: {
+            using ir::kStringSlots;
+            StringFrame patSf = StringFrame::loadFromSlots(baseRegs);
+            StringFrame txtSf = StringFrame::loadFromSlots(baseRegs + kStringSlots);
+            StringFrame repSf = StringFrame::loadFromSlots(baseRegs + kStringSlots * 2);
+            const bool firstOnly = (baseRegs[kStringSlots * 3] != 0);
+            std::string pat(patSf.view()), txt(txtSf.view()), rep(repSf.view());
+            patSf.destroy(); txtSf.destroy(); repSf.destroy();
+            std::string out = txt;
+            try {
+                std::regex re(pat);
+                const auto flags = firstOnly ? std::regex_constants::format_first_only
+                                             : std::regex_constants::match_default;
+                out = std::regex_replace(txt, re, rep, flags);
+            } catch (const std::regex_error&) {}
+            StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(out));
+            return true;
+        }
+        case HostFuncId::KarNew: {
+            const int64_t h = nextKarHandle_++;
+            karHandles_[h] = core::KarArchive{};
+            baseRegs[0] = fromI64(h);
+            return true;
+        }
+        case HostFuncId::KarOpen: {
+            StringFrame pathSf = StringFrame::loadFromSlots(baseRegs);
+            std::string path(pathSf.view());
+            pathSf.destroy();
+            auto arch = core::KarArchive::readFromFile(path, nullptr);
+            if (!arch) { baseRegs[0] = fromI64(-1); return true; }
+            const int64_t h = nextKarHandle_++;
+            karHandles_[h] = std::move(*arch);
+            baseRegs[0] = fromI64(h);
+            return true;
+        }
+        case HostFuncId::KarAddText: {
+            using ir::kStringSlots;
+            const int64_t h = asI64(baseRegs[0]);
+            StringFrame entrySf = StringFrame::loadFromSlots(baseRegs + 1);
+            StringFrame contentSf = StringFrame::loadFromSlots(baseRegs + 1 + kStringSlots);
+            std::string entry(entrySf.view()), content(contentSf.view());
+            entrySf.destroy(); contentSf.destroy();
+            auto it = karHandles_.find(h);
+            if (it == karHandles_.end()) { baseRegs[0] = 0u; return true; }
+            it->second.addTextEntry(std::move(entry), content);
+            baseRegs[0] = 1u;
+            return true;
+        }
+        case HostFuncId::KarAddFile: {
+            using ir::kStringSlots;
+            const int64_t h = asI64(baseRegs[0]);
+            StringFrame entrySf = StringFrame::loadFromSlots(baseRegs + 1);
+            StringFrame diskSf = StringFrame::loadFromSlots(baseRegs + 1 + kStringSlots);
+            std::string entry(entrySf.view()), disk(diskSf.view());
+            entrySf.destroy(); diskSf.destroy();
+            auto it = karHandles_.find(h);
+            if (it == karHandles_.end()) { baseRegs[0] = 0u; return true; }
+            std::ifstream in(disk, std::ios::binary);
+            if (!in) { baseRegs[0] = 0u; return true; }
+            std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            it->second.addEntry(std::move(entry), std::move(bytes));
+            baseRegs[0] = 1u;
+            return true;
+        }
+        case HostFuncId::KarHasEntry: {
+            const int64_t h = asI64(baseRegs[0]);
+            StringFrame entrySf = StringFrame::loadFromSlots(baseRegs + 1);
+            std::string entry(entrySf.view());
+            entrySf.destroy();
+            auto it = karHandles_.find(h);
+            baseRegs[0] = (it != karHandles_.end() && it->second.findEntry(entry) != nullptr) ? 1u : 0u;
+            return true;
+        }
+        case HostFuncId::KarReadText: {
+            using ir::kStringSlots;
+            const int64_t h = asI64(baseRegs[0]);
+            StringFrame entrySf = StringFrame::loadFromSlots(baseRegs + 1);
+            std::string entry(entrySf.view());
+            entrySf.destroy();
+            auto it = karHandles_.find(h);
+            const core::KarEntry* found = (it != karHandles_.end()) ? it->second.findEntry(entry) : nullptr;
+            ArrayHeader* arr = heap_.allocArray(found ? 1 : 0, kStringSlots, true, HeapColor::Safe, false);
+            if (!arr) { outError = "OutOfMemoryError in KarFile.readText"; return false; }
+            if (found) {
+                std::string text(found->data.begin(), found->data.end());
+                StringFrame::storeToSlots(heap_.arrayData(arr), StringFrame::makeFromView(text));
+            }
+            baseRegs[0] = fromObjPtr(reinterpret_cast<ObjectHeader*>(arr));
+            return true;
+        }
+        case HostFuncId::KarRemoveEntry: {
+            const int64_t h = asI64(baseRegs[0]);
+            StringFrame entrySf = StringFrame::loadFromSlots(baseRegs + 1);
+            std::string entry(entrySf.view());
+            entrySf.destroy();
+            auto it = karHandles_.find(h);
+            if (it == karHandles_.end()) { baseRegs[0] = 0u; return true; }
+            auto& entries = it->second.entries;
+            const size_t before = entries.size();
+            entries.erase(std::remove_if(entries.begin(), entries.end(),
+                [&](const core::KarEntry& e) { return e.path == entry; }), entries.end());
+            baseRegs[0] = (entries.size() != before) ? 1u : 0u;
+            return true;
+        }
+        case HostFuncId::KarEntries: {
+            using ir::kStringSlots;
+            const int64_t h = asI64(baseRegs[0]);
+            auto it = karHandles_.find(h);
+            const size_t n = (it != karHandles_.end()) ? it->second.entries.size() : 0;
+            ArrayHeader* arr = heap_.allocArray(n, kStringSlots, true, HeapColor::Safe, false);
+            if (!arr) { outError = "OutOfMemoryError in KarFile.entries"; return false; }
+            if (it != karHandles_.end()) {
+                uint64_t* data = heap_.arrayData(arr);
+                for (size_t i = 0; i < n; ++i) {
+                    StringFrame::storeToSlots(data + i * kStringSlots, StringFrame::makeFromView(it->second.entries[i].path));
+                }
+            }
+            baseRegs[0] = fromObjPtr(reinterpret_cast<ObjectHeader*>(arr));
+            return true;
+        }
+        case HostFuncId::KarSave: {
+            const int64_t h = asI64(baseRegs[0]);
+            StringFrame pathSf = StringFrame::loadFromSlots(baseRegs + 1);
+            std::string path(pathSf.view());
+            pathSf.destroy();
+            auto it = karHandles_.find(h);
+            if (it == karHandles_.end()) { baseRegs[0] = 0u; return true; }
+            baseRegs[0] = it->second.writeToFile(path, nullptr) ? 1u : 0u;
+            return true;
+        }
+        case HostFuncId::KarExtract: {
+            const int64_t h = asI64(baseRegs[0]);
+            StringFrame destSf = StringFrame::loadFromSlots(baseRegs + 1);
+            std::string dest(destSf.view());
+            destSf.destroy();
+            auto it = karHandles_.find(h);
+            if (it == karHandles_.end()) { baseRegs[0] = 0u; return true; }
+            std::error_code ec;
+            const std::filesystem::path base = std::filesystem::weakly_canonical(dest, ec);
+            if (ec) { std::filesystem::create_directories(dest, ec); }
+            const std::filesystem::path root = std::filesystem::path(dest);
+            std::filesystem::create_directories(root, ec);
+            bool ok = true;
+            for (const auto& e : it->second.entries) {
+                const std::filesystem::path rel(e.path);
+                if (rel.is_absolute()) { ok = false; break; }
+                bool bad = false;
+                for (const auto& part : rel) {
+                    if (part == "..") { bad = true; break; }
+                }
+                if (bad) { ok = false; break; }
+                const std::filesystem::path full = root / rel;
+                if (full.has_parent_path()) std::filesystem::create_directories(full.parent_path(), ec);
+                std::ofstream out(full, std::ios::binary);
+                if (!out) { ok = false; break; }
+                if (!e.data.empty()) {
+                    out.write(reinterpret_cast<const char*>(e.data.data()), static_cast<std::streamsize>(e.data.size()));
+                }
+            }
+            baseRegs[0] = ok ? 1u : 0u;
+            return true;
+        }
+        case HostFuncId::KarClose: {
+            karHandles_.erase(asI64(baseRegs[0]));
+            return true;
+        }
+        case HostFuncId::PluginLoadKar: {
+            using ir::kStringSlots;
+            StringFrame pathSf = StringFrame::loadFromSlots(baseRegs);
+            std::string path(pathSf.view());
+            pathSf.destroy();
+            auto makeEmpty = [&]() {
+                ArrayHeader* arr = heap_.allocArray(0, kStringSlots, true, HeapColor::Safe, false);
+                baseRegs[0] = arr ? fromObjPtr(reinterpret_cast<ObjectHeader*>(arr)) : 0u;
+                return true;
+            };
+            std::string kerr;
+            auto archOpt = core::KarArchive::readFromFile(path, &kerr);
+            if (!archOpt) return makeEmpty();
+            const core::KarEntry* kbcEntry = archOpt->findEntry("classes.kbc");
+            if (!kbcEntry) return makeEmpty();
+            std::string derr;
+            auto modOpt = ir::KbcSerializer::deserialize(kbcEntry->data, &derr);
+            if (!modOpt) return makeEmpty();
+            std::vector<std::string> loadedClasses;
+            std::string linkErr;
+            if (!linkDynamicModule(module, *modOpt, loadedClasses, linkErr)) {
+                outError = linkErr;
+                return false;
+            }
+            std::string name, version, entry;
+            if (const core::KarEntry* mf = archOpt->findEntry("manifest.json")) {
+                std::string mfStr(mf->data.begin(), mf->data.end());
+                name = core::KarArchive::extractManifestString(mfStr, "name");
+                version = core::KarArchive::extractManifestString(mfStr, "version");
+                entry = core::KarArchive::extractManifestString(mfStr, "entry");
+            }
+            std::vector<std::string> outVals;
+            outVals.reserve(3 + loadedClasses.size());
+            outVals.push_back(std::move(name));
+            outVals.push_back(std::move(version));
+            outVals.push_back(std::move(entry));
+            for (auto& cn : loadedClasses) outVals.push_back(std::move(cn));
+            ArrayHeader* arr = heap_.allocArray(outVals.size(), kStringSlots, true, HeapColor::Safe, false);
+            if (!arr) { outError = "OutOfMemoryError in PluginLoader.loadKar"; return false; }
+            uint64_t* data = heap_.arrayData(arr);
+            for (size_t i = 0; i < outVals.size(); ++i) {
+                StringFrame::storeToSlots(data + i * kStringSlots, StringFrame::makeFromView(outVals[i]));
+            }
+            baseRegs[0] = fromObjPtr(reinterpret_cast<ObjectHeader*>(arr));
+            return true;
+        }
+        case HostFuncId::PluginListKars: {
+            using ir::kStringSlots;
+            StringFrame dirSf = StringFrame::loadFromSlots(baseRegs);
+            std::string dir(dirSf.view());
+            dirSf.destroy();
+            std::vector<std::string> files;
+            std::error_code ec;
+            if (std::filesystem::exists(dir, ec) && std::filesystem::is_directory(dir, ec)) {
+                for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+                    if (entry.is_regular_file(ec) && entry.path().extension() == ".kar") {
+                        files.push_back(entry.path().string());
+                    }
+                }
+            }
+            std::sort(files.begin(), files.end());
+            ArrayHeader* arr = heap_.allocArray(files.size(), kStringSlots, true, HeapColor::Safe, false);
+            if (!arr) { outError = "OutOfMemoryError in PluginLoader.loadDirectory"; return false; }
+            uint64_t* data = heap_.arrayData(arr);
+            for (size_t i = 0; i < files.size(); ++i) {
+                StringFrame::storeToSlots(data + i * kStringSlots, StringFrame::makeFromView(files[i]));
+            }
+            baseRegs[0] = fromObjPtr(reinterpret_cast<ObjectHeader*>(arr));
             return true;
         }
         case HostFuncId::ArrayCopy: {

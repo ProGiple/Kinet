@@ -27,6 +27,7 @@ struct TypeRef {
     std::vector<TypeRef> typeArgs{};
     bool isTuple = false;
     bool isUnion = false;
+    bool isIntersection = false;
     bool isArray = false;
     bool elemNullable = false;
     bool elemNonNull = false;
@@ -34,6 +35,7 @@ struct TypeRef {
     bool isNonNull = false;
     bool isExceptional = false;
     bool isExactType = false;
+    bool isDiamond = false;
     uint8_t bitWidth = 0;
     std::vector<std::string_view> phaseNames{};
     std::optional<TokenKind> memoryColor{};
@@ -99,6 +101,7 @@ struct NewExpr {
     std::optional<std::string_view> unifier{};
     ExprPtr arraySize{};
     std::vector<CallArg> fieldInits{};
+    bool isInferredType = false;
 };
 
 struct UnifierExpr {
@@ -124,6 +127,7 @@ struct BuiltinOpExpr {
     std::string_view opName{};
     std::string_view target{};
     std::optional<TypeRef> targetType{};
+    ExprPtr argExpr{};
 };
 
 struct FunExpr {

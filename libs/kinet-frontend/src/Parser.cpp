@@ -207,6 +207,18 @@ bool Parser::isLambdaAtParen() const noexcept {
     return peekAt(off + 1).kind == TokenKind::FatArrow;
 }
 
+bool Parser::isBareLambdaAtBracket() const noexcept {
+    uint32_t off = 0;
+    while (peekAt(off).kind != TokenKind::Eof && peekAt(off).kind != TokenKind::RBracket) {
+        if (peekAt(off).kind != TokenKind::Identifier && peekAt(off).kind != TokenKind::Comma) {
+            return false;
+        }
+        ++off;
+    }
+    if (peekAt(off).kind != TokenKind::RBracket) return false;
+    return peekAt(off + 1).kind == TokenKind::FatArrow;
+}
+
 bool Parser::isTupleUnpackStart() const noexcept {
     if (!check(TokenKind::Identifier)) return false;
     uint32_t off = 0;
@@ -295,11 +307,23 @@ void Parser::parseNamespace(Program& program) {
     std::vector<Mark> marks;
     while (match(TokenKind::Star)) {
         const core::Span startSpan = previous().span;
-        const std::string_view name = parseHyphenatedWord(true);
-        if (name.empty()) {
+        const std::string_view firstSeg = parseHyphenatedWord(true);
+        if (firstSeg.empty()) {
             reportError("Expected mark name after '*'", peek().span);
             break;
         }
+        const char* nameStart = firstSeg.data();
+        const char* nameEnd = firstSeg.data() + firstSeg.size();
+        while (check(TokenKind::Dot) && isAdjacent(previous(), peek()) && isAdjacent(peek(), peekNext())) {
+            advance(); // '.'
+            const std::string_view seg = parseHyphenatedWord(true);
+            if (seg.empty()) {
+                reportError("Expected mark segment after '.'", peek().span);
+                break;
+            }
+            nameEnd = seg.data() + seg.size();
+        }
+        const std::string_view name(nameStart, static_cast<size_t>(nameEnd - nameStart));
 
         Mark mark;
         mark.name = name;
@@ -706,7 +730,8 @@ DeclPtr Parser::parseClassDecl(std::vector<Mark> marks,
                 const TokenKind after = peekAfterHyphenatedWord();
                 if (after != TokenKind::LBrace && after != TokenKind::LParen &&
                     after != TokenKind::Caret && after != TokenKind::Semicolon &&
-                    after != TokenKind::Dot && after != TokenKind::Colon) {
+                    after != TokenKind::Dot && after != TokenKind::Colon &&
+                    after != TokenKind::Less) {
                     memberAccess = parseHyphenatedWord();
                     continue;
                 }
@@ -826,18 +851,30 @@ MethodDecl Parser::parseMethodDecl(std::vector<Mark> marks,
         method.isDestructor = true;
         method.name = "destructor";
     } else if (match(TokenKind::KwOperator)) {
-        if (match(TokenKind::Plus))         method.name = "$op_add";
-        else if (match(TokenKind::Minus))   method.name = "$op_sub";
-        else if (match(TokenKind::Star))    method.name = "$op_mul";
-        else if (match(TokenKind::Slash))   method.name = "$op_div";
-        else if (match(TokenKind::Percent)) method.name = "$op_mod";
-        else if (match(TokenKind::EqEq))    method.name = "$op_eq";
-        else if (match(TokenKind::BangEq))  method.name = "$op_ne";
-        else if (match(TokenKind::Less))    method.name = "$op_lt";
-        else if (match(TokenKind::Greater)) method.name = "$op_gt";
+        if (match(TokenKind::Plus))           method.name = "$op_add";
+        else if (match(TokenKind::Minus))     method.name = "$op_sub";
+        else if (match(TokenKind::Star))      method.name = "$op_mul";
+        else if (match(TokenKind::Slash))     method.name = "$op_div";
+        else if (match(TokenKind::Percent))   method.name = "$op_mod";
+        else if (match(TokenKind::Power))     method.name = "$op_pow";
+        else if (match(TokenKind::EqEq))      method.name = "$op_eq";
+        else if (match(TokenKind::BangEq))    method.name = "$op_ne";
+        else if (match(TokenKind::Less))      method.name = "$op_lt";
+        else if (match(TokenKind::LessEq))    method.name = "$op_le";
+        else if (match(TokenKind::Greater))   method.name = "$op_gt";
+        else if (match(TokenKind::GreaterEq)) method.name = "$op_ge";
+        else if (match(TokenKind::Amp))       method.name = "$op_bitand";
+        else if (match(TokenKind::Pipe))      method.name = "$op_bitor";
+        else if (match(TokenKind::Shl))       method.name = "$op_shl";
+        else if (match(TokenKind::Shr))       method.name = "$op_shr";
+        else if (match(TokenKind::Bang))      method.name = "$op_not";
         else if (match(TokenKind::LBracket)) {
             expect(TokenKind::RBracket, "Expected ']' after 'operator['");
-            method.name = "$op_index";
+            if (match(TokenKind::Assign)) {
+                method.name = "$op_index_set";
+            } else {
+                method.name = "$op_index";
+            }
         } else if (match(TokenKind::Identifier) && previous().lexeme == "CAST") {
             method.name = "$op_cast";
         } else {
@@ -899,6 +936,25 @@ MethodDecl Parser::parseMethodDecl(std::vector<Mark> marks,
     }
 
     if ((isEmbody || isExtern) && match(TokenKind::Semicolon)) {
+        return method;
+    }
+
+    if (match(TokenKind::FatArrow)) {
+        const core::Span bodyStart = previous().span;
+        ExprPtr exprBody = parseExpression(Precedence::None);
+        expect(TokenKind::Semicolon, "Expected ';' after '=>' method body");
+        if (exprBody) {
+            BlockStmt block;
+            const core::Span sSpan = exprBody->span;
+            if (!method.returnTypes.empty()) {
+                ReturnStmt rs;
+                rs.values.push_back(std::move(exprBody));
+                block.statements.push_back(makeStmt(sSpan, std::move(rs)));
+            } else {
+                block.statements.push_back(makeStmt(sSpan, ExprStmt{.expr = std::move(exprBody)}));
+            }
+            method.body = makeStmt(mergeSpan(bodyStart, previous().span), std::move(block));
+        }
         return method;
     }
 
@@ -1081,18 +1137,24 @@ TypeRef Parser::parseSingleTypeRef() {
             type.bitWidth = parseConstBitWidth();
             expect(TokenKind::RBracket, "Expected ']' after bit width");
         }
+    } else if (match(TokenKind::KwThis)) {
+        type.name = "this";
     } else if (isTypeStart(peek().kind)) {
         type.name = advance().lexeme;
         if (match(TokenKind::Less)) {
-            do {
-                type.typeArgs.push_back(parseTypeRef(true));
-            } while (match(TokenKind::Comma));
-            if (pendingGreater_) {
-                pendingGreater_ = false;
-            } else if (match(TokenKind::Shr)) {
-                pendingGreater_ = true;
+            if (match(TokenKind::Greater)) {
+                type.isDiamond = true;
             } else {
-                expect(TokenKind::Greater, "Expected '>' after generic type arguments");
+                do {
+                    type.typeArgs.push_back(parseTypeRef(true));
+                } while (match(TokenKind::Comma));
+                if (pendingGreater_) {
+                    pendingGreater_ = false;
+                } else if (match(TokenKind::Shr)) {
+                    pendingGreater_ = true;
+                } else {
+                    expect(TokenKind::Greater, "Expected '>' after generic type arguments");
+                }
             }
         }
     } else {
@@ -1136,7 +1198,23 @@ TypeRef Parser::parseTypeRef(bool allowUnion) {
         reportError("Maximum nesting depth exceeded in type reference", peek().span);
         return TypeRef{};
     }
-    TypeRef first = parseSingleTypeRef();
+    auto parseIntersection = [&]() -> TypeRef {
+        TypeRef first = parseSingleTypeRef();
+        if (!allowUnion || !check(TokenKind::AndAnd)) {
+            return first;
+        }
+        TypeRef inter;
+        const core::Span startSpan = first.span;
+        inter.isIntersection = true;
+        inter.typeArgs.push_back(std::move(first));
+        while (match(TokenKind::AndAnd)) {
+            inter.typeArgs.push_back(parseSingleTypeRef());
+        }
+        inter.span = mergeSpan(startSpan, previous().span);
+        return inter;
+    };
+
+    TypeRef first = parseIntersection();
     if (!allowUnion || !check(TokenKind::OrOr)) {
         return first;
     }
@@ -1145,7 +1223,7 @@ TypeRef Parser::parseTypeRef(bool allowUnion) {
     uni.isUnion = true;
     uni.typeArgs.push_back(std::move(first));
     while (match(TokenKind::OrOr)) {
-        uni.typeArgs.push_back(parseSingleTypeRef());
+        uni.typeArgs.push_back(parseIntersection());
     }
     uni.span = mergeSpan(startSpan, previous().span);
     return uni;
@@ -1172,6 +1250,19 @@ StmtPtr Parser::parseBlock() {
 
     expect(TokenKind::RBrace, "Expected '}' after block");
     return makeStmt(mergeSpan(startSpan, previous().span), std::move(block));
+}
+
+StmtPtr Parser::parseBlockOrArrow() {
+    if (match(TokenKind::FatArrow)) {
+        const core::Span startSpan = previous().span;
+        StmtPtr single = parseStatement();
+        if (!single) return nullptr;
+        BlockStmt block;
+        const core::Span bSpan = mergeSpan(startSpan, single->span);
+        block.statements.push_back(std::move(single));
+        return makeStmt(bSpan, std::move(block));
+    }
+    return parseBlock();
 }
 
 StmtPtr Parser::parseStatement(std::vector<Mark> leadingMarks) {
@@ -1333,7 +1424,7 @@ StmtPtr Parser::parseIfStmt() {
     ExprPtr cond = parseExpression(Precedence::None);
     disallowBraceInit_ = prevDisallow;
     if (!cond) return nullptr;
-    StmtPtr body = parseBlock();
+    StmtPtr body = parseBlockOrArrow();
     if (!body) return nullptr;
 
     IfStmt stmt;
@@ -1350,7 +1441,7 @@ StmtPtr Parser::parseIfStmt() {
         ExprPtr elifCond = parseExpression(Precedence::None);
         disallowBraceInit_ = prevElifDisallow;
         if (!elifCond) return nullptr;
-        StmtPtr elifBody = parseBlock();
+        StmtPtr elifBody = parseBlockOrArrow();
         if (!elifBody) return nullptr;
         stmt.branches.push_back(IfBranch{
             .span = mergeSpan(branchStart, elifBody->span),
@@ -1360,7 +1451,7 @@ StmtPtr Parser::parseIfStmt() {
     }
 
     if (match(TokenKind::KwElse)) {
-        stmt.elseBranch = parseBlock();
+        stmt.elseBranch = parseBlockOrArrow();
         if (!stmt.elseBranch) return nullptr;
     }
 
@@ -1380,11 +1471,11 @@ StmtPtr Parser::parseWhileStmt() {
     if (!stmt.condition) return nullptr;
     if (!expect(TokenKind::KwDo, "Expected 'do' after while condition")) return nullptr;
 
-    stmt.body = parseBlock();
+    stmt.body = parseBlockOrArrow();
     if (!stmt.body) return nullptr;
 
     if (match(TokenKind::KwElse)) {
-        stmt.elseBranch = parseBlock();
+        stmt.elseBranch = parseBlockOrArrow();
         if (!stmt.elseBranch) return nullptr;
     }
     if (match(TokenKind::KwAfter)) {
@@ -1451,11 +1542,11 @@ StmtPtr Parser::parseForStmt(bool isReverse) {
             if (!stmt.step) return nullptr;
         }
 
-        stmt.body = parseBlock();
+        stmt.body = parseBlockOrArrow();
         if (!stmt.body) return nullptr;
 
         if (match(TokenKind::KwElse)) {
-            stmt.elseBranch = parseBlock();
+            stmt.elseBranch = parseBlockOrArrow();
             if (!stmt.elseBranch) return nullptr;
         }
         if (match(TokenKind::KwAfter)) {
@@ -1488,11 +1579,11 @@ StmtPtr Parser::parseForStmt(bool isReverse) {
         if (!stmt.step) return nullptr;
     }
 
-    stmt.body = parseBlock();
+    stmt.body = parseBlockOrArrow();
     if (!stmt.body) return nullptr;
 
     if (match(TokenKind::KwElse)) {
-        stmt.elseBranch = parseBlock();
+        stmt.elseBranch = parseBlockOrArrow();
         if (!stmt.elseBranch) return nullptr;
     }
     if (match(TokenKind::KwAfter)) {
@@ -1852,6 +1943,30 @@ ExprPtr Parser::parseLambdaExpr(core::Span openParenSpan) {
 
     if (!expect(TokenKind::RParen, "Expected ')' after lambda expression")) return nullptr;
     return makeExpr(mergeSpan(openParenSpan, previous().span), std::move(lam));
+}
+
+ExprPtr Parser::parseBareLambdaExpr() {
+    const core::Span startSpan = previous().span;
+    LambdaExpr lam;
+    LambdaMethod lm;
+    if (!check(TokenKind::RBracket)) {
+        do {
+            if (expect(TokenKind::Identifier, "Expected lambda parameter name")) {
+                lm.params.push_back(previous().lexeme);
+            }
+        } while (match(TokenKind::Comma));
+    }
+    if (!expect(TokenKind::RBracket, "Expected ']' after lambda parameters")) return nullptr;
+    if (!expect(TokenKind::FatArrow, "Expected '=>' in lambda")) return nullptr;
+
+    if (check(TokenKind::LBrace)) {
+        lm.body = parseBlock();
+    } else {
+        lm.exprBody = parseExpression(Precedence::None);
+    }
+    lm.span = mergeSpan(startSpan, previous().span);
+    lam.methods.push_back(std::move(lm));
+    return makeExpr(lm.span, std::move(lam));
 }
 
 ExprPtr Parser::parseWhenExpr() {
@@ -2237,15 +2352,32 @@ ExprPtr Parser::parsePrefix() {
             });
         }
 
-        case TokenKind::LBracket:
+        case TokenKind::LBracket: {
+            if (isBareLambdaAtBracket()) {
+                return parseBareLambdaExpr();
+            }
             return parseArrayLiteral();
+        }
 
         case TokenKind::KwNew: {
-            TypeRef type = parseTypeRef();
+            const bool hasExplicitType =
+                isTypeStart(peek().kind) ||
+                peek().kind == TokenKind::KwLock ||
+                isMemoryColorToken(peek().kind) ||
+                peek().kind == TokenKind::KwBit ||
+                peek().kind == TokenKind::KwSbit;
+            bool isInferred = false;
+            TypeRef type{};
             ExprPtr arraySize;
-            if (match(TokenKind::LBracket)) {
-                arraySize = parseExpression(Precedence::None);
-                expect(TokenKind::RBracket, "Expected ']' after array size expression");
+            if (hasExplicitType) {
+                type = parseTypeRef();
+                if (match(TokenKind::LBracket)) {
+                    arraySize = parseExpression(Precedence::None);
+                    expect(TokenKind::RBracket, "Expected ']' after array size expression");
+                }
+            } else {
+                isInferred = true;
+                type.span = tok.span;
             }
             std::optional<std::string_view> unifier;
             if (match(TokenKind::Caret)) {
@@ -2263,7 +2395,8 @@ ExprPtr Parser::parsePrefix() {
                 .type = std::move(type),
                 .unifier = unifier,
                 .arraySize = std::move(arraySize),
-                .fieldInits = std::move(fieldInits)
+                .fieldInits = std::move(fieldInits),
+                .isInferredType = isInferred
             });
         }
 
@@ -2483,7 +2616,16 @@ ExprPtr Parser::parseFlowCall(ExprPtr callee) {
         });
     } while (match(TokenKind::Comma));
 
-    const core::Span span = mergeSpan(callee->span, args.back().span);
+    bool terminatedByCascade = false;
+    if (check(TokenKind::DotDot)) {
+        const TokenKind after = peekNext().kind;
+        if (after != TokenKind::Identifier && after != TokenKind::KwBit && after != TokenKind::KwSbit) {
+            advance();
+            terminatedByCascade = true;
+        }
+    }
+
+    const core::Span span = mergeSpan(callee->span, terminatedByCascade ? previous().span : args.back().span);
     if (auto* wrap = std::get_if<ExceptionalWrapExpr>(&callee->node)) {
         ExprPtr innerCallee = std::move(wrap->inner);
         ExprPtr call = makeExpr(span, CallExpr{
@@ -2641,8 +2783,21 @@ ExprPtr Parser::parseBuiltinOp(const Token& nameTok) {
     expect(TokenKind::LParen, "Expected '(' after built-in operator");
     std::string_view target;
     std::optional<TypeRef> targetType;
+    ExprPtr argExpr;
     if (!check(TokenKind::RParen) && !isAtEnd()) {
-        if (nameTok.lexeme == "classOf" || nameTok.lexeme == "sizeOf") {
+        if (nameTok.lexeme == "classOf") {
+            const uint32_t savedPos = current_;
+            const size_t savedErrCount = errors_.size();
+            TypeRef tr = parseTypeRef(true);
+            if (errors_.size() == savedErrCount && check(TokenKind::RParen)) {
+                target = tr.name;
+                targetType = std::move(tr);
+            } else {
+                current_ = savedPos;
+                errors_.resize(savedErrCount);
+                argExpr = parseExpression();
+            }
+        } else if (nameTok.lexeme == "sizeOf") {
             TypeRef tr = parseTypeRef(true);
             target = tr.name;
             targetType = std::move(tr);
@@ -2656,7 +2811,8 @@ ExprPtr Parser::parseBuiltinOp(const Token& nameTok) {
     return makeExpr(mergeSpan(nameTok.span, previous().span), BuiltinOpExpr{
         .opName = nameTok.lexeme,
         .target = target,
-        .targetType = std::move(targetType)
+        .targetType = std::move(targetType),
+        .argExpr = std::move(argExpr)
     });
 }
 

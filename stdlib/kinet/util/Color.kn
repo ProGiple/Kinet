@@ -1,0 +1,503 @@
+namespace kinet.util;
+
+/// Low-level 24-bit RGB and 32-bit RGBA color math, bitwise operations, and formatting utilities.
+*no-gc
+public class ColorMath {
+    public class-manage clampByte (int) {
+        -arg v: int;
+
+        if v < 0 => return 0;
+        if v > 255 => return 255;
+        return v;
+    }
+
+    public class-manage clampUnit (double) {
+        -arg v: double;
+
+        if v < 0.0 => return 0.0;
+        if v > 1.0 => return 1.0;
+        return v;
+    }
+
+    public class-manage pack (int) {
+        -arg r: int;
+        -arg g: int;
+        -arg b: int;
+
+        cr: int = clampByte <- r;
+        cg: int = clampByte <- g;
+        cb: int = clampByte <- b;
+        return (cr << 16) | (cg << 8) | cb;
+    }
+
+    public class-manage packRgba (int) {
+        -arg r: int;
+        -arg g: int;
+        -arg b: int;
+        -arg a: int;
+
+        cr: int = clampByte <- r;
+        cg: int = clampByte <- g;
+        cb: int = clampByte <- b;
+        ca: int = clampByte <- a;
+        return (ca << 24) | (cr << 16) | (cg << 8) | cb;
+    }
+
+    public class-manage red (int) {
+        -arg rgb: int;
+
+        return (rgb >> 16) & 255;
+    }
+
+    public class-manage green (int) {
+        -arg rgb: int;
+
+        return (rgb >> 8) & 255;
+    }
+
+    public class-manage blue (int) {
+        -arg rgb: int;
+
+        return rgb & 255;
+    }
+
+    public class-manage alpha (int) {
+        -arg rgba: int;
+
+        return (rgba >> 24) & 255;
+    }
+
+    class-manage parseHexNibble (int) {
+        -arg ch: string;
+
+        return when ch {
+            "0" => 0;
+            "1" => 1;
+            "2" => 2;
+            "3" => 3;
+            "4" => 4;
+            "5" => 5;
+            "6" => 6;
+            "7" => 7;
+            "8" => 8;
+            "9" => 9;
+            "a", "A" => 10;
+            "b", "B" => 11;
+            "c", "C" => 12;
+            "d", "D" => 13;
+            "e", "E" => 14;
+            "f", "F" => 15;
+            other => 0;
+        };
+    }
+
+    class-manage parseHexByte (int) {
+        -arg s: string;
+        -arg offset: int;
+
+        hi: int = parseHexNibble <- s.substring <- offset, offset + 1;
+        lo: int = parseHexNibble <- s.substring <- offset + 1, offset + 2;
+        return (hi << 4) | lo;
+    }
+
+    public class-manage fromHex (int) {
+        -arg hex: string;
+
+        clean: string = hex.trim;
+        if clean.startsWith <- "#" => clean = clean.substring <- 1, clean.len;
+        if clean.len < 6 => return 0;
+
+        r: int = parseHexByte <- clean, 0;
+        g: int = parseHexByte <- clean, 2;
+        b: int = parseHexByte <- clean, 4;
+
+        if clean.len >= 8 {
+            a: int = parseHexByte <- clean, 6;
+            return packRgba <- r, g, b, a;
+        }
+
+        return pack <- r, g, b;
+    }
+
+    public class-manage fromHsv (int) {
+        -arg hueDeg: double;
+        -arg sat: double;
+        -arg val: double;
+
+        s: double = clampUnit <- sat;
+        v: double = clampUnit <- val;
+        h: double = hueDeg % 360.0;
+        if h < 0.0 => h = h + 360.0;
+
+        c: double = v * s;
+        sector: int = (h / 60.0) as int;
+        frac: double = (h / 60.0) - (sector as double);
+        x: double = (sector % 2 == 0) ? (c * frac) : (c * (1.0 - frac));
+        m: double = v - c;
+
+        rf: double = 0.0;
+        gf: double = 0.0;
+        bf: double = 0.0;
+        if sector == 0 {
+            rf = c;
+            gf = x;
+        } else-if sector == 1 {
+            rf = x;
+            gf = c;
+        } else-if sector == 2 {
+            gf = c;
+            bf = x;
+        } else-if sector == 3 {
+            gf = x;
+            bf = c;
+        } else-if sector == 4 {
+            rf = x;
+            bf = c;
+        } else {
+            rf = c;
+            bf = x;
+        }
+
+        r: int = ((rf + m) * 255.0) as int;
+        g: int = ((gf + m) * 255.0) as int;
+        b: int = ((bf + m) * 255.0) as int;
+        return pack <- r, g, b;
+    }
+
+    /// Saturating additive prism synthesis: min(255, c1 + c2) per channel.
+    public class-manage synthesize (int) {
+        -arg c1: int;
+        -arg c2: int;
+
+        r: int = red <- c1 .. + (red <- c2);
+        g: int = green <- c1 .. + (green <- c2);
+        b: int = blue <- c1 .. + (blue <- c2);
+        return pack <- r, g, b;
+    }
+
+    public class-manage mixAverage (int) {
+        -arg c1: int;
+        -arg c2: int;
+
+        r: int = ((red <- c1) + (red <- c2)) / 2;
+        g: int = ((green <- c1) + (green <- c2)) / 2;
+        b: int = ((blue <- c1) + (blue <- c2)) / 2;
+        return pack <- r, g, b;
+    }
+
+    public class-manage lerp (int) {
+        -arg c1: int;
+        -arg c2: int;
+        -arg t: double;
+
+        u: double = clampUnit <- t;
+        r1: double = red <- c1 .. as double;
+        g1: double = green <- c1 .. as double;
+        b1: double = blue <- c1 .. as double;
+        r2: double = red <- c2 .. as double;
+        g2: double = green <- c2 .. as double;
+        b2: double = blue <- c2 .. as double;
+
+        r: int = (r1 + (r2 - r1) * u) as int;
+        g: int = (g1 + (g2 - g1) * u) as int;
+        b: int = (b1 + (b2 - b1) * u) as int;
+        return pack <- r, g, b;
+    }
+
+    public class-manage brighten (int) {
+        -arg rgb: int;
+        -arg amount: int;
+
+        r: int = red <- rgb .. + amount;
+        g: int = green <- rgb .. + amount;
+        b: int = blue <- rgb .. + amount;
+        return pack <- r, g, b;
+    }
+
+    public class-manage darken (int) {
+        -arg rgb: int;
+        -arg amount: int;
+
+        r: int = red <- rgb .. - amount;
+        g: int = green <- rgb .. - amount;
+        b: int = blue <- rgb .. - amount;
+        return pack <- r, g, b;
+    }
+
+    public class-manage grayscale (int) {
+        -arg rgb: int;
+
+        lum: int = luminance <- rgb .. as int;
+        return pack <- lum, lum, lum;
+    }
+
+    /// Bitwise 24-bit complement (~color & 0xFFFFFF).
+    public class-manage invert (int) {
+        -arg rgb: int;
+
+        return 16777215 - (rgb & 16777215);
+    }
+
+    public class-manage shiftLeft (int) {
+        -arg rgb: int;
+        -arg bits: int = 1;
+
+        if bits < 0 || bits >= 24 => return 0;
+        return (rgb << bits) & 16777215;
+    }
+
+    public class-manage shiftRight (int) {
+        -arg rgb: int;
+        -arg bits: int = 1;
+
+        if bits < 0 || bits >= 24 => return 0;
+        return (rgb & 16777215) >> bits;
+    }
+
+    public class-manage bitAnd (int) {
+        -arg c1: int;
+        -arg c2: int;
+
+        return (c1 & c2) & 16777215;
+    }
+
+    public class-manage bitOr (int) {
+        -arg c1: int;
+        -arg c2: int;
+
+        return (c1 | c2) & 16777215;
+    }
+
+    public class-manage bitXor (int) {
+        -arg c1: int;
+        -arg c2: int;
+
+        u1: int = c1 & 16777215;
+        u2: int = c2 & 16777215;
+        return (u1 | u2) - (u1 & u2);
+    }
+
+    public class-manage luminance (double) {
+        -arg rgb: int;
+
+        r: double = red <- rgb .. as double;
+        g: double = green <- rgb .. as double;
+        b: double = blue <- rgb .. as double;
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    }
+
+    public class-manage isDark (bool) {
+        -arg rgb: int;
+
+        return luminance <- rgb .. < 128.0;
+    }
+
+    class-manage hexDigit (string) {
+        -arg n: int;
+
+        digits: string = "0123456789ABCDEF";
+        idx: int = n & 15;
+        return digits.substring <- idx, idx + 1;
+    }
+
+    class-manage byteToHex (string) {
+        -arg b: int;
+
+        v: int = clampByte <- b;
+        return "$[hexDigit <- v >> 4]$[hexDigit <- v & 15]";
+    }
+
+    public class-manage toHex (string) {
+        -arg rgb: int;
+
+        return "#$[byteToHex <- red <- rgb]$[byteToHex <- green <- rgb]$[byteToHex <- blue <- rgb]";
+    }
+
+    public class-manage toRgbaHex (string) {
+        -arg rgba: int;
+
+        return "#$[byteToHex <- red <- rgba]$[byteToHex <- green <- rgba]$[byteToHex <- blue <- rgba]$[byteToHex <- alpha <- rgba]";
+    }
+
+    public class-manage toRgbText (string) {
+        -arg rgb: int;
+
+        return "RGB($[red <- rgb], $[green <- rgb], $[blue <- rgb])";
+    }
+
+    public class-manage toBin24 (string) {
+        -arg rgb: int;
+
+        out: string = "";
+        for i in 0 ..< 24 {
+            bitIdx: int = 23 - i;
+            bVal: int = (rgb >> bitIdx) & 1;
+            out += (bVal == 1) ? "1" : "0";
+            if i == 7 || i == 15 => out += " ";
+        }
+        return out;
+    }
+}
+
+/// Value-type 24-bit RGB + 8-bit Alpha color representation.
+*no-gc
+public frame Color {
+    public lock field r: int;
+    public lock field g: int;
+    public lock field b: int;
+    public lock field a: int;
+
+    constructor {
+        -arg r: int;
+        -arg g: int;
+        -arg b: int;
+        -arg a: int = 255;
+
+        this.r = ColorMath.clampByte <- r;
+        this.g = ColorMath.clampByte <- g;
+        this.b = ColorMath.clampByte <- b;
+        this.a = ColorMath.clampByte <- a;
+    }
+
+    public class-manage fromRgb (Color) {
+        -arg r: int;
+        -arg g: int;
+        -arg b: int;
+
+        return new Color <- r, g, b, 255;
+    }
+
+    public class-manage fromPacked (Color) {
+        -arg rgb: int;
+
+        return new Color <- (ColorMath.red <- rgb), (ColorMath.green <- rgb), (ColorMath.blue <- rgb), 255;
+    }
+
+    public class-manage fromHex (Color) {
+        -arg hex: string;
+
+        raw: int = ColorMath.fromHex <- hex;
+        aVal: int = 255;
+        clean: string = hex.trim;
+        if clean.startsWith <- "#" => clean = clean.substring <- 1, clean.len;
+        if clean.len >= 8 => aVal = ColorMath.alpha <- raw;
+        return new Color <- (ColorMath.red <- raw), (ColorMath.green <- raw), (ColorMath.blue <- raw), aVal;
+    }
+
+    public class-manage fromHsv (Color) {
+        -arg hueDeg: double;
+        -arg sat: double;
+        -arg val: double;
+
+        packed: int = ColorMath.fromHsv <- hueDeg, sat, val;
+        return fromPacked <- packed;
+    }
+
+    // === Named Presets ===
+
+    public class-manage black (Color)       => new Color <- 0, 0, 0, 255;
+    public class-manage white (Color)       => new Color <- 255, 255, 255, 255;
+    public class-manage red (Color)         => new Color <- 255, 0, 0, 255;
+    public class-manage green (Color)       => new Color <- 0, 255, 0, 255;
+    public class-manage blue (Color)        => new Color <- 0, 0, 255, 255;
+    public class-manage cyan (Color)        => new Color <- 0, 255, 255, 255;
+    public class-manage magenta (Color)     => new Color <- 255, 0, 255, 255;
+    public class-manage yellow (Color)      => new Color <- 255, 255, 0, 255;
+    public class-manage orange (Color)      => new Color <- 255, 165, 0, 255;
+    public class-manage purple (Color)      => new Color <- 128, 0, 255, 255;
+    public class-manage transparent (Color) => new Color <- 0, 0, 0, 0;
+
+    // === Packing & Color Transforms ===
+
+    public packed (int) => ColorMath.pack <- r, g, b;
+    public packedRgba (int) => ColorMath.packRgba <- r, g, b, a;
+
+    public withAlpha (Color) {
+        -arg alpha: int;
+
+        return new Color <- r, g, b, alpha;
+    }
+
+    public invert (Color) => (Color.fromPacked <- ColorMath.invert <- packed).withAlpha <- a;
+
+    public brighten (Color) {
+        -arg amount: int;
+
+        return (Color.fromPacked <- ColorMath.brighten <- packed, amount).withAlpha <- a;
+    }
+
+    public darken (Color) {
+        -arg amount: int;
+
+        return (Color.fromPacked <- ColorMath.darken <- packed, amount).withAlpha <- a;
+    }
+
+    public grayscale (Color) => (Color.fromPacked <- ColorMath.grayscale <- packed).withAlpha <- a;
+
+    public synthesize (Color) {
+        -arg other: Color;
+
+        return (Color.fromPacked <- ColorMath.synthesize <- packed, other.packed).withAlpha <- a;
+    }
+
+    public mix (Color) {
+        -arg other: Color;
+
+        return (Color.fromPacked <- ColorMath.mixAverage <- packed, other.packed).withAlpha <- a;
+    }
+
+    public lerp (Color) {
+        -arg other: Color;
+        -arg t: double;
+
+        return (Color.fromPacked <- ColorMath.lerp <- packed, other.packed, t).withAlpha <- a;
+    }
+
+    public shiftLeft (Color) {
+        -arg bits: int = 1;
+
+        return (Color.fromPacked <- ColorMath.shiftLeft <- packed, bits).withAlpha <- a;
+    }
+
+    public shiftRight (Color) {
+        -arg bits: int = 1;
+
+        return (Color.fromPacked <- ColorMath.shiftRight <- packed, bits).withAlpha <- a;
+    }
+
+    public bitAnd (Color) {
+        -arg other: Color;
+
+        return (Color.fromPacked <- ColorMath.bitAnd <- packed, other.packed).withAlpha <- a;
+    }
+
+    public bitOr (Color) {
+        -arg other: Color;
+
+        return (Color.fromPacked <- ColorMath.bitOr <- packed, other.packed).withAlpha <- a;
+    }
+
+    public bitXor (Color) {
+        -arg other: Color;
+
+        return (Color.fromPacked <- ColorMath.bitXor <- packed, other.packed).withAlpha <- a;
+    }
+
+    // === Queries & Formatting ===
+
+    public luminance (double) => ColorMath.luminance <- packed;
+    public isDark (bool) => ColorMath.isDark <- packed;
+
+    public toHex (string) => ColorMath.toHex <- packed;
+    public toRgbaHex (string) => ColorMath.toRgbaHex <- packedRgba;
+    public toRgbText (string) => ColorMath.toRgbText <- packed;
+    public toBin24 (string) => ColorMath.toBin24 <- packed;
+
+    public equals (bool) {
+        -arg other: Color;
+
+        return r == other.r && g == other.g && b == other.b && a == other.a;
+    }
+
+    public override toString (string) => toHex;
+}

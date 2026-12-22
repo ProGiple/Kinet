@@ -23,9 +23,7 @@ public scoped class FileReader {
         return "";
     }
 
-    public readAll (string~) {
-        return "";
-    }
+    public readAll (string~) => "";
 
     public close {}
     destructor {}
@@ -60,14 +58,14 @@ public scoped class File {
         -arg path: string;
     }
 
-    public path (string) { return ""; }
-    public exists (bool) { return false; }
-    public size (long~) { return 0L; }
-    public readAll (string~) { return ""; }
+    public path (string) => "";
+    public exists (bool) => false;
+    public size (long~) => 0L;
+    public readAll (string~) => "";
     public write (bool~) { -arg content: string; return true; }
     public append (bool~) { -arg content: string; return true; }
-    public remove (bool~) { return true; }
-    public openReader (FileReader~) { return new FileReader; }
+    public remove (bool~) => true;
+    public openReader (FileReader~) => new FileReader;
     public openWriter (FileWriter~) { -arg append: bool = false; return new FileWriter; }
     destructor {}
 }
@@ -100,13 +98,13 @@ public scoped class Scanner {
         -arg fromFile: bool = false;
     }
 
-    public hasNext (bool) { return false; }
-    public next (string) { return ""; }
-    public nextLine (string) { return ""; }
-    public nextInt (int) { return 0; }
-    public nextLong (long) { return 0L; }
-    public nextDouble (double) { return 0.0; }
-    public nextBool (bool) { return false; }
+    public hasNext (bool) => false;
+    public next (string) => "";
+    public nextLine (string) => "";
+    public nextInt (int) => 0;
+    public nextLong (long) => 0L;
+    public nextDouble (double) => 0.0;
+    public nextBool (bool) => false;
     public close {}
     destructor {}
 }

@@ -4,6 +4,8 @@ namespace kinet.util;
 /// Scalar utilities run in pure Kinet while transcendental and floating-point operations dispatch to native C/libm routines.
 *no-gc
 public class Math {
+    // === Constants ===
+
     public class-manage lock field PI: double = 3.14159265358979323846;
     public class-manage lock field E: double = 2.71828182845904523536;
     public class-manage lock field TAU: double = 6.28318530717958647692;
@@ -13,63 +15,74 @@ public class Math {
     public class-manage lock field DEG_TO_RAD: double = 0.01745329251994329577;
     public class-manage lock field RAD_TO_DEG: double = 57.29577951308232087680;
 
+    // === Scalar Helpers ===
+
     public class-manage abs (int) {
         -arg x: int;
-        if x < 0 { return -x; }
+
+        if x < 0 => return -x;
         return x;
     }
 
     public class-manage abs (long) {
         -arg x: long;
-        if x < 0L { return -x; }
+
+        if x < 0L => return -x;
         return x;
     }
 
     public class-manage abs (double) {
         -arg x: double;
-        if x < 0.0 { return -x; }
+
+        if x < 0.0 => return -x;
         return x;
     }
 
     public class-manage min (int) {
         -arg a: int;
         -arg b: int;
-        if a < b { return a; }
+
+        if a < b => return a;
         return b;
     }
 
     public class-manage min (long) {
         -arg a: long;
         -arg b: long;
-        if a < b { return a; }
+
+        if a < b => return a;
         return b;
     }
 
     public class-manage min (double) {
         -arg a: double;
         -arg b: double;
-        if a < b { return a; }
+
+        if a < b => return a;
         return b;
     }
 
     public class-manage max (int) {
         -arg a: int;
         -arg b: int;
-        if a > b { return a; }
+
+        if a > b => return a;
         return b;
     }
 
     public class-manage max (long) {
         -arg a: long;
         -arg b: long;
-        if a > b { return a; }
+
+        if a > b => return a;
         return b;
     }
 
     public class-manage max (double) {
         -arg a: double;
         -arg b: double;
-        if a > b { return a; }
+
+        if a > b => return a;
         return b;
     }
 
@@ -77,8 +90,9 @@ public class Math {
         -arg v: int;
         -arg lo: int;
         -arg hi: int;
-        if v < lo { return lo; }
-        if v > hi { return hi; }
+
+        if v < lo => return lo;
+        if v > hi => return hi;
         return v;
     }
 
@@ -86,8 +100,9 @@ public class Math {
         -arg v: long;
         -arg lo: long;
         -arg hi: long;
-        if v < lo { return lo; }
-        if v > hi { return hi; }
+
+        if v < lo => return lo;
+        if v > hi => return hi;
         return v;
     }
 
@@ -95,32 +110,39 @@ public class Math {
         -arg v: double;
         -arg lo: double;
         -arg hi: double;
-        if v < lo { return lo; }
-        if v > hi { return hi; }
+
+        if v < lo => return lo;
+        if v > hi => return hi;
         return v;
     }
 
     public class-manage sign (int) {
         -arg x: int;
-        if x > 0 { return 1; }
-        if x < 0 { return -1; }
+
+        if x > 0 => return 1;
+        if x < 0 => return -1;
         return 0;
     }
 
     public class-manage sign (double) {
         -arg x: double;
-        if x > 0.0 { return 1.0; }
-        if x < 0.0 { return -1.0; }
+
+        if x > 0.0 => return 1.0;
+        if x < 0.0 => return -1.0;
         return 0.0;
     }
 
+    // === Angles, Interpolation & Parity ===
+
     public class-manage toRadians (double) {
         -arg degrees: double;
+
         return degrees * Math.DEG_TO_RAD;
     }
 
     public class-manage toDegrees (double) {
         -arg radians: double;
+
         return radians * Math.RAD_TO_DEG;
     }
 
@@ -128,54 +150,68 @@ public class Math {
         -arg a: double;
         -arg b: double;
         -arg t: double;
+
         return a + (b - a) * t;
     }
 
     public class-manage isEven (bool) {
         -arg n: int;
+
         return (n % 2) == 0;
     }
 
     public class-manage isOdd (bool) {
         -arg n: int;
+
         return (n % 2) != 0;
     }
+
+    // === Number Theory ===
 
     public class-manage gcd (int) {
         -arg a: int;
         -arg b: int;
+
         x: int = Math.abs <- a;
         y: int = Math.abs <- b;
+
         while y != 0 do {
             tmp: int = x % y;
             x = y;
             y = tmp;
         }
+
         return x;
     }
 
     public class-manage lcm (int) {
         -arg a: int;
         -arg b: int;
-        if a == 0 || b == 0 { return 0; }
+
+        if a == 0 || b == 0 => return 0;
+
         g: int = Math.gcd <- a, b;
-        return (Math.abs <- (a / g)) * (Math.abs <- b);
+        return (Math.abs <- a / g) * (Math.abs <- b);
     }
 
     public class-manage factorial (long) {
         -arg n: int;
-        if n <= 1 { return 1L; }
+
+        if n <= 1 => return 1L;
+
         res: long = 1L;
-        for i in 2 .. n {
-            res = res * (i as long);
-        }
+        for i in 2 .. n => res = res * (i as long);
+
         return res;
     }
 
+    // === Roots & Native Transcendental Functions ===
+
     public class-manage sqrt (double) {
         -arg x: int || long;
-        if x as int v { return sqrt <- (v as double); }
-        if x as long v { return sqrt <- (v as double); }
+
+        if x as int v => return sqrt <- v as double;
+        if x as long v => return sqrt <- v as double;
         return 0.0;
     }
 
@@ -186,9 +222,11 @@ public class Math {
     *native public class-manage log (double) { -arg x: double; return x; }
     *native public class-manage log10 (double) { -arg x: double; return x; }
     *native public class-manage log2 (double) { -arg x: double; return x; }
+
     *native public class-manage floor (double) { -arg x: double; return x; }
     *native public class-manage ceil (double) { -arg x: double; return x; }
     *native public class-manage round (long) { -arg x: double; return 0L; }
+
     *native public class-manage sin (double) { -arg x: double; return x; }
     *native public class-manage cos (double) { -arg x: double; return x; }
     *native public class-manage tan (double) { -arg x: double; return x; }
@@ -197,5 +235,6 @@ public class Math {
     *native public class-manage atan (double) { -arg x: double; return x; }
     *native public class-manage atan2 (double) { -arg y: double; -arg x: double; return y; }
     *native public class-manage hypot (double) { -arg x: double; -arg y: double; return x; }
-    *native public class-manage random (double) { return 0.0; }
+
+    *native public class-manage random (double) => 0.0;
 }

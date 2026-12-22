@@ -57,14 +57,14 @@ public class CompileTarget {
     contract this public ReflectTarget;
     public embody targetKind (string);
 
-    public override name (string) { return ""; }
-    public override markCount (int) { return 0; }
-    public markIndex (int) { return 0; }
+    public override name (string) => "";
+    public override markCount (int) => 0;
+    public markIndex (int) => 0;
     public override hasMark (bool) { -arg markName: string; return false; }
     public override hasMark (bool) { -arg markType: Class; return false; }
     public override getMark (Mark?) { -arg markName: string; return null; }
     public override getMark (Mark?) { -arg markType: Class; return null; }
-    public override getMarks (Mark[]) { return []; }
+    public override getMarks (Mark[]) => [];
     public override getMarks (Mark[]) { -arg markType: Class; return []; }
 
     public reportError { -arg message: string; }
@@ -82,24 +82,26 @@ public lock class CompileArgumentBuilder {
     public setMemoryColor (CompileArgumentBuilder) { -arg color: MemoryColor; return this; }
     public addMark (CompileArgumentBuilder) { -arg markType: Class; return this; }
     public addMark (CompileArgumentBuilder) { -arg markObj: Mark; return this; }
-    public build (CompileArgument) { return new CompileArgument; }
+    public build (CompileArgument) => new CompileArgument;
 }
 
 public lock class CompileArgument {
-    public class-manage builder (CompileArgumentBuilder) { return new CompileArgumentBuilder; }
+    public class-manage builder (CompileArgumentBuilder) => new CompileArgumentBuilder;
     public class-manage of (CompileArgumentBuilder) { -arg t: Class; return new CompileArgumentBuilder; }
     public class-manage of (CompileArgumentBuilder) { -arg t: Class; -arg name: string; return new CompileArgumentBuilder; }
 
-    public name (string) { return ""; }
-    public type (Class) { return classOf(none); }
-    public isLock (bool) { return false; }
-    public isLink (bool) { return false; }
-    public isProvided (bool) { return false; }
-    public hasDefault (bool) { return false; }
-    public memoryColor (MemoryColor) { return MemoryColor.SAFE; }
+    public name (string) => "";
+    public type (Class) => classOf(none);
+    public isLock (bool) => false;
+    public isLink (bool) => false;
+    public isProvided (bool) => false;
+    public hasDefault (bool) => false;
+    public memoryColor (MemoryColor) => MemoryColor.SAFE;
 
     public select (any) { -arg method: CompileMethod; return null; }
-    public select (any) { return null; }
+    public select (any) => null;
+    public set { -arg method: CompileMethod; -arg value: any; }
+    public set { -arg value: any; }
 }
 
 public lock class CompileMethodBuilder {
@@ -124,7 +126,7 @@ public lock class CompileMethodBuilder {
     public addMark (CompileMethodBuilder) { -arg markType: Class; return this; }
     public addMark (CompileMethodBuilder) { -arg markObj: Mark; return this; }
     public body (CompileMethodBuilder) { -arg code: CodeBlock; return this; }
-    public build (CompileMethod) { return new CompileMethod; }
+    public build (CompileMethod) => new CompileMethod;
 }
 
 public lock class CompileFieldBuilder {
@@ -139,7 +141,7 @@ public lock class CompileFieldBuilder {
     public aliasTo (CompileFieldBuilder) { -arg baseType: Class; -arg baseFieldName: string; return this; }
     public addMark (CompileFieldBuilder) { -arg markType: Class; return this; }
     public addMark (CompileFieldBuilder) { -arg markObj: Mark; return this; }
-    public build (CompileField) { return new CompileField; }
+    public build (CompileField) => new CompileField;
 }
 
 public lock class CompileConstructorBuilder {
@@ -153,13 +155,13 @@ public lock class CompileConstructorBuilder {
     public constructBase (CompileConstructorBuilder) { -arg baseType: Class; return this; }
     public constructBase (CompileConstructorBuilder) { -arg baseType: Class; -arg args: CodeExpr[]; return this; }
     public body (CompileConstructorBuilder) { -arg code: CodeBlock; return this; }
-    public build (CompileMethod) { return new CompileMethod; }
+    public build (CompileMethod) => new CompileMethod;
 }
 
 public lock class CompileDestructorBuilder {
     public setNoGc (CompileDestructorBuilder) { -arg enabled: bool; return this; }
     public body (CompileDestructorBuilder) { -arg code: CodeBlock; return this; }
-    public build (CompileMethod) { return new CompileMethod; }
+    public build (CompileMethod) => new CompileMethod;
 }
 
 public lock class CompileClassBuilder {
@@ -178,28 +180,28 @@ public lock class CompileClassBuilder {
     public addEnumEntry (CompileClassBuilder) { -arg entryName: string; return this; }
     public addField (CompileClassBuilder) { -arg f: CompileField; return this; }
     public addMethod (CompileClassBuilder) { -arg m: CompileMethod; return this; }
-    public build (CompileClass) { return new CompileClass; }
+    public build (CompileClass) => new CompileClass;
 }
 
 /// Project-wide compile-time view allowing mark processors to query classes by mark and emit project diagnostics.
 public class CompileProject {
     parent this public CompileTarget;
 
-    public override targetKind (string) { return "project"; }
+    public override targetKind (string) => "project";
 
-    public classCount (int) { return 0; }
-    public classes (CompileClass[]) { return []; }
+    public classCount (int) => 0;
+    public classes (CompileClass[]) => [];
     public findClass (CompileClass?) { -arg nameOrFqn: string; return null; }
     public classesWithMark (CompileClass[]) { -arg markName: string; return []; }
     public classesWithMark (CompileClass[]) { -arg markType: Class; return []; }
     public subtypesOf (CompileClass[]) { -arg baseType: Class; return []; }
 
-    public classBuilder (CompileClassBuilder) { return new CompileClassBuilder; }
-    public frameBuilder (CompileClassBuilder) { return new CompileClassBuilder; }
-    public contractBuilder (CompileClassBuilder) { return new CompileClassBuilder; }
-    public lambdaContractBuilder (CompileClassBuilder) { return new CompileClassBuilder; }
-    public templateBuilder (CompileClassBuilder) { return new CompileClassBuilder; }
-    public enumBuilder (CompileClassBuilder) { return new CompileClassBuilder; }
+    public classBuilder (CompileClassBuilder) => new CompileClassBuilder;
+    public frameBuilder (CompileClassBuilder) => new CompileClassBuilder;
+    public contractBuilder (CompileClassBuilder) => new CompileClassBuilder;
+    public lambdaContractBuilder (CompileClassBuilder) => new CompileClassBuilder;
+    public templateBuilder (CompileClassBuilder) => new CompileClassBuilder;
+    public enumBuilder (CompileClassBuilder) => new CompileClassBuilder;
 }
 
 /// Compile-time representation of a class, frame, contract, or enum, providing typed builders to add fields, methods, constructors, and marks.
@@ -207,32 +209,32 @@ public class CompileClass {
     parent this public CompileTarget;
     contract this public TypeMeta, LockableCompileTarget, NoGcCompileTarget, CheckRequireCompileTarget;
 
-    public override targetKind (string) { return "class"; }
+    public override targetKind (string) => "class";
 
-    public asClass (Class) { return classOf(none); }
-    public override fqn (string) { return ""; }
-    public override namespaceName (string) { return ""; }
-    public override access (Access) { return Access.PUBLIC; }
+    public asClass (Class) => classOf(none);
+    public override fqn (string) => "";
+    public override namespaceName (string) => "";
+    public override access (Access) => Access.PUBLIC;
 
-    public override isContract (bool) { return false; }
-    public override isEnum (bool) { return false; }
-    public override isFrame (bool) { return false; }
-    public override isSealed (bool) { return false; }
-    public override isAbstract (bool) { return false; }
-    public override isLock (bool) { return false; }
-    public override isNoGc (bool) { return false; }
-    public override isCheckRequired (bool) { return false; }
-    public override isPacked (bool) { return false; }
-    public override isPrimitive (bool) { return false; }
-    public override sizeOf (int) { return 0; }
+    public override isContract (bool) => false;
+    public override isEnum (bool) => false;
+    public override isFrame (bool) => false;
+    public override isSealed (bool) => false;
+    public override isAbstract (bool) => false;
+    public override isLock (bool) => false;
+    public override isNoGc (bool) => false;
+    public override isCheckRequired (bool) => false;
+    public override isPacked (bool) => false;
+    public override isPrimitive (bool) => false;
+    public override sizeOf (int) => 0;
 
-    public override fieldCount (int) { return 0; }
-    public override methodCount (int) { return 0; }
-    public override fields (CompileField[]) { return []; }
-    public override methods (CompileMethod[]) { return []; }
-    public override constructors (CompileMethod[]) { return []; }
-    public override parents (CompileClass[]) { return []; }
-    public override contracts (CompileClass[]) { return []; }
+    public override fieldCount (int) => 0;
+    public override methodCount (int) => 0;
+    public override fields (CompileField[]) => [];
+    public override methods (CompileMethod[]) => [];
+    public override constructors (CompileMethod[]) => [];
+    public override parents (CompileClass[]) => [];
+    public override contracts (CompileClass[]) => [];
 
     public override hasField (bool) { -arg fieldName: string; return false; }
     public override hasMethod (bool) { -arg methodName: string; return false; }
@@ -257,11 +259,11 @@ public class CompileClass {
     public addContract { -arg contractType: Class; }
     public addParent { -arg parentType: Class; }
 
-    public methodBuilder (CompileMethodBuilder) { return new CompileMethodBuilder; }
-    public fieldBuilder (CompileFieldBuilder) { return new CompileFieldBuilder; }
-    public constructorBuilder (CompileConstructorBuilder) { return new CompileConstructorBuilder; }
-    public destructorBuilder (CompileDestructorBuilder) { return new CompileDestructorBuilder; }
-    public register (CompileClass) { return this; }
+    public methodBuilder (CompileMethodBuilder) => new CompileMethodBuilder;
+    public fieldBuilder (CompileFieldBuilder) => new CompileFieldBuilder;
+    public constructorBuilder (CompileConstructorBuilder) => new CompileConstructorBuilder;
+    public destructorBuilder (CompileDestructorBuilder) => new CompileDestructorBuilder;
+    public register (CompileClass) => this;
 }
 
 /// Compile-time representation of a field declaration, supporting type/access mutation and `select` AST binding inside template lambdas.
@@ -269,19 +271,19 @@ public class CompileField {
     parent this public CompileTarget;
     contract this public FieldMeta, LockableCompileTarget, ClassManageableCompileTarget;
 
-    public override targetKind (string) { return "field"; }
+    public override targetKind (string) => "field";
 
-    public override ownerClass (Class) { return classOf(none); }
-    public override type (Class) { return classOf(none); }
-    public override typeName (string) { return ""; }
-    public override access (Access) { return Access.PUBLIC; }
-    public override memoryColor (MemoryColor) { return MemoryColor.SAFE; }
+    public override ownerClass (Class) => classOf(none);
+    public override type (Class) => classOf(none);
+    public override typeName (string) => "";
+    public override access (Access) => Access.PUBLIC;
+    public override memoryColor (MemoryColor) => MemoryColor.SAFE;
 
-    public override isLock (bool) { return false; }
-    public override isEmbody (bool) { return false; }
-    public override isClassManage (bool) { return false; }
-    public override isChain (bool) { return false; }
-    public override hasInitializer (bool) { return false; }
+    public override isLock (bool) => false;
+    public override isEmbody (bool) => false;
+    public override isClassManage (bool) => false;
+    public override isChain (bool) => false;
+    public override hasInitializer (bool) => false;
 
     public override setLock { -arg enabled: bool; }
     public override setClassManage { -arg enabled: bool; }
@@ -293,9 +295,11 @@ public class CompileField {
     public addMark { -arg markObj: Mark; }
 
     public select (any) { -arg method: CompileMethod; return null; }
-    public select (any) { return null; }
-    public methodBuilder (CompileMethodBuilder) { return new CompileMethodBuilder; }
-    public register (CompileField) { return this; }
+    public select (any) => null;
+    public set { -arg method: CompileMethod; -arg value: any; }
+    public set { -arg value: any; }
+    public methodBuilder (CompileMethodBuilder) => new CompileMethodBuilder;
+    public register (CompileField) => this;
 }
 
 /// Compile-time representation of a method declaration, allowing mark processors to inspect parameters and modify signatures, defers, or bodies.
@@ -303,32 +307,34 @@ public class CompileMethod {
     parent this public CompileTarget;
     contract this public MethodMeta, LockableCompileTarget, ClassManageableCompileTarget, NoGcCompileTarget, AsyncThreadCompileTarget;
 
-    public override targetKind (string) { return "method"; }
+    public override targetKind (string) => "method";
 
-    public override ownerClass (Class) { return classOf(none); }
-    public override returnType (Class) { return classOf(none); }
-    public override returnTypeName (string) { return ""; }
-    public override access (Access) { return Access.PUBLIC; }
-    public override unifier (string) { return "0"; }
-    public override paramCount (int) { return 0; }
-    public override params (CompileParam[]) { return []; }
+    public override ownerClass (Class) => classOf(none);
+    public override returnType (Class) => classOf(none);
+    public override returnTypeName (string) => "";
+    public override access (Access) => Access.PUBLIC;
+    public override unifier (string) => "0";
+    public override paramCount (int) => 0;
+    public override params (CompileParam[]) => [];
 
-    public override isLock (bool) { return false; }
-    public override isEmbody (bool) { return false; }
-    public override isClassManage (bool) { return false; }
-    public override isNoGc (bool) { return false; }
-    public override isAsync (bool) { return false; }
-    public override isLazy (bool) { return false; }
-    public override isConstructor (bool) { return false; }
-    public override isDestructor (bool) { return false; }
-    public override isAsyncThreadApplicate (bool) { return false; }
-    public isAutoProviding (bool) { return false; }
+    public override isLock (bool) => false;
+    public override isEmbody (bool) => false;
+    public override isClassManage (bool) => false;
+    public override isNoGc (bool) => false;
+    public override isAsync (bool) => false;
+    public override isLazy (bool) => false;
+    public override isConstructor (bool) => false;
+    public override isDestructor (bool) => false;
+    public override isAsyncThreadApplicate (bool) => false;
+    public isAutoProviding (bool) => false;
+    public isAllowInfinite (bool) => false;
 
     public override setNoGc { -arg enabled: bool; }
     public override setLock { -arg enabled: bool; }
     public override setClassManage { -arg enabled: bool; }
     public override setAsyncThreadApplicate { -arg enabled: bool; }
     public setAutoProviding { -arg enabled: bool; }
+    public setAllowInfinite { -arg enabled: bool; }
     public setAccess { -arg acc: Access; }
     public setUnifier { -arg uni: string; }
     public setReturnType { -arg t: Class; }
@@ -341,7 +347,7 @@ public class CompileMethod {
     public prependBody { -arg code: CodeBlock; }
     public appendBody { -arg code: CodeBlock; }
     public replaceBody { -arg code: CodeBlock; }
-    public register (CompileMethod) { return this; }
+    public register (CompileMethod) => this;
 }
 
 /// Compile-time representation of a method parameter, supporting `select` binding inside generated method bodies.
@@ -349,24 +355,26 @@ public class CompileParam {
     parent this public CompileTarget;
     contract this public ParamMeta, LockableCompileTarget, AsyncThreadCompileTarget;
 
-    public override targetKind (string) { return "param"; }
+    public override targetKind (string) => "param";
 
-    public ownerMethod (string) { return ""; }
-    public override type (Class) { return classOf(none); }
-    public override typeName (string) { return ""; }
-    public override memoryColor (MemoryColor) { return MemoryColor.SAFE; }
+    public ownerMethod (string) => "";
+    public override type (Class) => classOf(none);
+    public override typeName (string) => "";
+    public override memoryColor (MemoryColor) => MemoryColor.SAFE;
 
-    public override isLock (bool) { return false; }
-    public override isLink (bool) { return false; }
-    public override isProvided (bool) { return false; }
-    public override hasDefault (bool) { return false; }
-    public override isAsyncThreadApplicate (bool) { return false; }
+    public override isLock (bool) => false;
+    public override isLink (bool) => false;
+    public override isProvided (bool) => false;
+    public override hasDefault (bool) => false;
+    public override isAsyncThreadApplicate (bool) => false;
 
     public override setLock { -arg enabled: bool; }
     public override setAsyncThreadApplicate { -arg enabled: bool; }
 
     public select (any) { -arg method: CompileMethod; return null; }
-    public select (any) { return null; }
+    public select (any) => null;
+    public set { -arg method: CompileMethod; -arg value: any; }
+    public set { -arg value: any; }
 }
 
 /// Compile-time representation of a local variable declaration inside a method body.
@@ -374,14 +382,14 @@ public class CompileVar {
     parent this public CompileTarget;
     contract this public LockableCompileTarget, CheckRequireCompileTarget;
 
-    public override targetKind (string) { return "var"; }
+    public override targetKind (string) => "var";
 
-    public type (Class) { return classOf(none); }
-    public typeName (string) { return ""; }
+    public type (Class) => classOf(none);
+    public typeName (string) => "";
 
-    public override isLock (bool) { return false; }
-    public override isCheckRequired (bool) { return false; }
-    public isUsed (bool) { return false; }
+    public override isLock (bool) => false;
+    public override isCheckRequired (bool) => false;
+    public isUsed (bool) => false;
 
     public override setLock { -arg enabled: bool; }
     public override setCheckRequired { -arg enabled: bool; }
@@ -391,10 +399,12 @@ public class CompileVar {
 public class CompileStmt {
     parent this public CompileTarget;
 
-    public override targetKind (string) { return "stmt"; }
+    public override targetKind (string) => "stmt";
 
-    public isLoop (bool) { return false; }
-    public isFullSplit (bool) { return false; }
+    public isLoop (bool) => false;
+    public isFullSplit (bool) => false;
+    public isAllowInfinite (bool) => false;
 
     public setFullSplit { -arg enabled: bool; }
+    public setAllowInfinite { -arg enabled: bool; }
 }

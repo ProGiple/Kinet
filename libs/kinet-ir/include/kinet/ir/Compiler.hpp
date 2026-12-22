@@ -96,6 +96,7 @@ private:
 
     static std::string mangleMethod(std::string_view clsName, const sema::MethodSig& sig);
     std::string vtableKey(const sema::MethodSig& sig) const;
+    std::string vtableKeyWithParamSubst(const sema::MethodSig& sig, sema::TypeID fromTid, sema::TypeID toTid) const;
     uint8_t slotWidth(sema::TypeID type) const noexcept;
     bool isHeapRefType(sema::TypeID type) const noexcept;
     sema::TypeID exprType(const frontend::Expr& expr) const noexcept;
@@ -130,6 +131,8 @@ private:
     void compileTryStmt(const frontend::TryStmt& stmt);
     uint8_t compileExceptionalWrap(const frontend::ExceptionalWrapExpr& expr, uint8_t dst, sema::TypeID expectedType, core::Span span);
     void emitBoxValueIfNeeded(uint8_t dst, sema::TypeID targetType, uint8_t srcReg, sema::TypeID srcType, uint32_t line);
+    bool needsPrimitiveBoxing(sema::TypeID targetType, sema::TypeID srcType) const noexcept;
+    const ClassLayout* findBoxedClassLayout(sema::TypeID srcType) const noexcept;
     uint8_t compileWhen(const frontend::Expr& subject,
                         const std::vector<frontend::WhenBranch>& branches,
                         uint8_t dst,
@@ -143,7 +146,7 @@ private:
                         sema::TypeID expectedType = sema::kErrorType,
                         bool allocOwned = false);
     uint8_t compileLiteral(const frontend::LiteralExpr& expr, uint8_t dst, sema::TypeID targetType, core::Span span);
-    uint8_t compileUnary(const frontend::UnaryExpr& expr, uint8_t dst, core::Span span);
+    uint8_t compileUnary(const frontend::Expr& exprNode, const frontend::UnaryExpr& expr, uint8_t dst, core::Span span);
     uint8_t compileBinary(const frontend::Expr& exprNode, const frontend::BinaryExpr& expr, uint8_t dst, sema::TypeID expectedType, core::Span span);
     uint8_t compileCall(const frontend::CallExpr& expr,
                         uint8_t dst,
@@ -206,6 +209,7 @@ private:
                            bool allocOwned,
                            core::Span span);
     uint8_t compileLambdaExpr(const frontend::LambdaExpr& expr, uint8_t dst, bool allocOwned, core::Span span);
+    uint8_t compileMethodRef(const frontend::Expr& expr, const sema::SemaContext::MethodRefTarget& mr, uint8_t dst, bool allocOwned);
     uint8_t compileCopyExpr(const frontend::CopyExpr& expr, uint8_t dst, bool allocOwned, core::Span span);
     void compileFieldInits(sema::TypeID targetType, uint8_t objReg, const std::vector<frontend::CallArg>& inits, core::Span span);
     uint8_t compileConcurrencyCall(sema::TypeID objType,
@@ -234,6 +238,7 @@ private:
     size_t emitJump(OpCode op, uint8_t reg, uint32_t line);
     void patchJump(size_t pos, size_t target);
     void emitIntConst(uint8_t dst, int64_t value, uint32_t line);
+    void emitBitIntNormalize(uint8_t reg, sema::TypeID tid, uint32_t line);
     void emitFloatConst(uint8_t dst, double value, uint32_t line);
     uint16_t allocGlobalSlots(sema::TypeID type);
     void emitLoadGlobal(uint8_t dstReg, uint16_t globalSlot, uint8_t slots, uint32_t line);
@@ -280,6 +285,7 @@ private:
     std::vector<std::unordered_map<std::string_view, sema::TypeID>> narrowedUnionRegs_{};
 
     uint8_t regTop_ = 0;
+    uint8_t maxTempReg_ = 0;
     std::vector<std::vector<LocalVar>> scopes_{};
     std::vector<LoopContext> loops_{};
     struct WhenCompileCtx {

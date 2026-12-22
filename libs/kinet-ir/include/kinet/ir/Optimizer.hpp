@@ -170,6 +170,10 @@ private:
                         : (static_cast<size_t>(oldTarget) > n ? static_cast<uint32_t>(n) : static_cast<uint32_t>(oldTarget));
                     const uint32_t newTarget = remap[clamped];
                     const int32_t newRel = static_cast<int32_t>(newTarget) - static_cast<int32_t>(newCode.size() + 1);
+                    if (newRel < std::numeric_limits<int16_t>::min() ||
+                        newRel > std::numeric_limits<int16_t>::max()) {
+                        return;
+                    }
                     inst = encodeAsBx(op, decodeA(inst), static_cast<int16_t>(newRel));
                 }
                 newCode.push_back(inst);

@@ -20,7 +20,7 @@ public scoped class AtomicInt {
         -arg initial: int = 0;
     }
 
-    public get (int) { return 0; }
+    public get (int) => 0;
     public set { -arg value: int; }
     public add (int) { -arg delta: int = 1; return 0; }
     public sub (int) { -arg delta: int = 1; return 0; }
@@ -41,7 +41,7 @@ public scoped class AtomicBool {
         -arg initial: bool = false;
     }
 
-    public get (bool) { return false; }
+    public get (bool) => false;
     public set { -arg value: bool; }
     public compareAndSet (bool) {
         -arg expected: bool;
@@ -67,18 +67,11 @@ public scoped class SpinLock {
     scoped field locked: AtomicBool = new AtomicBool <- false;
 
     public acquire {
-        while !(locked.compareAndSet <- false, true) do {
-            Thread.yield;
-        }
+        while !(locked.compareAndSet <- false, true) do => Thread.yield;
     }
 
-    public tryAcquire (bool) {
-        return locked.compareAndSet <- false, true;
-    }
-
-    public release {
-        locked.set <- false;
-    }
+    public tryAcquire (bool) => locked.compareAndSet <- false, true;
+    public release => locked.set <- false;
 
     *native
     destructor {}
@@ -92,7 +85,7 @@ public scoped class MutexLock {
     contract this public Lock;
     constructor {}
     public acquire {}
-    public tryAcquire (bool) { return false; }
+    public tryAcquire (bool) => false;
     public release {}
     destructor {}
 }
@@ -107,7 +100,7 @@ public scoped class Thread {
     public embody run;
     public start {}
     public join {}
-    public isRunning (bool) { return false; }
+    public isRunning (bool) => false;
 
     destructor {}
 

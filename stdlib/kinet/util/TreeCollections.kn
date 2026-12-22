@@ -1,0 +1,1406 @@
+namespace kinet.util;
+
+// === Ordered Collection Contracts ===
+
+/// Ordered unique-element set contract extending `Set<T>` with range/order queries and indexed access.
+*no-gc
+public contract SortedSet<T> {
+    extend this public Set<T>;
+    embody first (T?);
+    embody last (T?);
+    embody floor (T?) { -arg value: T; }
+    embody ceiling (T?) { -arg value: T; }
+    embody getAt (T) { -arg index: int; }
+    embody operator[] (T) { -arg index: int; }
+    embody toArray (T[]);
+}
+
+/// Ordered key-value map contract extending `Map<K, V>` with key order queries, `values`, and subscript access.
+*no-gc
+public contract SortedMap<K, V> {
+    extend this public Map<K, V>;
+    embody firstKey (K?);
+    embody lastKey (K?);
+    embody floorKey (K?) { -arg key: K; }
+    embody ceilingKey (K?) { -arg key: K; }
+    embody values (ArrayList<V>);
+    embody operator[] (V?) { -arg key: K; }
+    embody operator[]= { -arg key: K; -arg value: V; }
+}
+
+/// Ordered indexed collection contract allowing duplicates (DB-index / multiset style).
+*no-gc
+public contract SortedList<T> {
+    extend this public Collection<T>;
+    embody add { -arg value: T; }
+    embody remove (bool) { -arg value: T; }
+    embody removeAll (int) { -arg value: T; }
+    embody countOf (int) { -arg value: T; }
+    embody get (T) { -arg index: int; }
+    embody operator[] (T) { -arg index: int; }
+    embody first (T?);
+    embody last (T?);
+    embody floor (T?) { -arg value: T; }
+    embody ceiling (T?) { -arg value: T; }
+    embody range (ArrayList<T>) { -arg fromVal: T; -arg toVal: T; }
+    embody toArray (T[]);
+}
+
+// === Ordered Tree Collections (Array-backed AVL) ===
+
+/// Forward `Iterator<T>` over a sorted snapshot array from a tree collection.
+*no-gc
+public scoped class TreeArrayIterator<T> {
+    contract this public Iterator<T>;
+    scoped field items: T[];
+    field pos: int = 0;
+
+    constructor {
+        -arg arr: T[];
+        items = arr;
+    }
+
+    public hasNext (bool) => pos < items.len;
+
+    public next (T) {
+        val: T = items[pos];
+        pos = pos + 1;
+        return val;
+    }
+
+    destructor {}
+}
+
+/// Ordered unique-element set backed by a flat array AVL tree (`O(log n)` insert/remove/contains/rank/range).
+*no-gc
+public scoped class TreeSet<T> {
+    contract this public SortedSet<T>;
+    contract T public Comparable;
+
+    scoped field keys: T[] = new T[16];
+    scoped field left: int[] = new int[16];
+    scoped field right: int[] = new int[16];
+    scoped field height: int[] = new int[16];
+    scoped field subSize: int[] = new int[16];
+    field root: int = -1;
+    field used: int = 0;
+    field count: int = 0;
+
+    constructor {}
+
+    ensureCap {
+        if used < keys.len => return;
+        newCap: int = keys.len * 2;
+        if newCap < 16 => newCap = 16;
+        nk: T[] = new T[newCap];
+        nl: int[] = new int[newCap];
+        nr: int[] = new int[newCap];
+        nh: int[] = new int[newCap];
+        ns: int[] = new int[newCap];
+        for i in 0 ..< used {
+            nk[i] = keys[i];
+            nl[i] = left[i];
+            nr[i] = right[i];
+            nh[i] = height[i];
+            ns[i] = subSize[i];
+        }
+        keys = nk;
+        left = nl;
+        right = nr;
+        height = nh;
+        subSize = ns;
+    }
+
+    newNode (int) {
+        -arg key: T;
+        ensureCap;
+        idx: int = used;
+        used = used + 1;
+        keys[idx] = key;
+        left[idx] = -1;
+        right[idx] = -1;
+        height[idx] = 1;
+        subSize[idx] = 1;
+        return idx;
+    }
+
+    nodeHeight (int) {
+        -arg n: int;
+        if n < 0 => return 0;
+        return height[n];
+    }
+
+    nodeSize (int) {
+        -arg n: int;
+        if n < 0 => return 0;
+        return subSize[n];
+    }
+
+    updateNode {
+        -arg n: int;
+        hl: int = nodeHeight <- left[n];
+        hr: int = nodeHeight <- right[n];
+        height[n] = (hl > hr ? hl : hr) + 1;
+        subSize[n] = (nodeSize <- left[n]) + (nodeSize <- right[n]) + 1;
+    }
+
+    balanceFactor (int) {
+        -arg n: int;
+        if n < 0 => return 0;
+        return (nodeHeight <- left[n]) - (nodeHeight <- right[n]);
+    }
+
+    rotateRight (int) {
+        -arg y: int;
+        x: int = left[y];
+        t2: int = right[x];
+        right[x] = y;
+        left[y] = t2;
+        updateNode <- y;
+        updateNode <- x;
+        return x;
+    }
+
+    rotateLeft (int) {
+        -arg x: int;
+        y: int = right[x];
+        t2: int = left[y];
+        left[y] = x;
+        right[x] = t2;
+        updateNode <- x;
+        updateNode <- y;
+        return y;
+    }
+
+    rebalance (int) {
+        -arg n: int;
+        updateNode <- n;
+        bf: int = balanceFactor <- n;
+        if bf > 1 {
+            if (balanceFactor <- left[n]) < 0 => left[n] = rotateLeft <- left[n];
+            return rotateRight <- n;
+        }
+        if bf < -1 {
+            if (balanceFactor <- right[n]) > 0 => right[n] = rotateRight <- right[n];
+            return rotateLeft <- n;
+        }
+        return n;
+    }
+
+    insertRec (int) {
+        -arg n: int;
+        -arg key: T;
+        if n < 0 {
+            count = count + 1;
+            return newNode <- key;
+        }
+        if key < keys[n] {
+            left[n] = insertRec <- left[n], key;
+        } else-if key > keys[n] {
+            right[n] = insertRec <- right[n], key;
+        } else {
+            return n;
+        }
+        return rebalance <- n;
+    }
+
+    minNode (int) {
+        -arg n: int;
+        cur: int = n;
+        while left[cur] >= 0 do => cur = left[cur];
+        return cur;
+    }
+
+    maxNode (int) {
+        -arg n: int;
+        cur: int = n;
+        while right[cur] >= 0 do => cur = right[cur];
+        return cur;
+    }
+
+    removeRec (int) {
+        -arg n: int;
+        -arg key: T;
+        if n < 0 => return -1;
+        if key < keys[n] {
+            left[n] = removeRec <- left[n], key;
+        } else-if key > keys[n] {
+            right[n] = removeRec <- right[n], key;
+        } else {
+            if left[n] < 0 {
+                count = count - 1;
+                return right[n];
+            }
+            if right[n] < 0 {
+                count = count - 1;
+                return left[n];
+            }
+            succ: int = minNode <- right[n];
+            keys[n] = keys[succ];
+            right[n] = removeRec <- right[n], keys[succ];
+        }
+        return rebalance <- n;
+    }
+
+    kthNode (int) {
+        -arg n: int;
+        -arg k: int;
+        cur: int = n;
+        rem: int = k;
+        while cur >= 0 do {
+            ls: int = nodeSize <- left[cur];
+            if rem < ls {
+                cur = left[cur];
+            } else-if rem == ls {
+                return cur;
+            } else {
+                rem = rem - ls - 1;
+                cur = right[cur];
+            }
+        }
+        return -1;
+    }
+
+    fillInOrder (int) {
+        -arg n: int;
+        -arg out: T[];
+        -arg pos: int;
+        if n < 0 => return pos;
+        p: int = fillInOrder <- left[n], out, pos;
+        out[p] = keys[n];
+        p = p + 1;
+        return fillInOrder <- right[n], out, p;
+    }
+
+    public add (bool) {
+        -arg value: T;
+        before: int = count;
+        root = insertRec <- root, value;
+        return count != before;
+    }
+
+    public remove (bool) {
+        -arg value: T;
+        before: int = count;
+        root = removeRec <- root, value;
+        return count != before;
+    }
+
+    public contains (bool) {
+        -arg value: T;
+        cur: int = root;
+        while cur >= 0 do {
+            if value < keys[cur] => cur = left[cur];
+            else-if value > keys[cur] => cur = right[cur];
+            else => return true;
+        }
+        return false;
+    }
+
+    public first (T?) {
+        if root < 0 => return null;
+        return keys[minNode <- root];
+    }
+
+    public last (T?) {
+        if root < 0 => return null;
+        return keys[maxNode <- root];
+    }
+
+    public floor (T?) {
+        -arg value: T;
+        cur: int = root;
+        best: int = -1;
+        while cur >= 0 do {
+            if value < keys[cur] {
+                cur = left[cur];
+            } else {
+                best = cur;
+                if value == keys[cur] => break;
+                cur = right[cur];
+            }
+        }
+        if best < 0 => return null;
+        return keys[best];
+    }
+
+    public ceiling (T?) {
+        -arg value: T;
+        cur: int = root;
+        best: int = -1;
+        while cur >= 0 do {
+            if value > keys[cur] {
+                cur = right[cur];
+            } else {
+                best = cur;
+                if value == keys[cur] => break;
+                cur = left[cur];
+            }
+        }
+        if best < 0 => return null;
+        return keys[best];
+    }
+
+    public getAt (T) {
+        -arg index: int;
+        n: int = kthNode <- root, index;
+        return keys[n];
+    }
+
+    public operator[] (T) {
+        -arg index: int;
+        return getAt <- index;
+    }
+
+    public toArray (T[]) {
+        out: T[] = new T[count];
+        if root >= 0 => fillInOrder <- root, out, 0;
+        return out;
+    }
+
+    public size (int) => count;
+    public isEmpty (bool) => count == 0;
+
+    public random (T?) {
+        if count == 0 => return null;
+        idx: int = Random.nextInt <- count;
+        return getAt <- idx;
+    }
+
+    public clear {
+        root = -1;
+        used = 0;
+        count = 0;
+    }
+
+    public iterator (Iterator<T>) => new TreeArrayIterator<T> <- toArray;
+    destructor {}
+}
+
+/// Ordered key-value map backed by a flat array AVL tree (`O(log n)` put/get/remove/floorKey/ceilingKey).
+*no-gc
+public scoped class TreeMap<K, V> {
+    contract this public SortedMap<K, V>;
+    contract K public Comparable;
+
+    scoped field treeKeys: K[] = new K[16];
+    scoped field treeVals: V[] = new V[16];
+    scoped field left: int[] = new int[16];
+    scoped field right: int[] = new int[16];
+    scoped field height: int[] = new int[16];
+    field root: int = -1;
+    field used: int = 0;
+    field count: int = 0;
+
+    constructor {}
+
+    ensureCap {
+        if used < treeKeys.len => return;
+        newCap: int = treeKeys.len * 2;
+        if newCap < 16 => newCap = 16;
+        nk: K[] = new K[newCap];
+        nv: V[] = new V[newCap];
+        nl: int[] = new int[newCap];
+        nr: int[] = new int[newCap];
+        nh: int[] = new int[newCap];
+        for i in 0 ..< used {
+            nk[i] = treeKeys[i];
+            nv[i] = treeVals[i];
+            nl[i] = left[i];
+            nr[i] = right[i];
+            nh[i] = height[i];
+        }
+        treeKeys = nk;
+        treeVals = nv;
+        left = nl;
+        right = nr;
+        height = nh;
+    }
+
+    newNode (int) {
+        -arg k: K;
+        -arg v: V;
+        ensureCap;
+        idx: int = used;
+        used = used + 1;
+        treeKeys[idx] = k;
+        treeVals[idx] = v;
+        left[idx] = -1;
+        right[idx] = -1;
+        height[idx] = 1;
+        return idx;
+    }
+
+    nodeHeight (int) {
+        -arg n: int;
+        if n < 0 => return 0;
+        return height[n];
+    }
+
+    updateNode {
+        -arg n: int;
+        hl: int = nodeHeight <- left[n];
+        hr: int = nodeHeight <- right[n];
+        height[n] = (hl > hr ? hl : hr) + 1;
+    }
+
+    balanceFactor (int) {
+        -arg n: int;
+        if n < 0 => return 0;
+        return (nodeHeight <- left[n]) - (nodeHeight <- right[n]);
+    }
+
+    rotateRight (int) {
+        -arg y: int;
+        x: int = left[y];
+        t2: int = right[x];
+        right[x] = y;
+        left[y] = t2;
+        updateNode <- y;
+        updateNode <- x;
+        return x;
+    }
+
+    rotateLeft (int) {
+        -arg x: int;
+        y: int = right[x];
+        t2: int = left[y];
+        left[y] = x;
+        right[x] = t2;
+        updateNode <- x;
+        updateNode <- y;
+        return y;
+    }
+
+    rebalance (int) {
+        -arg n: int;
+        updateNode <- n;
+        bf: int = balanceFactor <- n;
+        if bf > 1 {
+            if (balanceFactor <- left[n]) < 0 => left[n] = rotateLeft <- left[n];
+            return rotateRight <- n;
+        }
+        if bf < -1 {
+            if (balanceFactor <- right[n]) > 0 => right[n] = rotateRight <- right[n];
+            return rotateLeft <- n;
+        }
+        return n;
+    }
+
+    insertRec (int) {
+        -arg n: int;
+        -arg k: K;
+        -arg v: V;
+        if n < 0 {
+            count = count + 1;
+            return newNode <- k, v;
+        }
+        if k < treeKeys[n] {
+            left[n] = insertRec <- left[n], k, v;
+        } else-if k > treeKeys[n] {
+            right[n] = insertRec <- right[n], k, v;
+        } else {
+            treeVals[n] = v;
+            return n;
+        }
+        return rebalance <- n;
+    }
+
+    minNode (int) {
+        -arg n: int;
+        cur: int = n;
+        while left[cur] >= 0 do => cur = left[cur];
+        return cur;
+    }
+
+    maxNode (int) {
+        -arg n: int;
+        cur: int = n;
+        while right[cur] >= 0 do => cur = right[cur];
+        return cur;
+    }
+
+    removeRec (int) {
+        -arg n: int;
+        -arg k: K;
+        if n < 0 => return -1;
+        if k < treeKeys[n] {
+            left[n] = removeRec <- left[n], k;
+        } else-if k > treeKeys[n] {
+            right[n] = removeRec <- right[n], k;
+        } else {
+            if left[n] < 0 {
+                count = count - 1;
+                return right[n];
+            }
+            if right[n] < 0 {
+                count = count - 1;
+                return left[n];
+            }
+            succ: int = minNode <- right[n];
+            treeKeys[n] = treeKeys[succ];
+            treeVals[n] = treeVals[succ];
+            right[n] = removeRec <- right[n], treeKeys[succ];
+        }
+        return rebalance <- n;
+    }
+
+    findNode (int) {
+        -arg k: K;
+        cur: int = root;
+        while cur >= 0 do {
+            if k < treeKeys[cur] => cur = left[cur];
+            else-if k > treeKeys[cur] => cur = right[cur];
+            else => return cur;
+        }
+        return -1;
+    }
+
+    fillKeys {
+        -arg n: int;
+        -arg out: ArrayList<K>;
+        if n < 0 => return;
+        fillKeys <- left[n], out;
+        out.add <- treeKeys[n];
+        fillKeys <- right[n], out;
+    }
+
+    fillValues {
+        -arg n: int;
+        -arg out: ArrayList<V>;
+        if n < 0 => return;
+        fillValues <- left[n], out;
+        out.add <- treeVals[n];
+        fillValues <- right[n], out;
+    }
+
+    public put {
+        -arg key: K;
+        -arg value: V;
+        root = insertRec <- root, key, value;
+    }
+
+    public get (V?) {
+        -arg key: K;
+        n: int = findNode <- key;
+        if n < 0 => return null;
+        return treeVals[n];
+    }
+
+    public getOrDefault (V) {
+        -arg key: K;
+        -arg fallback: V;
+        n: int = findNode <- key;
+        if n < 0 => return fallback;
+        return treeVals[n];
+    }
+
+    public operator[] (V?) {
+        -arg key: K;
+        return get <- key;
+    }
+
+    public operator[]= {
+        -arg key: K;
+        -arg value: V;
+        put <- key, value;
+    }
+
+    public containsKey (bool) {
+        -arg key: K;
+        return (findNode <- key) >= 0;
+    }
+
+    public remove (bool) {
+        -arg key: K;
+        before: int = count;
+        root = removeRec <- root, key;
+        return count != before;
+    }
+
+    public firstKey (K?) {
+        if root < 0 => return null;
+        return treeKeys[minNode <- root];
+    }
+
+    public lastKey (K?) {
+        if root < 0 => return null;
+        return treeKeys[maxNode <- root];
+    }
+
+    public floorKey (K?) {
+        -arg key: K;
+        cur: int = root;
+        best: int = -1;
+        while cur >= 0 do {
+            if key < treeKeys[cur] {
+                cur = left[cur];
+            } else {
+                best = cur;
+                if key == treeKeys[cur] => break;
+                cur = right[cur];
+            }
+        }
+        if best < 0 => return null;
+        return treeKeys[best];
+    }
+
+    public ceilingKey (K?) {
+        -arg key: K;
+        cur: int = root;
+        best: int = -1;
+        while cur >= 0 do {
+            if key > treeKeys[cur] {
+                cur = right[cur];
+            } else {
+                best = cur;
+                if key == treeKeys[cur] => break;
+                cur = left[cur];
+            }
+        }
+        if best < 0 => return null;
+        return treeKeys[best];
+    }
+
+    public override keys (ArrayList<K>) {
+        out: ArrayList<K> = new ArrayList<K> <- (count > 0 ? count : 1);
+        fillKeys <- root, out;
+        return out;
+    }
+
+    public values (ArrayList<V>) {
+        out: ArrayList<V> = new ArrayList<V> <- (count > 0 ? count : 1);
+        fillValues <- root, out;
+        return out;
+    }
+
+    public size (int) => count;
+    public isEmpty (bool) => count == 0;
+
+    public clear {
+        root = -1;
+        used = 0;
+        count = 0;
+    }
+
+    destructor {}
+}
+
+/// Ordered indexed collection allowing duplicates (DB-index / multiset style) backed by a flat array AVL tree.
+/// Each distinct key node stores a multiplicity counter `freq[i]`, giving `O(log n)` insert/remove/contains/countOf/get(index)/range.
+*no-gc
+public scoped class TreeList<T> {
+    contract this public SortedList<T>;
+    contract T public Comparable;
+
+    scoped field keys: T[] = new T[16];
+    scoped field freq: int[] = new int[16];
+    scoped field left: int[] = new int[16];
+    scoped field right: int[] = new int[16];
+    scoped field height: int[] = new int[16];
+    scoped field subSize: int[] = new int[16];
+    field root: int = -1;
+    field used: int = 0;
+    field totalCount: int = 0;
+
+    constructor {}
+
+    ensureCap {
+        if used < keys.len => return;
+        newCap: int = keys.len * 2;
+        if newCap < 16 => newCap = 16;
+        nk: T[] = new T[newCap];
+        nf: int[] = new int[newCap];
+        nl: int[] = new int[newCap];
+        nr: int[] = new int[newCap];
+        nh: int[] = new int[newCap];
+        ns: int[] = new int[newCap];
+        for i in 0 ..< used {
+            nk[i] = keys[i];
+            nf[i] = freq[i];
+            nl[i] = left[i];
+            nr[i] = right[i];
+            nh[i] = height[i];
+            ns[i] = subSize[i];
+        }
+        keys = nk;
+        freq = nf;
+        left = nl;
+        right = nr;
+        height = nh;
+        subSize = ns;
+    }
+
+    newNode (int) {
+        -arg key: T;
+        -arg cnt: int = 1;
+        ensureCap;
+        idx: int = used;
+        used = used + 1;
+        keys[idx] = key;
+        freq[idx] = cnt;
+        left[idx] = -1;
+        right[idx] = -1;
+        height[idx] = 1;
+        subSize[idx] = cnt;
+        return idx;
+    }
+
+    nodeHeight (int) {
+        -arg n: int;
+        if n < 0 => return 0;
+        return height[n];
+    }
+
+    nodeSize (int) {
+        -arg n: int;
+        if n < 0 => return 0;
+        return subSize[n];
+    }
+
+    updateNode {
+        -arg n: int;
+        hl: int = nodeHeight <- left[n];
+        hr: int = nodeHeight <- right[n];
+        height[n] = (hl > hr ? hl : hr) + 1;
+        subSize[n] = (nodeSize <- left[n]) + (nodeSize <- right[n]) + freq[n];
+    }
+
+    balanceFactor (int) {
+        -arg n: int;
+        if n < 0 => return 0;
+        return (nodeHeight <- left[n]) - (nodeHeight <- right[n]);
+    }
+
+    rotateRight (int) {
+        -arg y: int;
+        x: int = left[y];
+        t2: int = right[x];
+        right[x] = y;
+        left[y] = t2;
+        updateNode <- y;
+        updateNode <- x;
+        return x;
+    }
+
+    rotateLeft (int) {
+        -arg x: int;
+        y: int = right[x];
+        t2: int = left[y];
+        left[y] = x;
+        right[x] = t2;
+        updateNode <- x;
+        updateNode <- y;
+        return y;
+    }
+
+    rebalance (int) {
+        -arg n: int;
+        updateNode <- n;
+        bf: int = balanceFactor <- n;
+        if bf > 1 {
+            if (balanceFactor <- left[n]) < 0 => left[n] = rotateLeft <- left[n];
+            return rotateRight <- n;
+        }
+        if bf < -1 {
+            if (balanceFactor <- right[n]) > 0 => right[n] = rotateRight <- right[n];
+            return rotateLeft <- n;
+        }
+        return n;
+    }
+
+    insertRec (int) {
+        -arg n: int;
+        -arg key: T;
+        if n < 0 {
+            totalCount = totalCount + 1;
+            return newNode <- key, 1;
+        }
+        if key < keys[n] {
+            left[n] = insertRec <- left[n], key;
+        } else-if key > keys[n] {
+            right[n] = insertRec <- right[n], key;
+        } else {
+            freq[n] = freq[n] + 1;
+            totalCount = totalCount + 1;
+        }
+        return rebalance <- n;
+    }
+
+    minNode (int) {
+        -arg n: int;
+        cur: int = n;
+        while left[cur] >= 0 do => cur = left[cur];
+        return cur;
+    }
+
+    maxNode (int) {
+        -arg n: int;
+        cur: int = n;
+        while right[cur] >= 0 do => cur = right[cur];
+        return cur;
+    }
+
+    removeRec (int) {
+        -arg n: int;
+        -arg key: T;
+        -arg dropAll: bool;
+        if n < 0 => return -1;
+        if key < keys[n] {
+            left[n] = removeRec <- left[n], key, dropAll;
+        } else-if key > keys[n] {
+            right[n] = removeRec <- right[n], key, dropAll;
+        } else {
+            if !dropAll && freq[n] > 1 {
+                freq[n] = freq[n] - 1;
+                totalCount = totalCount - 1;
+                return rebalance <- n;
+            }
+            removedFreq: int = freq[n];
+            if left[n] < 0 {
+                totalCount = totalCount - removedFreq;
+                return right[n];
+            }
+            if right[n] < 0 {
+                totalCount = totalCount - removedFreq;
+                return left[n];
+            }
+            succ: int = minNode <- right[n];
+            keys[n] = keys[succ];
+            freq[n] = freq[succ];
+            totalCount = totalCount - removedFreq;
+            right[n] = removeAllNoCount <- right[n], keys[succ];
+        }
+        return rebalance <- n;
+    }
+
+    removeAllNoCount (int) {
+        -arg n: int;
+        -arg key: T;
+        if n < 0 => return -1;
+        if key < keys[n] {
+            left[n] = removeAllNoCount <- left[n], key;
+        } else-if key > keys[n] {
+            right[n] = removeAllNoCount <- right[n], key;
+        } else {
+            if left[n] < 0 => return right[n];
+            if right[n] < 0 => return left[n];
+            succ: int = minNode <- right[n];
+            keys[n] = keys[succ];
+            freq[n] = freq[succ];
+            right[n] = removeAllNoCount <- right[n], keys[succ];
+        }
+        return rebalance <- n;
+    }
+
+    fillInOrder (int) {
+        -arg n: int;
+        -arg out: T[];
+        -arg pos: int;
+        if n < 0 => return pos;
+        p: int = fillInOrder <- left[n], out, pos;
+        for c in 0 ..< freq[n] {
+            out[p] = keys[n];
+            p = p + 1;
+        }
+        return fillInOrder <- right[n], out, p;
+    }
+
+    fillRange {
+        -arg n: int;
+        -arg fromVal: T;
+        -arg toVal: T;
+        -arg out: ArrayList<T>;
+        if n < 0 => return;
+        if keys[n] > fromVal => fillRange <- left[n], fromVal, toVal, out;
+        if keys[n] >= fromVal && keys[n] <= toVal {
+            for c in 0 ..< freq[n] => out.add <- keys[n];
+        }
+        if keys[n] < toVal => fillRange <- right[n], fromVal, toVal, out;
+    }
+
+    public add {
+        -arg value: T;
+        root = insertRec <- root, value;
+    }
+
+    public remove (bool) {
+        -arg value: T;
+        before: int = totalCount;
+        root = removeRec <- root, value, false;
+        return totalCount != before;
+    }
+
+    public removeAll (int) {
+        -arg value: T;
+        before: int = totalCount;
+        root = removeRec <- root, value, true;
+        return before - totalCount;
+    }
+
+    public countOf (int) {
+        -arg value: T;
+        cur: int = root;
+        while cur >= 0 do {
+            if value < keys[cur] => cur = left[cur];
+            else-if value > keys[cur] => cur = right[cur];
+            else => return freq[cur];
+        }
+        return 0;
+    }
+
+    public contains (bool) {
+        -arg value: T;
+        return (countOf <- value) > 0;
+    }
+
+    public get (T) {
+        -arg index: int;
+        cur: int = root;
+        rem: int = index;
+        while cur >= 0 do {
+            ls: int = nodeSize <- left[cur];
+            if rem < ls {
+                cur = left[cur];
+            } else-if rem < ls + freq[cur] {
+                return keys[cur];
+            } else {
+                rem = rem - ls - freq[cur];
+                cur = right[cur];
+            }
+        }
+        return keys[0];
+    }
+
+    public operator[] (T) {
+        -arg index: int;
+        return get <- index;
+    }
+
+    public first (T?) {
+        if root < 0 => return null;
+        return keys[minNode <- root];
+    }
+
+    public last (T?) {
+        if root < 0 => return null;
+        return keys[maxNode <- root];
+    }
+
+    public floor (T?) {
+        -arg value: T;
+        cur: int = root;
+        best: int = -1;
+        while cur >= 0 do {
+            if value < keys[cur] {
+                cur = left[cur];
+            } else {
+                best = cur;
+                if value == keys[cur] => break;
+                cur = right[cur];
+            }
+        }
+        if best < 0 => return null;
+        return keys[best];
+    }
+
+    public ceiling (T?) {
+        -arg value: T;
+        cur: int = root;
+        best: int = -1;
+        while cur >= 0 do {
+            if value > keys[cur] {
+                cur = right[cur];
+            } else {
+                best = cur;
+                if value == keys[cur] => break;
+                cur = left[cur];
+            }
+        }
+        if best < 0 => return null;
+        return keys[best];
+    }
+
+    public range (ArrayList<T>) {
+        -arg fromVal: T;
+        -arg toVal: T;
+        out: ArrayList<T> = new ArrayList<T> <- 8;
+        fillRange <- root, fromVal, toVal, out;
+        return out;
+    }
+
+    public toArray (T[]) {
+        out: T[] = new T[totalCount];
+        if root >= 0 => fillInOrder <- root, out, 0;
+        return out;
+    }
+
+    public size (int) => totalCount;
+    public isEmpty (bool) => totalCount == 0;
+
+    public random (T?) {
+        if totalCount == 0 => return null;
+        idx: int = Random.nextInt <- totalCount;
+        return get <- idx;
+    }
+
+    public clear {
+        root = -1;
+        used = 0;
+        totalCount = 0;
+    }
+
+    public iterator (Iterator<T>) => new TreeArrayIterator<T> <- toArray;
+    destructor {}
+}
+
+// === Concurrent Mutex-Protected Tree Collections ===
+
+/// Thread-safe `SortedSet<T>` wrapper protecting an internal `TreeSet<T>` with a `MutexLock`.
+*no-gc
+public scoped class ConcurrentTreeSet<T> {
+    contract this public SortedSet<T>;
+    contract T public Comparable;
+    scoped field guard: MutexLock = new MutexLock;
+    scoped field inner: TreeSet<T> = new TreeSet<T>;
+
+    public add (bool) {
+        -arg value: T;
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.add <- value;
+    }
+
+    public remove (bool) {
+        -arg value: T;
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.remove <- value;
+    }
+
+    public contains (bool) {
+        -arg value: T;
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.contains <- value;
+    }
+
+    public first (T?) {
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.first;
+    }
+
+    public last (T?) {
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.last;
+    }
+
+    public floor (T?) {
+        -arg value: T;
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.floor <- value;
+    }
+
+    public ceiling (T?) {
+        -arg value: T;
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.ceiling <- value;
+    }
+
+    public getAt (T) {
+        -arg index: int;
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.getAt <- index;
+    }
+
+    public operator[] (T) {
+        -arg index: int;
+        return getAt <- index;
+    }
+
+    public toArray (T[]) {
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.toArray;
+    }
+
+    public size (int) {
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.size;
+    }
+
+    public isEmpty (bool) {
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.isEmpty;
+    }
+
+    public random (T?) {
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.random;
+    }
+
+    public clear {
+        guard.acquire;
+        defer always { guard.release; }
+        inner.clear;
+    }
+
+    public iterator (Iterator<T>) {
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.iterator;
+    }
+
+    destructor {}
+}
+
+/// Thread-safe `SortedMap<K, V>` wrapper protecting an internal `TreeMap<K, V>` with a `MutexLock`.
+*no-gc
+public scoped class ConcurrentTreeMap<K, V> {
+    contract this public SortedMap<K, V>;
+    contract K public Comparable;
+    scoped field guard: MutexLock = new MutexLock;
+    scoped field inner: TreeMap<K, V> = new TreeMap<K, V>;
+
+    public put {
+        -arg key: K;
+        -arg value: V;
+        guard.acquire;
+        defer always { guard.release; }
+        inner.put <- key, value;
+    }
+
+    public get (V?) {
+        -arg key: K;
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.get <- key;
+    }
+
+    public getOrDefault (V) {
+        -arg key: K;
+        -arg fallback: V;
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.getOrDefault <- key, fallback;
+    }
+
+    public operator[] (V?) {
+        -arg key: K;
+        return get <- key;
+    }
+
+    public operator[]= {
+        -arg key: K;
+        -arg value: V;
+        put <- key, value;
+    }
+
+    public containsKey (bool) {
+        -arg key: K;
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.containsKey <- key;
+    }
+
+    public remove (bool) {
+        -arg key: K;
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.remove <- key;
+    }
+
+    public firstKey (K?) {
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.firstKey;
+    }
+
+    public lastKey (K?) {
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.lastKey;
+    }
+
+    public floorKey (K?) {
+        -arg key: K;
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.floorKey <- key;
+    }
+
+    public ceilingKey (K?) {
+        -arg key: K;
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.ceilingKey <- key;
+    }
+
+    public override keys (ArrayList<K>) {
+        guard.acquire;
+        defer always { guard.release; }
+        return fun inner.keys;
+    }
+
+    public values (ArrayList<V>) {
+        guard.acquire;
+        defer always { guard.release; }
+        return fun inner.values;
+    }
+
+    public size (int) {
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.size;
+    }
+
+    public isEmpty (bool) {
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.isEmpty;
+    }
+
+    public clear {
+        guard.acquire;
+        defer always { guard.release; }
+        inner.clear;
+    }
+
+    destructor {}
+}
+
+/// Thread-safe `SortedList<T>` wrapper protecting an internal `TreeList<T>` with a `MutexLock`.
+*no-gc
+public scoped class ConcurrentTreeList<T> {
+    contract this public SortedList<T>;
+    contract T public Comparable;
+    scoped field guard: MutexLock = new MutexLock;
+    scoped field inner: TreeList<T> = new TreeList<T>;
+
+    public add {
+        -arg value: T;
+        guard.acquire;
+        defer always { guard.release; }
+        inner.add <- value;
+    }
+
+    public remove (bool) {
+        -arg value: T;
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.remove <- value;
+    }
+
+    public removeAll (int) {
+        -arg value: T;
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.removeAll <- value;
+    }
+
+    public countOf (int) {
+        -arg value: T;
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.countOf <- value;
+    }
+
+    public contains (bool) {
+        -arg value: T;
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.contains <- value;
+    }
+
+    public get (T) {
+        -arg index: int;
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.get <- index;
+    }
+
+    public operator[] (T) {
+        -arg index: int;
+        return get <- index;
+    }
+
+    public first (T?) {
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.first;
+    }
+
+    public last (T?) {
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.last;
+    }
+
+    public floor (T?) {
+        -arg value: T;
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.floor <- value;
+    }
+
+    public ceiling (T?) {
+        -arg value: T;
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.ceiling <- value;
+    }
+
+    public toArray (T[]) {
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.toArray;
+    }
+
+    public range (ArrayList<T>) {
+        -arg fromVal: T;
+        -arg toVal: T;
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.range <- fromVal, toVal;
+    }
+
+    public size (int) {
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.size;
+    }
+
+    public isEmpty (bool) {
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.isEmpty;
+    }
+
+    public random (T?) {
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.random;
+    }
+
+    public clear {
+        guard.acquire;
+        defer always { guard.release; }
+        inner.clear;
+    }
+
+    public iterator (Iterator<T>) {
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.iterator;
+    }
+
+    destructor {}
+}

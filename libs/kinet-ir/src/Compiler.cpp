@@ -101,6 +101,10 @@ std::string Compiler::mangleMethod(std::string_view clsName, const sema::MethodS
 }
 
 std::string Compiler::vtableKey(const sema::MethodSig& sig) const {
+    return vtableKeyWithParamSubst(sig, sema::kErrorType, sema::kErrorType);
+}
+
+std::string Compiler::vtableKeyWithParamSubst(const sema::MethodSig& sig, sema::TypeID fromTid, sema::TypeID toTid) const {
     std::string key = std::string(sig.name) + "^" + std::string(sig.unifier) + "#";
     for (size_t i = 0; i < sig.params.size(); ++i) {
         if (i > 0) key.push_back(',');
@@ -114,6 +118,9 @@ std::string Compiler::vtableKey(const sema::MethodSig& sig) const {
                     break;
                 }
             }
+        }
+        if (fromTid != sema::kErrorType && pt == fromTid) {
+            pt = toTid;
         }
         key += std::to_string(pt);
     }
@@ -175,10 +182,13 @@ bool Compiler::isHeapRefType(sema::TypeID type) const noexcept {
         return false;
     }
     if (isHandleClass(info.name)) return false;
+    if (sema_->types.unwrapExact(type) == sema::kAnyType) return true;
     return info.kind == sema::TypeKind::Class ||
            info.kind == sema::TypeKind::Frame ||
            info.kind == sema::TypeKind::Contract ||
            info.kind == sema::TypeKind::Template ||
+           info.kind == sema::TypeKind::Self ||
+           info.kind == sema::TypeKind::Intersection ||
            info.kind == sema::TypeKind::Mark ||
            info.kind == sema::TypeKind::Array ||
            (info.kind == sema::TypeKind::Nullable && isHeapRefType(info.inner)) ||
@@ -372,9 +382,17 @@ void Compiler::buildClassLayouts(const std::vector<const frontend::Program*>& pr
         }
     };
 
+    auto isOptionalCoreClass = [&](const sema::ClassSymbol* sym) -> bool {
+        if (!sym || sym->namespaceName != "kinet.core" || includeCoreEnums_) return false;
+        if (sym->isEnum) return true;
+        if (!sym->decl) return false;
+        const std::string_view n = sym->decl->name;
+        return n == "Platform" || n == "Dependency" || n == "Plugin" || n == "Repository" || n == "NativeLib";
+    };
+
     auto addClassLayoutFor = [&](const sema::ClassSymbol* sym) {
         if (!sym || !sym->decl || !sym->decl->genericParams.empty() || sym->isMark || sym->isMarkProcessor || sym->decl->isProps || isHandleClass(sym->decl->name)) return;
-        if (sym->isEnum && sym->namespaceName == "kinet.core" && !includeCoreEnums_) return;
+        if (isOptionalCoreClass(sym)) return;
         if (layouts_.contains(sym->typeId)) return;
         const frontend::ClassDecl* clsDecl = sym->decl;
 
@@ -516,7 +534,7 @@ CompileResult Compiler::compile(const std::vector<const frontend::Program*>& pro
     cellClassCache_.clear();
     isProcessorCompile_ = false;
 
-    includeCoreEnums_ = sema_->userUsesReflection;
+    includeCoreEnums_ = sema_->userUsesReflection || sema_->userUsesPlatform;
 
     bool importAll = false;
     std::unordered_set<std::string> importedNamespaces;
@@ -564,7 +582,19 @@ CompileResult Compiler::compile(const std::vector<const frontend::Program*>& pro
             }
         }
     }
-    std::vector<const frontend::Program*> allForLayouts = programs;
+    auto isStdlibProgram = [](const frontend::Program* p) noexcept -> bool {
+        if (!p || p->namespacePath.empty()) return false;
+        return p->namespacePath[0] == "kinet";
+    };
+    std::vector<const frontend::Program*> allForLayouts;
+    if (importAll) {
+        allForLayouts = programs;
+    } else {
+        for (const frontend::Program* p : programs) {
+            if (!isStdlibProgram(p)) allForLayouts.push_back(p);
+        }
+        if (allForLayouts.empty()) allForLayouts = programs;
+    }
     std::vector<const frontend::Program*> markPrograms = programs;
     auto matchesRecursiveNs = [&](const std::string& ns) {
         for (const auto& rns : importedRecursiveNamespaces) {
@@ -572,6 +602,14 @@ CompileResult Compiler::compile(const std::vector<const frontend::Program*>& pro
         }
         return false;
     };
+    for (const sema::ClassSymbol* genCls : sema_->generatedClasses) {
+        if (genCls && genCls->namespaceName == "kinet.util") {
+            importedFqns.insert("kinet.util.Random");
+            importedFqns.insert("kinet.util.Math");
+            importedFqns.insert("kinet.util.Time");
+            break;
+        }
+    }
     for (const auto& [fqn, sym] : sema_->classes) {
         if (sym.program && (importAll || sym.namespaceName == "kinet.core" || sym.namespaceName == "kinet.io" ||
                             importedNamespaces.contains(sym.namespaceName) || importedFqns.contains(fqn) ||
@@ -580,6 +618,10 @@ CompileResult Compiler::compile(const std::vector<const frontend::Program*>& pro
                 markPrograms.push_back(sym.program);
             }
             if (sym.isEnum && !includeCoreEnums_) continue;
+            if (sym.namespaceName == "kinet.core" && !includeCoreEnums_ && sym.decl) {
+                const std::string_view n = sym.decl->name;
+                if (n == "Platform" || n == "Dependency" || n == "Plugin" || n == "Repository" || n == "NativeLib") continue;
+            }
             if (!sym.isMark && !sym.isMarkProcessor && !isHandleClass(sym.decl ? sym.decl->name : std::string_view{})) {
                 if (std::find(allForLayouts.begin(), allForLayouts.end(), sym.program) == allForLayouts.end()) {
                     allForLayouts.push_back(sym.program);
@@ -598,7 +640,11 @@ CompileResult Compiler::compile(const std::vector<const frontend::Program*>& pro
             const auto* clsDecl = std::get_if<frontend::ClassDecl>(&decl->node);
             if (!clsDecl || !clsDecl->genericParams.empty() || clsDecl->isMark || clsDecl->isMarkProcessor || clsDecl->isProps || isHandleClass(clsDecl->name)) continue;
             if (const sema::ClassSymbol* cls = sema_->findClassByDecl(clsDecl)) {
-                if (cls->isEnum && cls->namespaceName == "kinet.core" && !includeCoreEnums_) continue;
+                if (cls->namespaceName == "kinet.core" && !includeCoreEnums_) {
+                    if (cls->isEnum) continue;
+                    const std::string_view n = clsDecl->name;
+                    if (n == "Platform" || n == "Dependency" || n == "Plugin" || n == "Repository" || n == "NativeLib") continue;
+                }
                 if (seenTargetClasses.insert(cls).second) targetClasses.push_back(cls);
             }
         }
@@ -1206,16 +1252,33 @@ void Compiler::populateRuntimeReflection(const std::vector<const frontend::Progr
         for (size_t i = 0; i < applied.size(); ++i) {
             ReflectMarkEntry rme;
             rme.kebabName = applied[i];
-            auto [mClsIdx, mTypeIdx] = findMarkClassIdx(applied[i]);
-            rme.markClassIdx = mClsIdx;
-            rme.markTypeIdx = mTypeIdx;
 
             const frontend::Mark* ast = (i < asts.size()) ? asts[i] : nullptr;
             const sema::ClassSymbol* markSym = nullptr;
-            for (const auto& [fqn, csym] : sema_->classes) {
-                if (csym.isMark && csym.decl && sema::pascalToKebab(csym.decl->name) == applied[i]) {
-                    markSym = &csym;
-                    break;
+            if (ast) {
+                if (auto rit = sema_->resolvedMarks.find(ast); rit != sema_->resolvedMarks.end() && rit->second) {
+                    const std::string clsFqn = rit->second->namespaceName.empty()
+                        ? rit->second->className
+                        : (rit->second->namespaceName + "." + rit->second->className);
+                    if (auto cit = sema_->classes.find(clsFqn); cit != sema_->classes.end() && cit->second.isMark) {
+                        markSym = &cit->second;
+                    }
+                }
+            }
+            if (markSym) {
+                uint16_t clsIdx = 0xFFFFu;
+                if (const ClassLayout* lay = findLayout(markSym->typeId)) clsIdx = lay->classIdx;
+                rme.markClassIdx = clsIdx;
+                rme.markTypeIdx = getOrRegisterReflectType(markSym->typeId);
+            } else {
+                auto [mClsIdx, mTypeIdx] = findMarkClassIdx(applied[i]);
+                rme.markClassIdx = mClsIdx;
+                rme.markTypeIdx = mTypeIdx;
+                for (const auto& [fqn, csym] : sema_->classes) {
+                    if (csym.isMark && csym.decl && sema::pascalToKebab(csym.decl->name) == applied[i]) {
+                        markSym = &csym;
+                        break;
+                    }
                 }
             }
             if (markSym && markSym->decl) {
@@ -1272,6 +1335,23 @@ void Compiler::populateRuntimeReflection(const std::vector<const frontend::Progr
                         } else if (ft == sema::kStringType) {
                             fv.kind = 2;
                             rme.fields.push_back(std::move(fv));
+                        } else if (const auto* arrLit = std::get_if<frontend::ArrayLiteralExpr>(&valExpr->node)) {
+                            fv.kind = 4;
+                            fv.rawVal = static_cast<uint64_t>(arrLit->elements.size());
+                            std::string joined;
+                            for (size_t ei = 0; ei < arrLit->elements.size(); ++ei) {
+                                if (ei > 0) joined.push_back('\n');
+                                if (const auto* slit = std::get_if<frontend::LiteralExpr>(&arrLit->elements[ei]->node);
+                                    slit && slit->kind == frontend::TokenKind::StringLiteral) {
+                                    std::string_view raw = slit->value;
+                                    if (raw.size() >= 2 && raw.front() == '"' && raw.back() == '"') {
+                                        raw = raw.substr(1, raw.size() - 2);
+                                    }
+                                    joined.append(raw);
+                                }
+                            }
+                            fv.strVal = std::move(joined);
+                            rme.fields.push_back(std::move(fv));
                         }
                     }
                 }
@@ -1314,6 +1394,15 @@ void Compiler::populateRuntimeReflection(const std::vector<const frontend::Progr
             rf.isClassManage = f.isClassManage;
             rf.isChain = f.isChain;
             rf.hasInitializer = (f.decl && f.decl->initializer != nullptr);
+            if (f.isClassManage) {
+                if (const ClassLayout* cl = findLayout(sym->typeId)) {
+                    if (auto sfit = cl->staticFieldSlots.find(fn); sfit != cl->staticFieldSlots.end()) {
+                        rf.slotOffset = sfit->second;
+                    }
+                }
+            } else if (const FieldLayout* fl = findFieldLayout(sym->typeId, fn)) {
+                rf.slotOffset = fl->slotOffset;
+            }
             rf.marks = buildMarks(f.appliedMarks, f.appliedMarkAsts);
             fieldIndices.push_back(static_cast<uint32_t>(module_.reflectFields.size()));
             module_.reflectFields.push_back(std::move(rf));
@@ -1337,6 +1426,18 @@ void Compiler::populateRuntimeReflection(const std::vector<const frontend::Progr
             rm.isLazy = m.isLazy;
             rm.isConstructor = (m.decl && m.decl->isConstructor);
             rm.isDestructor = (m.decl && m.decl->isDestructor);
+            if (auto fit = sigToFuncIdx_.find(&m); fit != sigToFuncIdx_.end()) {
+                rm.funcIdx = fit->second;
+                if (rm.isConstructor && rm.funcIdx != 0xFFFFu) {
+                    if (auto lit = layouts_.find(sym->typeId);
+                        lit != layouts_.end() && lit->second.classIdx < module_.classes.size()) {
+                        module_.classes[lit->second.classIdx].ctorFuncIndices.push_back(rm.funcIdx);
+                    }
+                }
+            }
+            if (!m.isClassManage && !rm.isConstructor && !rm.isDestructor) {
+                rm.vtableSlot = module_.getOrCreateVtableSlot(vtableKey(m));
+            }
             rm.marks = buildMarks(m.appliedMarks, m.appliedMarkAsts);
 
             for (const auto& p : m.params) {
@@ -1514,6 +1615,24 @@ void Compiler::populateVtables(const std::vector<const frontend::Program*>& prog
         auto& vt = module_.classes[lay.classIdx].vtable;
         vt.assign(module_.nextVtableSlot, 0xFFFFu);
 
+        auto setVtableEntry = [&](const sema::MethodSig& sig, uint16_t fnIdx, sema::TypeID ownerTid) {
+            auto putKey = [&](const std::string& key) {
+                const uint16_t slot = module_.getOrCreateVtableSlot(key);
+                if (slot >= vt.size()) vt.resize(slot + 1, 0xFFFFu);
+                vt[slot] = fnIdx;
+            };
+            const std::string baseKey = vtableKey(sig);
+            putKey(baseKey);
+            const std::string selfKey = vtableKeyWithParamSubst(sig, cls->typeId, sema::kSelfType);
+            if (selfKey != baseKey) putKey(selfKey);
+            const std::string concreteKey = vtableKeyWithParamSubst(sig, sema::kSelfType, cls->typeId);
+            if (concreteKey != baseKey) putKey(concreteKey);
+            if (ownerTid != sema::kErrorType && ownerTid != cls->typeId) {
+                const std::string ownerSelfKey = vtableKeyWithParamSubst(sig, ownerTid, sema::kSelfType);
+                if (ownerSelfKey != baseKey) putKey(ownerSelfKey);
+            }
+        };
+
         auto fillFromBase = [&](auto&& self, const sema::ClassSymbol& baseSym, uint8_t baseOffset) -> void {
             for (const sema::TypeID pb : baseSym.bases) {
                 if (const sema::ClassSymbol* pSym = sema_->findClassByType(pb)) {
@@ -1533,11 +1652,9 @@ void Compiler::populateVtables(const std::vector<const frontend::Program*>& prog
             for (const auto& sig : baseSym.methods) {
                 if (!sig.decl || sig.isEmbody || sig.isClassManage ||
                     sig.decl->isConstructor || sig.decl->isDestructor || sig.overrideQualifier) continue;
-                const uint16_t slot = module_.getOrCreateVtableSlot(vtableKey(sig));
-                if (slot >= vt.size()) vt.resize(slot + 1, 0xFFFFu);
                 if (baseOffset == 0) {
                     if (auto fit = sigToFuncIdx_.find(&sig); fit != sigToFuncIdx_.end()) {
-                        vt[slot] = fit->second;
+                        setVtableEntry(sig, fit->second, baseSym.typeId);
                     }
                 } else {
                     const auto specIdx = static_cast<uint16_t>(module_.functions.size());
@@ -1550,7 +1667,7 @@ void Compiler::populateVtables(const std::vector<const frontend::Program*>& prog
                     fn.returnSlots = slotWidth(sig.returnType);
                     module_.functions.push_back(std::move(fn));
                     compileMethod(baseSym, sig, specIdx, baseOffset);
-                    vt[slot] = specIdx;
+                    setVtableEntry(sig, specIdx, baseSym.typeId);
                 }
             }
         };
@@ -1577,10 +1694,8 @@ void Compiler::populateVtables(const std::vector<const frontend::Program*>& prog
         for (const auto& sig : cls->methods) {
             if (!sig.decl || sig.isEmbody || sig.isClassManage ||
                 sig.decl->isConstructor || sig.decl->isDestructor || sig.overrideQualifier) continue;
-            const uint16_t slot = module_.getOrCreateVtableSlot(vtableKey(sig));
-            if (slot >= vt.size()) vt.resize(slot + 1, 0xFFFFu);
             if (auto fit = sigToFuncIdx_.find(&sig); fit != sigToFuncIdx_.end()) {
-                vt[slot] = fit->second;
+                setVtableEntry(sig, fit->second, cls->typeId);
             }
         }
     };
@@ -1594,6 +1709,28 @@ void Compiler::populateVtables(const std::vector<const frontend::Program*>& prog
     }
     for (const sema::ClassSymbol* genCls : sema_->generatedClasses) {
         populateClsVtable(genCls);
+    }
+
+    const uint16_t toStringSlot = module_.getOrCreateVtableSlot("toString^0#");
+    const auto defaultToStrIdx = static_cast<uint16_t>(module_.functions.size());
+    FunctionChunk defaultToStrFn;
+    defaultToStrFn.name = "__kinet_default_toString";
+    defaultToStrFn.paramSlots = 1;
+    defaultToStrFn.returnSlots = kStringSlots;
+    defaultToStrFn.maxRegs = kStringSlots;
+    defaultToStrFn.code.push_back(encodeABx(OpCode::HostCall, 0, static_cast<uint16_t>(HostFuncId::ObjectDefaultToString)));
+    defaultToStrFn.lines.push_back(0);
+    defaultToStrFn.code.push_back(encodeABC(OpCode::Ret, 0, kStringSlots));
+    defaultToStrFn.lines.push_back(0);
+    module_.funcIndex.emplace(defaultToStrFn.name, defaultToStrIdx);
+    module_.functions.push_back(std::move(defaultToStrFn));
+    for (ClassMetadata& cm : module_.classes) {
+        if (cm.vtable.size() <= toStringSlot) {
+            cm.vtable.resize(toStringSlot + 1, 0xFFFFu);
+        }
+        if (cm.vtable[toStringSlot] == 0xFFFFu) {
+            cm.vtable[toStringSlot] = defaultToStrIdx;
+        }
     }
 }
 
@@ -2523,6 +2660,25 @@ void Compiler::emitCellStore(uint8_t cellReg, sema::TypeID valType, uint8_t valR
     }
 }
 
+void Compiler::emitBitIntNormalize(uint8_t reg, sema::TypeID tid, uint32_t line) {
+    if (tid == sema::kErrorType) return;
+    const sema::TypeInfo& info = sema_->types.get(sema_->types.unwrapExact(tid));
+    if (info.kind != sema::TypeKind::BitInt || info.bitWidth == 0 || info.bitWidth >= 64u) return;
+    const uint8_t savedTop = regTop_;
+    const uint8_t tmp = allocRegs(1);
+    if (info.isSigned) {
+        const int64_t sh = static_cast<int64_t>(64u - info.bitWidth);
+        emitIntConst(tmp, sh, line);
+        emit(encodeABC(OpCode::ShlI64, reg, reg, tmp), line);
+        emit(encodeABC(OpCode::ShrI64, reg, reg, tmp), line);
+    } else {
+        const int64_t mask = static_cast<int64_t>((uint64_t(1) << info.bitWidth) - 1u);
+        emitIntConst(tmp, mask, line);
+        emit(encodeABC(OpCode::BandI64, reg, reg, tmp), line);
+    }
+    regTop_ = savedTop;
+}
+
 void Compiler::compileVarDecl(const frontend::VarDeclStmt& decl, core::Span span) {
     sema::TypeID varType = decl.initializer ? exprType(*decl.initializer) : sema::kErrorType;
     if (decl.isClassManage) {
@@ -2586,6 +2742,12 @@ void Compiler::compileVarDecl(const frontend::VarDeclStmt& decl, core::Span span
                 varType = const_cast<sema::TypeRegistry&>(sema_->types).getOrCreateExceptional(varType);
             }
         }
+    } else if (decl.type && !decl.type->isExceptional &&
+               sema_->types.get(varType).kind == sema::TypeKind::Exceptional) {
+        varType = sema_->types.get(varType).inner;
+    } else if (decl.type && decl.type->isExceptional &&
+               sema_->types.get(varType).kind != sema::TypeKind::Exceptional) {
+        varType = const_cast<sema::TypeRegistry&>(sema_->types).getOrCreateExceptional(varType);
     }
     if (varType == sema::kUntypedIntType)   varType = sema::kIntType;
     if (varType == sema::kUntypedFloatType) varType = sema::kDoubleType;
@@ -2758,7 +2920,8 @@ void Compiler::compileVarDecl(const frontend::VarDeclStmt& decl, core::Span span
                              (sema_->types.get(var.type).kind == sema::TypeKind::Exceptional &&
                               sema_->types.get(initT).kind != sema::TypeKind::Exceptional) ||
                              (sema_->types.get(var.type).kind != sema::TypeKind::Exceptional &&
-                              sema_->types.get(initT).kind == sema::TypeKind::Exceptional);
+                              sema_->types.get(initT).kind == sema::TypeKind::Exceptional) ||
+                             needsPrimitiveBoxing(var.type, initT);
         const uint8_t srcReg = compileExpr(*decl.initializer, needBox ? std::nullopt : std::optional<uint8_t>(var.reg), var.type, allocOwned);
         const bool isFrameVar = clsSym && clsSym->isFrame;
         if (needBox) {
@@ -2782,6 +2945,7 @@ void Compiler::compileVarDecl(const frontend::VarDeclStmt& decl, core::Span span
                 }
             }
         }
+        emitBitIntNormalize(var.reg, var.type, span.line);
     } else if (var.type == sema::kDoubleType || var.type == sema::kFloatType) {
         emitFloatConst(var.reg, 0.0, span.line);
     } else if (var.type == sema::kBoolType) {
@@ -2837,7 +3001,9 @@ void Compiler::compileIfStmt(const frontend::IfStmt& stmt) {
         if (bindingCast) {
             pushScope();
             sema::TypeID targetType = sema::kErrorType;
-            if (auto found = sema_->types.lookupByName(bindingCast->targetType.name)) {
+            if (auto rit = sema_->resolvedTypePatterns.find(&bindingCast->targetType); rit != sema_->resolvedTypePatterns.end()) {
+                targetType = rit->second;
+            } else if (auto found = sema_->types.lookupByName(bindingCast->targetType.name)) {
                 targetType = *found;
             }
             const LocalVar alias = declareLocal(*bindingCast->binding, targetType, false);
@@ -3333,10 +3499,16 @@ void Compiler::compileReturnStmt(const frontend::ReturnStmt& stmt, core::Span sp
                 const bool needBox = (sema_->types.get(effectiveRetType).kind == sema::TypeKind::Union &&
                                       sema_->types.get(valT).kind != sema::TypeKind::Union) ||
                                      (sema_->types.get(effectiveRetType).kind == sema::TypeKind::Exceptional &&
-                                      sema_->types.get(valT).kind != sema::TypeKind::Exceptional);
+                                      sema_->types.get(valT).kind != sema::TypeKind::Exceptional) ||
+                                     needsPrimitiveBoxing(effectiveRetType, valT);
                 const uint8_t r = compileExpr(*stmt.values[0], needBox ? std::nullopt : std::optional<uint8_t>(retBase), effectiveRetType, retOwned);
                 if (needBox) {
                     emitBoxValueIfNeeded(retBase, effectiveRetType, r, valT, span.line);
+                    if (const auto* id = std::get_if<frontend::IdentExpr>(&stmt.values[0]->node)) {
+                        if (LocalVar* lv = findLocal(id->name); lv && (lv->isOwnedHeap || lv->isOwnedConcurrency)) {
+                            emit(encodeABC(OpCode::LoadNull, lv->reg), span.line);
+                        }
+                    }
                 } else if (r != retBase) {
                     if (effectiveRetType == sema::kStringType) {
                         emit(encodeABC(OpCode::StrClone, retBase, r), span.line);
@@ -3448,7 +3620,51 @@ void Compiler::compileProvideStmt(const frontend::ProvideStmt& stmt) {
     compileStmt(*stmt.body);
 }
 
+const Compiler::ClassLayout* Compiler::findBoxedClassLayout(sema::TypeID srcType) const noexcept {
+    sema::TypeID s = sema_->types.unwrapExact(srcType);
+    if (s == sema::kUntypedIntType) s = sema::kIntType;
+    if (s == sema::kUntypedFloatType) s = sema::kDoubleType;
+    std::string_view fqn;
+    if (s == sema::kLongType || s == sema::kUlongType) fqn = "kinet.core.BoxedLong";
+    else if (sema_->types.isInteger(s)) fqn = "kinet.core.BoxedInt";
+    else if (s == sema::kFloatType) fqn = "kinet.core.BoxedFloat";
+    else if (sema_->types.isFloat(s)) fqn = "kinet.core.BoxedDouble";
+    else if (s == sema::kBoolType) fqn = "kinet.core.BoxedBool";
+    else if (s == sema::kStringType) fqn = "kinet.core.BoxedString";
+    if (fqn.empty()) return nullptr;
+    if (auto tid = sema_->types.lookupByFqn(fqn)) {
+        return findLayout(*tid);
+    }
+    return nullptr;
+}
+
+bool Compiler::needsPrimitiveBoxing(sema::TypeID targetType, sema::TypeID srcType) const noexcept {
+    sema::TypeID t = sema_->types.unwrapExact(targetType);
+    while (t != sema::kErrorType) {
+        const auto k = sema_->types.get(t).kind;
+        if (k == sema::TypeKind::Nullable || k == sema::TypeKind::NonNull || k == sema::TypeKind::Exact) {
+            t = sema_->types.get(t).inner;
+        } else {
+            break;
+        }
+    }
+    const auto tk = sema_->types.get(t).kind;
+    if (tk != sema::TypeKind::Template && tk != sema::TypeKind::Intersection) return false;
+    return findBoxedClassLayout(srcType) != nullptr;
+}
+
 void Compiler::emitBoxValueIfNeeded(uint8_t dst, sema::TypeID targetType, uint8_t srcReg, sema::TypeID srcType, uint32_t line) {
+    if (needsPrimitiveBoxing(targetType, srcType)) {
+        if (const ClassLayout* boxLay = findBoxedClassLayout(srcType)) {
+            emit(encodeABx(OpCode::NewObjSafe, dst, boxLay->classIdx), line);
+            if (sema_->types.unwrapExact(srcType) == sema::kStringType) {
+                emit(encodeABC(OpCode::SetFieldStr, dst, srcReg, 0), line);
+            } else {
+                emit(encodeABC(OpCode::SetField, dst, srcReg, 0), line);
+            }
+            return;
+        }
+    }
     const auto& tInfo = sema_->types.get(targetType);
     const auto& sInfo = sema_->types.get(srcType);
 
@@ -4410,6 +4626,118 @@ uint8_t Compiler::compileLambdaExpr(const frontend::LambdaExpr& expr, uint8_t ds
     return dst;
 }
 
+uint8_t Compiler::compileMethodRef(const frontend::Expr& expr,
+                                   const sema::SemaContext::MethodRefTarget& mr,
+                                   uint8_t dst,
+                                   bool allocOwned) {
+    const uint32_t mrId = nextLambdaId_++;
+    const uint16_t clsIdx = static_cast<uint16_t>(module_.classes.size());
+    ClassMetadata meta;
+    meta.name = "$MethodRef#" + std::to_string(mrId);
+    meta.typeId = static_cast<uint32_t>(0x61000000u + mrId);
+    meta.totalSlots = mr.isStatic ? 0 : 1;
+    if (!mr.isStatic) {
+        meta.refFieldOffsets.push_back(0);
+    }
+    if (const ClassLayout* cLay = findLayout(mr.targetContractType)) {
+        meta.baseClassIndices.push_back(cLay->classIdx);
+    }
+    module_.classes.push_back(std::move(meta));
+
+    const auto fnIdx = static_cast<uint16_t>(module_.functions.size());
+    std::string fnName = "$MethodRef#" + std::to_string(mrId) + "::" + std::string(mr.contractMethod->name);
+    module_.funcIndex.emplace(fnName, fnIdx);
+    FunctionChunk fn;
+    fn.name = std::move(fnName);
+    fn.returnSlots = slotWidth(mr.contractMethod->returnType);
+    module_.functions.push_back(std::move(fn));
+
+    const uint16_t vslot = module_.getOrCreateVtableSlot(vtableKey(*mr.contractMethod));
+    auto& vt = module_.classes[clsIdx].vtable;
+    if (vslot >= vt.size()) vt.resize(vslot + 1, 0xFFFFu);
+    vt[vslot] = fnIdx;
+
+    {
+        const auto savedCls = currentClass_;
+        const auto savedMethod = currentMethod_;
+        const size_t savedChunkIdx = static_cast<size_t>(chunk_ - module_.functions.data());
+        const auto savedHasThis = hasThisReg_;
+        const auto savedRegTop = regTop_;
+        const auto savedMaxTempReg = maxTempReg_;
+
+        currentClass_ = nullptr;
+        currentMethod_ = mr.contractMethod;
+        chunk_ = &module_.functions[fnIdx];
+        hasThisReg_ = true;
+        regTop_ = 1;
+        maxTempReg_ = 1;
+
+        uint8_t paramSlots = 1;
+        std::vector<std::pair<uint8_t, uint8_t>> paramRegWidths;
+        for (const auto& p : mr.contractMethod->params) {
+            const uint8_t pw = std::max<uint8_t>(1, slotWidth(p.type));
+            const uint8_t pr = allocRegs(pw);
+            paramRegWidths.push_back({pr, pw});
+            paramSlots = static_cast<uint8_t>(paramSlots + pw);
+        }
+        chunk_->paramSlots = paramSlots;
+
+        const uint8_t retW = slotWidth(mr.contractMethod->returnType);
+        uint8_t argTotal = mr.isStatic ? 0 : 1;
+        for (const auto& pw : paramRegWidths) argTotal = static_cast<uint8_t>(argTotal + pw.second);
+        const uint8_t callBase = allocRegs(std::max<uint8_t>(std::max<uint8_t>(1, retW), argTotal));
+
+        uint8_t cur = callBase;
+        if (!mr.isStatic) {
+            emit(encodeABC(OpCode::GetField, cur, 0, 0), expr.span.line);
+            cur = static_cast<uint8_t>(cur + 1);
+        }
+        for (const auto& [pr, pw] : paramRegWidths) {
+            emit(encodeABC(OpCode::MovN, cur, pr, pw), expr.span.line);
+            cur = static_cast<uint8_t>(cur + pw);
+        }
+
+        const bool canVirtual = !mr.isStatic && !mr.targetMethod->isClassManage && !(mr.targetMethod->decl && mr.targetMethod->decl->isConstructor);
+        if (canVirtual) {
+            const uint16_t tSlot = module_.getOrCreateVtableSlot(vtableKey(*mr.targetMethod));
+            emit(encodeABx(OpCode::CallVirtual, callBase, tSlot), expr.span.line);
+        } else if (auto fit = sigToFuncIdx_.find(mr.targetMethod); fit != sigToFuncIdx_.end()) {
+            emit(encodeABx(OpCode::Call, callBase, fit->second), expr.span.line);
+        }
+
+        if (retW == 0) {
+            emit(encodeABC(OpCode::Ret, 0, 0), expr.span.line);
+        } else {
+            emit(encodeABC(OpCode::Ret, callBase, retW), expr.span.line);
+        }
+        chunk_->maxRegs = std::max<uint8_t>(maxTempReg_, regTop_);
+
+        currentClass_ = savedCls;
+        currentMethod_ = savedMethod;
+        chunk_ = &module_.functions[savedChunkIdx];
+        hasThisReg_ = savedHasThis;
+        regTop_ = savedRegTop;
+        maxTempReg_ = savedMaxTempReg;
+    }
+
+    emit(encodeABx(allocOwned ? OpCode::NewObjOwned : OpCode::NewObjSafe, dst, clsIdx), expr.span.line);
+    if (!mr.isStatic) {
+        const uint8_t savedTop = regTop_;
+        uint8_t recvReg = 0;
+        if (mr.isImplicitThis) {
+            if (outerThisCaptureSlot_) {
+                recvReg = allocRegs(1);
+                emit(encodeABC(OpCode::GetField, recvReg, 0, *outerThisCaptureSlot_), expr.span.line);
+            }
+        } else if (const auto* me = std::get_if<frontend::MemberExpr>(&expr.node)) {
+            recvReg = compileExpr(*me->object);
+        }
+        emit(encodeABC(OpCode::SetField, dst, recvReg, 0), expr.span.line);
+        regTop_ = savedTop;
+    }
+    return dst;
+}
+
 uint8_t Compiler::compileWhen(const frontend::Expr& subject,
                               const std::vector<frontend::WhenBranch>& branches,
                               uint8_t dst,
@@ -4483,14 +4811,27 @@ uint8_t Compiler::compileWhen(const frontend::Expr& subject,
                     } else {
                         emit(encodeABC(OpCode::LoadBool, cmpReg, 0), br.span.line);
                     }
-                } else if (auto found = sema_->types.lookupByName(br.typePattern->name)) {
-                    if (const ClassLayout* lay = findLayout(*found)) {
-                        emit(encodeABC(OpCode::IsInstance, cmpReg, subjReg, static_cast<uint8_t>(lay->classIdx)), br.span.line);
+                } else {
+                    std::optional<sema::TypeID> found;
+                    if (auto rit = sema_->resolvedTypePatterns.find(&*br.typePattern); rit != sema_->resolvedTypePatterns.end()) {
+                        found = rit->second;
+                    } else {
+                        found = sema_->types.lookupByName(br.typePattern->name);
+                    }
+                    if (found) {
+                        if (const ClassLayout* lay = findLayout(*found)) {
+                            if (lay->classIdx <= 255) {
+                                emit(encodeABC(OpCode::IsInstance, cmpReg, subjReg, static_cast<uint8_t>(lay->classIdx)), br.span.line);
+                            } else {
+                                emit(encodeABC(OpCode::Mov, cmpReg, subjReg), br.span.line);
+                                emit(encodeABx(OpCode::IsInstanceWide, cmpReg, static_cast<uint16_t>(lay->classIdx)), br.span.line);
+                            }
+                        } else {
+                            emit(encodeABC(OpCode::LoadBool, cmpReg, 0), br.span.line);
+                        }
                     } else {
                         emit(encodeABC(OpCode::LoadBool, cmpReg, 0), br.span.line);
                     }
-                } else {
-                    emit(encodeABC(OpCode::LoadBool, cmpReg, 0), br.span.line);
                 }
                 skipBranchJumps.push_back(emitJump(OpCode::JmpIfFalse, cmpReg, br.span.line));
                 regTop_ = condSaved;
@@ -4540,7 +4881,12 @@ uint8_t Compiler::compileWhen(const frontend::Expr& subject,
                                     } else {
                                         if (const ClassLayout* lay = findLayout(patType)) {
                                             const uint8_t isInstReg = allocRegs(1);
-                                            emit(encodeABC(OpCode::IsInstance, isInstReg, elReg, static_cast<uint8_t>(lay->classIdx)), elPat->span.line);
+                                            if (lay->classIdx <= 255) {
+                                                emit(encodeABC(OpCode::IsInstance, isInstReg, elReg, static_cast<uint8_t>(lay->classIdx)), elPat->span.line);
+                                            } else {
+                                                emit(encodeABC(OpCode::Mov, isInstReg, elReg), elPat->span.line);
+                                                emit(encodeABx(OpCode::IsInstanceWide, isInstReg, static_cast<uint16_t>(lay->classIdx)), elPat->span.line);
+                                            }
                                             elFailJumps.push_back(emitJump(OpCode::JmpIfFalse, isInstReg, elPat->span.line));
                                         }
                                         if (bindName && *bindName != "_") {
@@ -4735,6 +5081,11 @@ uint8_t Compiler::compileExpr(const frontend::Expr& expr,
     if (t == sema::kUntypedFloatType) t = sema::kDoubleType;
     if (t == sema::kLoopResultType)   t = sema::kBoolType;
 
+    if (auto mrit = sema_->methodRefTargets.find(&expr); mrit != sema_->methodRefTargets.end()) {
+        const uint8_t dst = targetReg.value_or(allocRegs(1));
+        return compileMethodRef(expr, mrit->second, dst, allocOwned);
+    }
+
     if (std::holds_alternative<frontend::BinaryExpr>(expr.node) ||
         std::holds_alternative<frontend::UnaryExpr>(expr.node)) {
         if (t == sema::kBoolType) {
@@ -4759,6 +5110,11 @@ uint8_t Compiler::compileExpr(const frontend::Expr& expr,
     }
 
     if (const auto* ident = std::get_if<frontend::IdentExpr>(&expr.node)) {
+        if (ident->name == "this" && outerThisCaptureSlot_) {
+            const uint8_t dst = targetReg.value_or(allocRegs(1));
+            emit(encodeABC(OpCode::GetField, dst, 0, *outerThisCaptureSlot_), expr.span.line);
+            return dst;
+        }
         if (LocalVar* var = findLocal(ident->name)) {
             if (var->isGlobalStatic) {
                 const uint8_t dst = targetReg.value_or(allocRegs(std::max<uint8_t>(1, var->slots)));
@@ -4809,11 +5165,6 @@ uint8_t Compiler::compileExpr(const frontend::Expr& expr,
                                    static_cast<uint8_t>(acit->second.slotOffset + s)), expr.span.line);
                 }
             }
-            return dst;
-        }
-        if (ident->name == "this" && outerThisCaptureSlot_) {
-            const uint8_t dst = targetReg.value_or(allocRegs(1));
-            emit(encodeABC(OpCode::GetField, dst, 0, *outerThisCaptureSlot_), expr.span.line);
             return dst;
         }
         if (outerThisCaptureClass_) {
@@ -4912,6 +5263,11 @@ uint8_t Compiler::compileExpr(const frontend::Expr& expr,
             const uint8_t dst = targetReg.value_or(allocRegs(std::max<uint8_t>(1, slotWidth(t))));
             return compileZeroArgCall(*sig, hasThisReg_ ? std::optional<uint8_t>(0) : std::nullopt, dst, expr.span, true, &expr);
         }
+        if (sema_->findClassByType(t)) {
+            const uint8_t dst = targetReg.value_or(allocRegs(1));
+            emit(encodeABC(OpCode::LoadNull, dst), expr.span.line);
+            return dst;
+        }
     }
 
     if (const auto* grp = std::get_if<frontend::GroupingExpr>(&expr.node)) {
@@ -4926,7 +5282,7 @@ uint8_t Compiler::compileExpr(const frontend::Expr& expr,
 
     return std::visit(Overloaded{
         [&](const frontend::LiteralExpr& e)      { return compileLiteral(e, dst, t, expr.span); },
-        [&](const frontend::UnaryExpr& e)        { return compileUnary(e, dst, expr.span); },
+        [&](const frontend::UnaryExpr& e)        { return compileUnary(expr, e, dst, expr.span); },
         [&](const frontend::BinaryExpr& e)       { return compileBinary(expr, e, dst, expectedType, expr.span); },
         [&](const frontend::CallExpr& e)         { return compileCall(e, dst, t, allocOwned, expr.span); },
         [&](const frontend::NewExpr& e) {
@@ -4973,7 +5329,10 @@ uint8_t Compiler::compileExpr(const frontend::Expr& expr,
         [&](const frontend::IndexExpr& e) {
             if (auto cit = sema_->resolvedCalls.find(&expr); cit != sema_->resolvedCalls.end() && cit->second) {
                 const sema::MethodSig& sig = *cit->second;
-                if (auto fit = sigToFuncIdx_.find(&sig); fit != sigToFuncIdx_.end() && sig.params.size() == 1) {
+                auto fit = sigToFuncIdx_.find(&sig);
+                const bool useVirtual = sig.isEmbody || fit == sigToFuncIdx_.end() ||
+                                        (!sig.isClassManage && !sig.overrideQualifier.has_value());
+                if (sig.params.size() == 1 && (useVirtual || fit != sigToFuncIdx_.end())) {
                     const uint8_t savedTop = regTop_;
                     const uint8_t pW = std::max<uint8_t>(1, slotWidth(sig.params[0].type));
                     const uint8_t rW = slotWidth(sig.returnType);
@@ -4985,14 +5344,47 @@ uint8_t Compiler::compileExpr(const frontend::Expr& expr,
                         if (sig.params[0].type == sema::kStringType) emit(encodeABC(OpCode::StrClone, static_cast<uint8_t>(callBase + 1), iReg), expr.span.line);
                         else emit(encodeABC(OpCode::MovN, static_cast<uint8_t>(callBase + 1), iReg, pW), expr.span.line);
                     }
-                    emit(encodeABx(OpCode::Call, callBase, fit->second), expr.span.line);
+                    if (useVirtual) {
+                        const uint16_t vslot = module_.getOrCreateVtableSlot(vtableKey(sig));
+                        emit(encodeABx(OpCode::CallVirtual, callBase, vslot), expr.span.line);
+                    } else {
+                        emit(encodeABx(OpCode::Call, callBase, fit->second), expr.span.line);
+                    }
                     if (rW > 0 && dst != callBase) emit(encodeABC(OpCode::MovN, dst, callBase, rW), expr.span.line);
                     regTop_ = savedTop;
                     return dst;
                 }
             }
             const sema::TypeID objType = exprType(*e.object);
-            const sema::TypeInfo& oInfo = sema_->types.get(objType);
+            const sema::TypeInfo& oInfo = sema_->types.get(sema_->types.unwrapExact(objType));
+            if (oInfo.kind == sema::TypeKind::BitInt) {
+                const uint8_t savedTop = regTop_;
+                const uint8_t objReg = compileExpr(*e.object);
+                const uint8_t idxReg = compileExpr(*e.index, std::nullopt, sema::kIntType);
+                const uint8_t zeroReg = allocRegs(1);
+                const uint8_t limReg = allocRegs(1);
+                const uint8_t cmpReg = allocRegs(1);
+                emitIntConst(zeroReg, 0, expr.span.line);
+                emitIntConst(limReg, static_cast<int64_t>(oInfo.bitWidth), expr.span.line);
+                emit(encodeABC(OpCode::CmpLtI64, cmpReg, idxReg, zeroReg), expr.span.line);
+                const size_t oobLo = emitJump(OpCode::JmpIfTrue, cmpReg, expr.span.line);
+                emit(encodeABC(OpCode::CmpGeI64, cmpReg, idxReg, limReg), expr.span.line);
+                const size_t oobHi = emitJump(OpCode::JmpIfTrue, cmpReg, expr.span.line);
+                const size_t okJmp = emitJump(OpCode::Jmp, 0, expr.span.line);
+                patchJump(oobLo, chunk_->code.size());
+                patchJump(oobHi, chunk_->code.size());
+                const uint8_t errReg = allocRegs(1);
+                const uint16_t errK = module_.constants.addString("Bit index out of bounds for " + oInfo.name);
+                emit(encodeABx(OpCode::LoadKStr, errReg, errK), expr.span.line);
+                emit(encodeABC(OpCode::Throw, errReg), expr.span.line);
+                patchJump(okJmp, chunk_->code.size());
+                const uint8_t oneReg = allocRegs(1);
+                emitIntConst(oneReg, 1, expr.span.line);
+                emit(encodeABC(OpCode::ShrI64, dst, objReg, idxReg), expr.span.line);
+                emit(encodeABC(OpCode::BandI64, dst, dst, oneReg), expr.span.line);
+                regTop_ = savedTop;
+                return dst;
+            }
             if (oInfo.kind == sema::TypeKind::Tuple) {
                 size_t idx = 0;
                 if (const auto* lit = std::get_if<frontend::LiteralExpr>(&e.index->node)) {
@@ -5167,6 +5559,11 @@ uint8_t Compiler::compileExpr(const frontend::Expr& expr,
             }
 
             if (e.member == "len" && !sema_->resolvedCalls.contains(&expr)) {
+                const sema::TypeInfo& lenObjInfo = sema_->types.get(sema_->types.unwrapExact(objType));
+                if (lenObjInfo.kind == sema::TypeKind::BitInt) {
+                    emitIntConst(dst, static_cast<int64_t>(lenObjInfo.bitWidth), expr.span.line);
+                    return dst;
+                }
                 const uint8_t savedTop = regTop_;
                 const uint8_t objReg = compileExpr(*e.object);
                 std::optional<size_t> skipNull;
@@ -5219,6 +5616,13 @@ uint8_t Compiler::compileExpr(const frontend::Expr& expr,
                 }
                 emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::ValueHashCode)), expr.span.line);
                 if (dst != callBase) emit(encodeABC(OpCode::Mov, dst, callBase), expr.span.line);
+                regTop_ = savedTop;
+                return dst;
+            }
+            if (e.member == "toString" && !sema_->resolvedCalls.contains(&expr)) {
+                const uint8_t savedTop = regTop_;
+                const uint8_t vReg = compileExpr(*e.object, std::nullopt, objType, false);
+                emitToString(dst, vReg, objType, expr.span.line);
                 regTop_ = savedTop;
                 return dst;
             }
@@ -5348,7 +5752,11 @@ uint8_t Compiler::compileExpr(const frontend::Expr& expr,
             return dst;
         },
         [&](const auto&) {
-            reportError("Expression kind not yet implemented in VM", expr.span);
+            std::string extra = "variant=" + std::to_string(expr.node.index());
+            if (const auto* id = std::get_if<frontend::IdentExpr>(&expr.node)) {
+                extra += " ident='" + std::string(id->name) + "'";
+            }
+            reportError("Expression kind not yet implemented in VM (" + extra + ")", expr.span);
             return dst;
         }
     }, expr.node);
@@ -5390,9 +5798,32 @@ uint8_t Compiler::compileLiteral(const frontend::LiteralExpr& expr,
     }
 }
 
-uint8_t Compiler::compileUnary(const frontend::UnaryExpr& expr, uint8_t dst, core::Span span) {
+uint8_t Compiler::compileUnary(const frontend::Expr& exprNode, const frontend::UnaryExpr& expr, uint8_t dst, core::Span span) {
     const sema::TypeID t = exprType(*expr.operand);
     const bool isFloat = sema_->types.isFloat(t);
+
+    if (auto cit = sema_->resolvedCalls.find(&exprNode); cit != sema_->resolvedCalls.end() && cit->second) {
+        const sema::MethodSig& sig = *cit->second;
+        auto fit = sigToFuncIdx_.find(&sig);
+        const bool useVirtual = sig.isEmbody || fit == sigToFuncIdx_.end() ||
+                                (!sig.isClassManage && !sig.overrideQualifier.has_value());
+        if (sig.params.empty() && (useVirtual || fit != sigToFuncIdx_.end())) {
+            const uint8_t savedTop = regTop_;
+            const uint8_t rW = slotWidth(sig.returnType);
+            const uint8_t callBase = allocRegs(std::max<uint8_t>(1, rW));
+            const uint8_t opReg = compileExpr(*expr.operand, callBase);
+            if (opReg != callBase) emit(encodeABC(OpCode::Mov, callBase, opReg), span.line);
+            if (useVirtual) {
+                const uint16_t vslot = module_.getOrCreateVtableSlot(vtableKey(sig));
+                emit(encodeABx(OpCode::CallVirtual, callBase, vslot), span.line);
+            } else {
+                emit(encodeABx(OpCode::Call, callBase, fit->second), span.line);
+            }
+            if (rW > 0 && dst != callBase) emit(encodeABC(OpCode::MovN, dst, callBase, rW), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+    }
 
     if (expr.op == frontend::TokenKind::PlusPlus || expr.op == frontend::TokenKind::MinusMinus) {
         const uint8_t savedTop = regTop_;
@@ -5485,7 +5916,107 @@ uint8_t Compiler::compileBinary(const frontend::Expr& exprNode,
             return dst;
         }
         if (const auto* idxExpr = std::get_if<frontend::IndexExpr>(&expr.left->node)) {
+            if (auto cit = sema_->resolvedCalls.find(&exprNode); cit != sema_->resolvedCalls.end() && cit->second) {
+                const sema::MethodSig& sig = *cit->second;
+                auto fit = sigToFuncIdx_.find(&sig);
+                const bool useVirtual = sig.isEmbody || fit == sigToFuncIdx_.end() ||
+                                        (!sig.isClassManage && !sig.overrideQualifier.has_value());
+                if (sig.params.size() == 2 && (useVirtual || fit != sigToFuncIdx_.end())) {
+                    const uint8_t savedTop = regTop_;
+                    const uint8_t kW = std::max<uint8_t>(1, slotWidth(sig.params[0].type));
+                    const uint8_t vW = std::max<uint8_t>(1, slotWidth(sig.params[1].type));
+                    const uint8_t rW = slotWidth(sig.returnType);
+                    const uint8_t callBase = allocRegs(std::max<uint8_t>(static_cast<uint8_t>(1 + kW + vW), rW));
+                    const uint8_t oReg = compileExpr(*idxExpr->object, callBase);
+                    if (oReg != callBase) emit(encodeABC(OpCode::Mov, callBase, oReg), span.line);
+                    const uint8_t kReg = compileExpr(*idxExpr->index, static_cast<uint8_t>(callBase + 1), sig.params[0].type);
+                    if (kReg != static_cast<uint8_t>(callBase + 1)) {
+                        if (sig.params[0].type == sema::kStringType) emit(encodeABC(OpCode::StrClone, static_cast<uint8_t>(callBase + 1), kReg), span.line);
+                        else emit(encodeABC(OpCode::MovN, static_cast<uint8_t>(callBase + 1), kReg, kW), span.line);
+                    }
+                    const uint8_t vSlot = static_cast<uint8_t>(callBase + 1 + kW);
+                    const uint8_t vReg = compileExpr(*expr.right, vSlot, sig.params[1].type);
+                    if (vReg != vSlot) {
+                        if (sig.params[1].type == sema::kStringType) emit(encodeABC(OpCode::StrClone, vSlot, vReg), span.line);
+                        else emit(encodeABC(OpCode::MovN, vSlot, vReg, vW), span.line);
+                    }
+                    if (useVirtual) {
+                        const uint16_t vslot = module_.getOrCreateVtableSlot(vtableKey(sig));
+                        emit(encodeABx(OpCode::CallVirtual, callBase, vslot), span.line);
+                    } else {
+                        emit(encodeABx(OpCode::Call, callBase, fit->second), span.line);
+                    }
+                    if (rW > 0 && dst != callBase) emit(encodeABC(OpCode::MovN, dst, callBase, rW), span.line);
+                    regTop_ = savedTop;
+                    return dst;
+                }
+            }
             const uint8_t savedTop = regTop_;
+            const sema::TypeID objType = exprType(*idxExpr->object);
+            const sema::TypeInfo& objInfo = sema_->types.get(sema_->types.unwrapExact(objType));
+            if (objInfo.kind == sema::TypeKind::BitInt) {
+                const uint8_t objReg = compileExpr(*idxExpr->object);
+                const uint8_t idxReg = compileExpr(*idxExpr->index, std::nullopt, sema::kIntType);
+                const uint8_t valReg = compileExpr(*expr.right, std::nullopt, sema::kIntType);
+                const uint8_t zeroReg = allocRegs(1);
+                const uint8_t limReg = allocRegs(1);
+                const uint8_t cmpReg = allocRegs(1);
+                emitIntConst(zeroReg, 0, span.line);
+                emitIntConst(limReg, static_cast<int64_t>(objInfo.bitWidth), span.line);
+                emit(encodeABC(OpCode::CmpLtI64, cmpReg, idxReg, zeroReg), span.line);
+                const size_t oobLo = emitJump(OpCode::JmpIfTrue, cmpReg, span.line);
+                emit(encodeABC(OpCode::CmpGeI64, cmpReg, idxReg, limReg), span.line);
+                const size_t oobHi = emitJump(OpCode::JmpIfTrue, cmpReg, span.line);
+                const size_t okJmp = emitJump(OpCode::Jmp, 0, span.line);
+                patchJump(oobLo, chunk_->code.size());
+                patchJump(oobHi, chunk_->code.size());
+                const uint8_t errReg = allocRegs(1);
+                const uint16_t errK = module_.constants.addString("Bit index out of bounds for " + objInfo.name);
+                emit(encodeABx(OpCode::LoadKStr, errReg, errK), span.line);
+                emit(encodeABC(OpCode::Throw, errReg), span.line);
+                patchJump(okJmp, chunk_->code.size());
+
+                const uint8_t oneReg = allocRegs(1);
+                const uint8_t maskReg = allocRegs(1);
+                const uint8_t curBitReg = allocRegs(1);
+                const uint8_t newBitReg = allocRegs(1);
+                const uint8_t resReg = allocRegs(1);
+                emitIntConst(oneReg, 1, span.line);
+                emit(encodeABC(OpCode::ShlI64, maskReg, oneReg, idxReg), span.line);
+                emit(encodeABC(OpCode::BandI64, curBitReg, objReg, maskReg), span.line);
+                emit(encodeABC(OpCode::SubI64, resReg, objReg, curBitReg), span.line);
+                emit(encodeABC(OpCode::BandI64, newBitReg, valReg, oneReg), span.line);
+                emit(encodeABC(OpCode::ShlI64, newBitReg, newBitReg, idxReg), span.line);
+                emit(encodeABC(OpCode::BorI64, resReg, resReg, newBitReg), span.line);
+                emitBitIntNormalize(resReg, objType, span.line);
+
+                if (const auto* id = std::get_if<frontend::IdentExpr>(&idxExpr->object->node)) {
+                    if (LocalVar* lv = findLocal(id->name)) {
+                        emit(encodeABC(OpCode::Mov, lv->reg, resReg), span.line);
+                    } else if (hasThisReg_ && currentClass_) {
+                        if (const FieldLayout* fl = findFieldLayout(currentClass_->typeId, id->name)) {
+                            if (fl->bitFieldIdx >= 0) {
+                                emit(encodeABC(OpCode::SetBits, 0, resReg, static_cast<uint8_t>(fl->bitFieldIdx)), span.line);
+                            } else {
+                                emit(encodeABC(OpCode::SetField, 0, resReg, static_cast<uint8_t>(fl->slotOffset + thisFieldOffset_)), span.line);
+                            }
+                        }
+                    }
+                } else if (const auto* mem = std::get_if<frontend::MemberExpr>(&idxExpr->object->node)) {
+                    const sema::TypeID recvType = exprType(*mem->object);
+                    if (const FieldLayout* fl = findFieldLayout(recvType, mem->member)) {
+                        const uint8_t recvReg = compileExpr(*mem->object);
+                        if (fl->bitFieldIdx >= 0) {
+                            emit(encodeABC(OpCode::SetBits, recvReg, resReg, static_cast<uint8_t>(fl->bitFieldIdx)), span.line);
+                        } else {
+                            emit(encodeABC(OpCode::SetField, recvReg, resReg, static_cast<uint8_t>(fl->slotOffset)), span.line);
+                        }
+                    }
+                }
+                if (dst != resReg) emit(encodeABC(OpCode::Mov, dst, resReg), span.line);
+                regTop_ = savedTop;
+                return dst;
+            }
             const sema::TypeID elemType = exprType(*expr.left);
             const uint8_t arrReg = compileExpr(*idxExpr->object);
             const uint8_t idxReg = compileExpr(*idxExpr->index, std::nullopt, sema::kIntType);
@@ -5609,7 +6140,8 @@ uint8_t Compiler::compileBinary(const frontend::Expr& exprNode,
                                      (sema_->types.get(varCopy.type).kind == sema::TypeKind::Exceptional &&
                                       sema_->types.get(rhsT).kind != sema::TypeKind::Exceptional) ||
                                      (sema_->types.get(varCopy.type).kind != sema::TypeKind::Exceptional &&
-                                      sema_->types.get(rhsT).kind == sema::TypeKind::Exceptional);
+                                      sema_->types.get(rhsT).kind == sema::TypeKind::Exceptional) ||
+                                     needsPrimitiveBoxing(varCopy.type, rhsT);
                 const sema::ClassSymbol* rhsFrameCls = sema_->findClassByType(varCopy.type);
                 const bool isFrameVar = rhsFrameCls && rhsFrameCls->isFrame;
                 if (isFrameVar) {
@@ -5640,6 +6172,7 @@ uint8_t Compiler::compileBinary(const frontend::Expr& exprNode,
                     }
                 }
             }
+            emitBitIntNormalize(varCopy.reg, varCopy.type, span.line);
             regTop_ = savedTop;
             return varCopy.reg;
         }
@@ -5696,6 +6229,7 @@ uint8_t Compiler::compileBinary(const frontend::Expr& exprNode,
                         emit(encodeABC(OpCode::GetField, oldReg, 0, actualOff), span.line);
                         emitDestroyAndFree(oldReg, fl->type, span.line);
                     }
+                    emitBitIntNormalize(valReg, fl->type, span.line);
                     emit(encodeABC(OpCode::SetField, 0, valReg, actualOff), span.line);
                     if (fieldOwned && isHeapRefType(fl->type) && rhsId) {
                         if (LocalVar* rhsLv = findLocal(rhsId->name); rhsLv && rhsLv->isOwnedHeap) {
@@ -5820,7 +6354,9 @@ uint8_t Compiler::compileBinary(const frontend::Expr& exprNode,
         if (auto rit = sema_->resolvedCalls.find(&exprNode); rit != sema_->resolvedCalls.end() && rit->second) {
             const sema::MethodSig* opSig = rit->second;
             auto fit = sigToFuncIdx_.find(opSig);
-            if (fit != sigToFuncIdx_.end()) {
+            const bool useVirtual = opSig->isEmbody || fit == sigToFuncIdx_.end() ||
+                                    (!opSig->isClassManage && !opSig->overrideQualifier.has_value());
+            if (opSig->params.size() == 1 && (useVirtual || fit != sigToFuncIdx_.end())) {
                 const sema::TypeID lType = exprType(*expr.left);
                 const uint8_t w = std::max<uint8_t>(1, slotWidth(lType));
                 const uint8_t rW = std::max<uint8_t>(1, slotWidth(opSig->params[0].type));
@@ -5833,7 +6369,12 @@ uint8_t Compiler::compileBinary(const frontend::Expr& exprNode,
                 if (rReg != static_cast<uint8_t>(callBase + 1)) {
                     emit(encodeABC(OpCode::MovN, static_cast<uint8_t>(callBase + 1), rReg, rW), span.line);
                 }
-                emit(encodeABx(OpCode::Call, callBase, fit->second), span.line);
+                if (useVirtual) {
+                    const uint16_t vslot = module_.getOrCreateVtableSlot(vtableKey(*opSig));
+                    emit(encodeABx(OpCode::CallVirtual, callBase, vslot), span.line);
+                } else {
+                    emit(encodeABx(OpCode::Call, callBase, fit->second), span.line);
+                }
 
                 if (const auto* memExpr = std::get_if<frontend::MemberExpr>(&expr.left->node)) {
                     const sema::TypeID objType = exprType(*memExpr->object);
@@ -6031,7 +6572,10 @@ uint8_t Compiler::compileBinary(const frontend::Expr& exprNode,
 
     if (auto cit = sema_->resolvedCalls.find(&exprNode); cit != sema_->resolvedCalls.end() && cit->second) {
         const sema::MethodSig& sig = *cit->second;
-        if (auto fit = sigToFuncIdx_.find(&sig); fit != sigToFuncIdx_.end() && sig.params.size() == 1) {
+        auto fit = sigToFuncIdx_.find(&sig);
+        const bool useVirtual = sig.isEmbody || fit == sigToFuncIdx_.end() ||
+                                (!sig.isClassManage && !sig.overrideQualifier.has_value());
+        if (sig.params.size() == 1 && (useVirtual || fit != sigToFuncIdx_.end())) {
             const uint8_t savedTop = regTop_;
             const uint8_t pW = std::max<uint8_t>(1, slotWidth(sig.params[0].type));
             const uint8_t rW = slotWidth(sig.returnType);
@@ -6043,7 +6587,12 @@ uint8_t Compiler::compileBinary(const frontend::Expr& exprNode,
                 if (sig.params[0].type == sema::kStringType) emit(encodeABC(OpCode::StrClone, static_cast<uint8_t>(callBase + 1), rReg), span.line);
                 else emit(encodeABC(OpCode::MovN, static_cast<uint8_t>(callBase + 1), rReg, pW), span.line);
             }
-            emit(encodeABx(OpCode::Call, callBase, fit->second), span.line);
+            if (useVirtual) {
+                const uint16_t vslot = module_.getOrCreateVtableSlot(vtableKey(sig));
+                emit(encodeABx(OpCode::CallVirtual, callBase, vslot), span.line);
+            } else {
+                emit(encodeABx(OpCode::Call, callBase, fit->second), span.line);
+            }
             if (rW > 0 && dst != callBase) emit(encodeABC(OpCode::MovN, dst, callBase, rW), span.line);
             regTop_ = savedTop;
             return dst;
@@ -6076,6 +6625,26 @@ uint8_t Compiler::compileBinary(const frontend::Expr& exprNode,
         return dst;
     }
 
+    if ((expr.op == TokenKind::Less || expr.op == TokenKind::LessEq ||
+         expr.op == TokenKind::Greater || expr.op == TokenKind::GreaterEq) &&
+        lType == sema::kStringType && rType == sema::kStringType) {
+        const uint8_t callBase = allocRegs(static_cast<uint8_t>(kStringSlots * 2));
+        emit(encodeABC(OpCode::StrClone, callBase, lReg), span.line);
+        emit(encodeABC(OpCode::StrClone, static_cast<uint8_t>(callBase + kStringSlots), rReg), span.line);
+        emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::StringCompare)), span.line);
+        const uint8_t zeroReg = allocRegs(1);
+        emitIntConst(zeroReg, 0, span.line);
+        OpCode cmpOp = OpCode::CmpLtI64;
+        if (expr.op == TokenKind::LessEq) cmpOp = OpCode::CmpLeI64;
+        else if (expr.op == TokenKind::Greater) cmpOp = OpCode::CmpGtI64;
+        else if (expr.op == TokenKind::GreaterEq) cmpOp = OpCode::CmpGeI64;
+        emit(encodeABC(cmpOp, dst, callBase, zeroReg), span.line);
+        if (lReg >= savedTop) emit(encodeABC(OpCode::StrFree, lReg), span.line);
+        if (rReg >= savedTop) emit(encodeABC(OpCode::StrFree, rReg), span.line);
+        regTop_ = savedTop;
+        return dst;
+    }
+
     const bool isFloat = sema_->types.isFloat(opType);
     OpCode op = OpCode::Nop;
     switch (expr.op) {
@@ -6099,6 +6668,12 @@ uint8_t Compiler::compileBinary(const frontend::Expr& exprNode,
     }
 
     emit(encodeABC(op, dst, lReg, rReg), span.line);
+    if (!isFloat && (op == OpCode::AddI64 || op == OpCode::SubI64 || op == OpCode::MulI64 ||
+                     op == OpCode::DivI64 || op == OpCode::ModI64 || op == OpCode::PowI64 ||
+                     op == OpCode::BandI64 || op == OpCode::BorI64 || op == OpCode::ShlI64 ||
+                     op == OpCode::ShrI64)) {
+        emitBitIntNormalize(dst, opType, span.line);
+    }
     regTop_ = savedTop;
     return dst;
 }
@@ -6689,6 +7264,8 @@ uint8_t Compiler::compileCall(const frontend::CallExpr& expr,
         const auto aKind = sema_->types.get(unwrapped).kind;
         const bool useToString =
             (unwrapped == sema::kNullType) ||
+            (aKind == sema::TypeKind::Intersection) ||
+            (aKind == sema::TypeKind::Self) ||
             (aKind == sema::TypeKind::Nullable &&
              (sema_->types.get(unwrapped).inner == sema::kStringType ||
               isHeapRefType(sema_->types.get(unwrapped).inner))) ||
@@ -6894,7 +7471,8 @@ uint8_t Compiler::compileMethodCallWithRecv(const sema::MethodSig& sig,
                 (sema_->types.get(sig.params[p].type).kind == sema::TypeKind::Union &&
                  sema_->types.get(argT).kind != sema::TypeKind::Union) ||
                 (sema_->types.get(sig.params[p].type).kind == sema::TypeKind::Exceptional &&
-                 sema_->types.get(argT).kind != sema::TypeKind::Exceptional);
+                 sema_->types.get(argT).kind != sema::TypeKind::Exceptional) ||
+                needsPrimitiveBoxing(sig.params[p].type, argT);
             const uint8_t r = compileExpr(*argExpr, needArgBox ? std::nullopt : std::optional<uint8_t>(cursor), sig.params[p].type, argOwned);
             if (needArgBox) {
                 emitBoxValueIfNeeded(cursor, sig.params[p].type, r, argT, span.line);
@@ -7197,7 +7775,13 @@ uint8_t Compiler::compileCast(const frontend::Expr& fullExpr,
         }
         const sema::TypeID fromT = exprType(*expr.expr);
         if (sema_->types.get(fromT).kind == sema::TypeKind::Union) {
-            if (auto found = sema_->types.lookupByName(expr.targetType.name)) {
+            std::optional<sema::TypeID> found;
+        if (auto rit = sema_->resolvedTypePatterns.find(&expr.targetType); rit != sema_->resolvedTypePatterns.end()) {
+            found = rit->second;
+        } else {
+            found = sema_->types.lookupByName(expr.targetType.name);
+        }
+        if (found) {
                 const uint8_t savedTop = regTop_;
                 const uint8_t srcReg = compileExpr(*expr.expr);
                 const uint8_t tagReg = allocRegs(1);
@@ -7207,15 +7791,22 @@ uint8_t Compiler::compileCast(const frontend::Expr& fullExpr,
                 return dst;
             }
         }
-        if (auto found = sema_->types.lookupByName(expr.targetType.name)) {
+        std::optional<sema::TypeID> found;
+        if (auto rit = sema_->resolvedTypePatterns.find(&expr.targetType); rit != sema_->resolvedTypePatterns.end()) {
+            found = rit->second;
+        } else {
+            found = sema_->types.lookupByName(expr.targetType.name);
+        }
+        if (found) {
             if (const ClassLayout* lay = findLayout(*found)) {
-                if (lay->classIdx > 255) {
-                    reportError("Class index exceeds 8-bit IsInstance limit", span);
-                    return dst;
-                }
                 const uint8_t savedTop = regTop_;
                 const uint8_t srcReg = compileExpr(*expr.expr);
-                emit(encodeABC(OpCode::IsInstance, dst, srcReg, static_cast<uint8_t>(lay->classIdx)), span.line);
+                if (lay->classIdx <= 255) {
+                    emit(encodeABC(OpCode::IsInstance, dst, srcReg, static_cast<uint8_t>(lay->classIdx)), span.line);
+                } else {
+                    emit(encodeABC(OpCode::Mov, dst, srcReg), span.line);
+                    emit(encodeABx(OpCode::IsInstanceWide, dst, static_cast<uint16_t>(lay->classIdx)), span.line);
+                }
                 regTop_ = savedTop;
                 return dst;
             }
@@ -7240,7 +7831,13 @@ uint8_t Compiler::compileCast(const frontend::Expr& fullExpr,
     }
     sema::TypeID target = exprType(fullExpr);
     if (target == sema::kErrorType) {
-        if (auto found = sema_->types.lookupByName(expr.targetType.name)) {
+        std::optional<sema::TypeID> found;
+        if (auto rit = sema_->resolvedTypePatterns.find(&expr.targetType); rit != sema_->resolvedTypePatterns.end()) {
+            found = rit->second;
+        } else {
+            found = sema_->types.lookupByName(expr.targetType.name);
+        }
+        if (found) {
             target = *found;
         }
     }
@@ -7266,7 +7863,15 @@ uint8_t Compiler::compileCast(const frontend::Expr& fullExpr,
         };
         const sema::TypeID fromBase = unwrapNull(fromType);
         const sema::TypeID toBase = unwrapNull(target);
-        if (sema_->types.isFloat(toBase) && sema_->types.isInteger(fromBase)) {
+        const auto fk = sema_->types.get(fromBase).kind;
+        if ((fk == sema::TypeKind::Template || fk == sema::TypeKind::Intersection) &&
+            (sema_->types.isNumeric(toBase) || toBase == sema::kBoolType || toBase == sema::kStringType)) {
+            if (toBase == sema::kStringType) {
+                emit(encodeABC(OpCode::GetFieldStr, dst, srcReg, 0), span.line);
+            } else {
+                emit(encodeABC(OpCode::GetField, dst, srcReg, 0), span.line);
+            }
+        } else if (sema_->types.isFloat(toBase) && sema_->types.isInteger(fromBase)) {
             emit(encodeABC(OpCode::I64ToF64, dst, srcReg), span.line);
         } else if (sema_->types.isInteger(toBase) && sema_->types.isFloat(fromBase)) {
             emit(encodeABC(OpCode::F64ToI64, dst, srcReg), span.line);
@@ -7431,6 +8036,7 @@ uint8_t Compiler::compileHostCall(const sema::MethodSig& sig,
         else if (fn == "bit")            hostId = HostFuncId::TypesBit;
         else if (fn == "sbit")           hostId = HostFuncId::TypesSbit;
         else if (fn == "classesWithMark")hostId = HostFuncId::TypesClassesWithMark;
+        else if (fn == "forName")        hostId = HostFuncId::TypesForName;
     }
     else if (cls == "CompileClass" || cls == "Class" || cls == "TypeMeta") {
         if (fn == "fqn")                  hostId = HostFuncId::ClassFqn;
@@ -7478,6 +8084,7 @@ uint8_t Compiler::compileHostCall(const sema::MethodSig& sig,
         else if (fn == "equals")          hostId = HostFuncId::ClassEquals;
         else if (cls == "Class" && fn == "fieldsWithMark")  hostId = HostFuncId::ClassFieldsWithMark;
         else if (cls == "Class" && fn == "methodsWithMark") hostId = HostFuncId::ClassMethodsWithMark;
+        else if (cls == "Class" && fn == "newPrototype")    hostId = HostFuncId::ClassNewPrototype;
         else if (cls == "Class" && fn == "newInstance") {
             const uint8_t savedTop = regTop_;
             const uint8_t w = allocRegs(2);
@@ -7495,14 +8102,15 @@ uint8_t Compiler::compileHostCall(const sema::MethodSig& sig,
                 const sema::TypeID innerTid = sema_->types.unwrapExact(
                     expInfo.kind == sema::TypeKind::Nullable ? expInfo.inner : expectedRetType);
                 if (const ClassLayout* lay = findLayout(innerTid)) {
-                    if (lay->classIdx > 255) {
-                        reportError("Class index exceeds 8-bit IsInstance limit", span);
-                    } else {
-                        const uint8_t chkReg = allocRegs(1);
+                    const uint8_t chkReg = allocRegs(1);
+                    if (lay->classIdx <= 255) {
                         emit(encodeABC(OpCode::IsInstance, chkReg, dst, static_cast<uint8_t>(lay->classIdx)), span.line);
-                        emit(encodeAsBx(OpCode::JmpIfTrue, chkReg, 1), span.line);
-                        emit(encodeABC(OpCode::LoadNull, dst), span.line);
+                    } else {
+                        emit(encodeABC(OpCode::Mov, chkReg, dst), span.line);
+                        emit(encodeABx(OpCode::IsInstanceWide, chkReg, static_cast<uint16_t>(lay->classIdx)), span.line);
                     }
+                    emit(encodeAsBx(OpCode::JmpIfTrue, chkReg, 1), span.line);
+                    emit(encodeABC(OpCode::LoadNull, dst), span.line);
                 }
             }
             regTop_ = savedTop;
@@ -7538,6 +8146,10 @@ uint8_t Compiler::compileHostCall(const sema::MethodSig& sig,
         else if (fn == "isChain")        hostId = HostFuncId::FieldIsChain;
         else if (fn == "methodBuilder")  hostId = HostFuncId::ClassMethodBuilder;
         else if (fn == "hasInitializer") hostId = HostFuncId::FieldHasInitializer;
+        else if (cls == "RuntimeField" && fn == "getValue")  hostId = HostFuncId::FieldGetValue;
+        else if (cls == "RuntimeField" && fn == "setValue")  hostId = HostFuncId::FieldSetValue;
+        else if (cls == "RuntimeField" && fn == "getString") hostId = HostFuncId::FieldGetString;
+        else if (cls == "RuntimeField" && fn == "setString") hostId = HostFuncId::FieldSetString;
         else if (fn == "setLock")        hostId = HostFuncId::FieldSetLock;
         else if (fn == "setClassManage") hostId = HostFuncId::FieldSetClassManage;
         else if (fn == "setAccess")      hostId = HostFuncId::FieldSetAccess;
@@ -7546,6 +8158,7 @@ uint8_t Compiler::compileHostCall(const sema::MethodSig& sig,
         else if (fn == "setInitializer") hostId = HostFuncId::FieldSetInitializer;
         else if (fn == "addMark")        hostId = isMarkParam(0) ? HostFuncId::FieldAddMarkObj : HostFuncId::FieldAddMarkClass;
         else if (fn == "select")         hostId = sig.params.empty() ? HostFuncId::FieldSelectZero : HostFuncId::FieldSelect;
+        else if (fn == "set")            hostId = (sig.params.size() == 1) ? HostFuncId::FieldSetZero : HostFuncId::FieldSet;
         else if (fn == "register")       hostId = HostFuncId::FieldRegister;
     }
     else if (cls == "CompileMethod" || cls == "RuntimeMethod" || cls == "MethodMeta") {
@@ -7583,6 +8196,80 @@ uint8_t Compiler::compileHostCall(const sema::MethodSig& sig,
         else if (fn == "appendBody")             hostId = HostFuncId::MethodAppendBody;
         else if (fn == "replaceBody")            hostId = HostFuncId::MethodReplaceBody;
         else if (fn == "register")               hostId = HostFuncId::MethodRegister;
+        else if (fn == "isAllowInfinite")        hostId = HostFuncId::MethodIsAllowInfinite;
+        else if (fn == "setAllowInfinite")       hostId = HostFuncId::MethodSetAllowInfinite;
+        else if (fn == "invoke" && cls == "RuntimeMethod") {
+            const uint8_t savedTop = regTop_;
+            const uint8_t w = allocRegs(17);
+            if (receiverReg) {
+                emit(encodeABC(OpCode::Mov, w, *receiverReg), span.line);
+            } else {
+                emit(encodeAsBx(OpCode::LoadI16, w, 0), span.line);
+            }
+            if (args && !args->empty() && (*args)[0].value) {
+                const uint8_t tReg = compileExpr(*(*args)[0].value, static_cast<uint8_t>(w + 1), sema::kAnyType, false);
+                if (tReg != static_cast<uint8_t>(w + 1)) emit(encodeABC(OpCode::Mov, static_cast<uint8_t>(w + 1), tReg), span.line);
+            } else {
+                emit(encodeABC(OpCode::LoadNull, static_cast<uint8_t>(w + 1)), span.line);
+            }
+            if (args && args->size() >= 2 && (*args)[1].value) {
+                const uint8_t aReg = compileExpr(*(*args)[1].value, static_cast<uint8_t>(w + 2), sema::kAnyType, false);
+                if (aReg != static_cast<uint8_t>(w + 2)) emit(encodeABC(OpCode::Mov, static_cast<uint8_t>(w + 2), aReg), span.line);
+            } else {
+                emit(encodeABC(OpCode::LoadNull, static_cast<uint8_t>(w + 2)), span.line);
+            }
+            emit(encodeABx(OpCode::HostCall, w, static_cast<uint16_t>(HostFuncId::MethodInvoke)), span.line);
+            emit(encodeABC(OpCode::CallDyn, w, static_cast<uint8_t>(w + 16)), span.line);
+            emit(encodeABC(OpCode::Mov, dst, w), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        else if (fn == "invokeStr" && cls == "RuntimeMethod") {
+            const uint8_t savedTop = regTop_;
+            const uint8_t w = allocRegs(17);
+            if (receiverReg) {
+                emit(encodeABC(OpCode::Mov, w, *receiverReg), span.line);
+            } else {
+                emit(encodeAsBx(OpCode::LoadI16, w, 0), span.line);
+            }
+            if (args && !args->empty() && (*args)[0].value) {
+                const uint8_t tReg = compileExpr(*(*args)[0].value, static_cast<uint8_t>(w + 1), sema::kAnyType, false);
+                if (tReg != static_cast<uint8_t>(w + 1)) emit(encodeABC(OpCode::Mov, static_cast<uint8_t>(w + 1), tReg), span.line);
+            } else {
+                emit(encodeABC(OpCode::LoadNull, static_cast<uint8_t>(w + 1)), span.line);
+            }
+            if (args && args->size() >= 2 && (*args)[1].value) {
+                const uint8_t sReg = compileExpr(*(*args)[1].value, static_cast<uint8_t>(w + 2), sema::kStringType, false);
+                if (sReg != static_cast<uint8_t>(w + 2)) emit(encodeABC(OpCode::StrClone, static_cast<uint8_t>(w + 2), sReg), span.line);
+            } else {
+                emitIntConst(static_cast<uint8_t>(w + 2), 0, span.line);
+            }
+            emit(encodeABx(OpCode::HostCall, w, static_cast<uint16_t>(HostFuncId::MethodInvokeStr)), span.line);
+            emit(encodeABC(OpCode::CallDyn, w, static_cast<uint8_t>(w + 16)), span.line);
+            emit(encodeABC(OpCode::Mov, dst, w), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        else if (fn == "newInstance" && cls == "RuntimeMethod") {
+            const uint8_t savedTop = regTop_;
+            const uint8_t w = allocRegs(17);
+            if (receiverReg) {
+                emit(encodeABC(OpCode::Mov, w, *receiverReg), span.line);
+            } else {
+                emit(encodeAsBx(OpCode::LoadI16, w, 0), span.line);
+            }
+            if (args && !args->empty() && (*args)[0].value) {
+                const uint8_t aReg = compileExpr(*(*args)[0].value, static_cast<uint8_t>(w + 1), sema::kAnyType, false);
+                if (aReg != static_cast<uint8_t>(w + 1)) emit(encodeABC(OpCode::Mov, static_cast<uint8_t>(w + 1), aReg), span.line);
+            } else {
+                emit(encodeABC(OpCode::LoadNull, static_cast<uint8_t>(w + 1)), span.line);
+            }
+            emit(encodeABx(OpCode::HostCall, w, static_cast<uint16_t>(HostFuncId::MethodNewInstance)), span.line);
+            emit(encodeABC(OpCode::CallDyn, w, static_cast<uint8_t>(w + 16)), span.line);
+            emit(encodeABC(OpCode::Mov, dst, w), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
     }
     else if (cls == "CompileParam" || cls == "RuntimeParam" || cls == "ParamMeta") {
         if (fn == "ownerMethod")                 hostId = HostFuncId::ParamOwnerMethod;
@@ -7597,6 +8284,7 @@ uint8_t Compiler::compileHostCall(const sema::MethodSig& sig,
         else if (fn == "setLock")                hostId = HostFuncId::ParamSetLock;
         else if (fn == "setAsyncThreadApplicate")hostId = HostFuncId::ParamSetAsyncThreadApplicate;
         else if (fn == "select")                 hostId = sig.params.empty() ? HostFuncId::ParamSelectZero : HostFuncId::ParamSelect;
+        else if (fn == "set")                    hostId = (sig.params.size() == 1) ? HostFuncId::ParamSetZero : HostFuncId::ParamSet;
     }
     else if (cls == "CompileVar") {
         if (fn == "type")                hostId = HostFuncId::VarTypeObj;
@@ -7610,7 +8298,9 @@ uint8_t Compiler::compileHostCall(const sema::MethodSig& sig,
     else if (cls == "CompileStmt") {
         if (fn == "isLoop")            hostId = HostFuncId::StmtIsLoop;
         else if (fn == "isFullSplit")  hostId = HostFuncId::StmtIsFullSplit;
-        else if (fn == "setFullSplit") hostId = HostFuncId::StmtSetFullSplit;
+        else if (fn == "setFullSplit")     hostId = HostFuncId::StmtSetFullSplit;
+        else if (fn == "isAllowInfinite")  hostId = HostFuncId::StmtIsAllowInfinite;
+        else if (fn == "setAllowInfinite") hostId = HostFuncId::StmtSetAllowInfinite;
     }
     else if (cls == "CompileArgumentBuilder") {
         if (fn == "setType")              hostId = HostFuncId::ArgBuilderSetType;
@@ -7635,6 +8325,7 @@ uint8_t Compiler::compileHostCall(const sema::MethodSig& sig,
         else if (fn == "hasDefault")  hostId = HostFuncId::ArgHasDefault;
         else if (fn == "memoryColor") hostId = HostFuncId::ArgMemoryColor;
         else if (fn == "select")      hostId = sig.params.empty() ? HostFuncId::ArgSelectZero : HostFuncId::ArgSelect;
+        else if (fn == "set")         hostId = (sig.params.size() == 1) ? HostFuncId::ArgSetZero : HostFuncId::ArgSet;
     }
     else if (cls == "CompileMethodBuilder") {
         if (fn == "setName")               hostId = HostFuncId::MethodBuilderSetName;
@@ -8746,6 +9437,24 @@ std::optional<uint8_t> Compiler::tryCompileConcurrencyIntrinsic(const sema::Meth
             regTop_ = savedTop;
             return dst;
         }
+        if (fn == "savepoint" || fn == "rollbackTo" || fn == "releaseSavepoint") {
+            const uint8_t callBase = allocRegs(2 + kStringSlots);
+            emit(encodeABC(OpCode::Mov, callBase, receiverReg.value_or(0)), span.line);
+            emitIntConst(static_cast<uint8_t>(callBase + 1), dbClassIdx("kinet.db.SqlException"), span.line);
+            if (args && !args->empty() && (*args)[0].value) {
+                const uint8_t rName = compileExpr(*(*args)[0].value, static_cast<uint8_t>(callBase + 2), sema::kStringType);
+                if (rName != static_cast<uint8_t>(callBase + 2)) {
+                    emit(encodeABC(OpCode::StrClone, static_cast<uint8_t>(callBase + 2), rName), span.line);
+                }
+            }
+            const HostFuncId hid = (fn == "savepoint") ? HostFuncId::DbTxSavepoint
+                                 : (fn == "rollbackTo") ? HostFuncId::DbTxRollbackTo
+                                 : HostFuncId::DbTxReleaseSavepoint;
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(hid)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::MovN, dst, callBase, 2), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
         if (fn == "close") {
             const uint8_t callBase = allocRegs(1);
             emit(encodeABC(OpCode::Mov, callBase, receiverReg.value_or(0)), span.line);
@@ -8893,6 +9602,152 @@ std::optional<uint8_t> Compiler::tryCompileConcurrencyIntrinsic(const sema::Meth
         return dst;
     }
 
+    if (cls == "Base64") {
+        const uint8_t savedTop = regTop_;
+        std::optional<HostFuncId> hid;
+        if (fn == "encode") hid = HostFuncId::Base64Encode;
+        else if (fn == "decode") hid = HostFuncId::Base64Decode;
+        else if (fn == "encodeUrl") hid = HostFuncId::Base64UrlEncode;
+        else if (fn == "decodeUrl") hid = HostFuncId::Base64UrlDecode;
+        if (hid && args && args->size() == 1) {
+            const uint8_t callBase = allocRegs(kStringSlots);
+            const uint8_t rArg = compileExpr(*(*args)[0].value, callBase, sema::kStringType);
+            if (rArg != callBase) emit(encodeABC(OpCode::StrClone, callBase, rArg), span.line);
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(*hid)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::MovN, dst, callBase, kStringSlots), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+    }
+
+    if (cls == "Crypto") {
+        const uint8_t savedTop = regTop_;
+        if ((fn == "sha1" || fn == "sha1Base64" || fn == "sha256" || fn == "sha512") && args && args->size() == 1) {
+            const HostFuncId hid = (fn == "sha1") ? HostFuncId::CryptoSha1
+                                 : (fn == "sha1Base64") ? HostFuncId::CryptoSha1Base64
+                                 : (fn == "sha256") ? HostFuncId::CryptoSha256
+                                 : HostFuncId::CryptoSha512;
+            const uint8_t callBase = allocRegs(kStringSlots);
+            const uint8_t rArg = compileExpr(*(*args)[0].value, callBase, sema::kStringType);
+            if (rArg != callBase) emit(encodeABC(OpCode::StrClone, callBase, rArg), span.line);
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(hid)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::MovN, dst, callBase, kStringSlots), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if ((fn == "hmacSha256" || fn == "constantTimeEquals" || fn == "bcryptVerify") && args && args->size() == 2) {
+            const HostFuncId hid = (fn == "hmacSha256") ? HostFuncId::CryptoHmacSha256
+                                 : (fn == "constantTimeEquals") ? HostFuncId::CryptoConstTimeEq
+                                 : HostFuncId::CryptoBcryptVerify;
+            const bool retStr = (fn == "hmacSha256");
+            const uint8_t callBase = allocRegs(kStringSlots * 2);
+            const uint8_t rA = compileExpr(*(*args)[0].value, callBase, sema::kStringType);
+            if (rA != callBase) emit(encodeABC(OpCode::StrClone, callBase, rA), span.line);
+            const uint8_t rB = compileExpr(*(*args)[1].value, static_cast<uint8_t>(callBase + kStringSlots), sema::kStringType);
+            if (rB != static_cast<uint8_t>(callBase + kStringSlots)) {
+                emit(encodeABC(OpCode::StrClone, static_cast<uint8_t>(callBase + kStringSlots), rB), span.line);
+            }
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(hid)), span.line);
+            if (dst != callBase) {
+                if (retStr) emit(encodeABC(OpCode::MovN, dst, callBase, kStringSlots), span.line);
+                else emit(encodeABC(OpCode::Mov, dst, callBase), span.line);
+            }
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "pbkdf2Sha256" && args && args->size() >= 2) {
+            const uint8_t callBase = allocRegs(kStringSlots * 2 + 2);
+            const uint8_t rPw = compileExpr(*(*args)[0].value, callBase, sema::kStringType);
+            if (rPw != callBase) emit(encodeABC(OpCode::StrClone, callBase, rPw), span.line);
+            const uint8_t rSalt = compileExpr(*(*args)[1].value, static_cast<uint8_t>(callBase + kStringSlots), sema::kStringType);
+            if (rSalt != static_cast<uint8_t>(callBase + kStringSlots)) {
+                emit(encodeABC(OpCode::StrClone, static_cast<uint8_t>(callBase + kStringSlots), rSalt), span.line);
+            }
+            if (args->size() >= 3 && (*args)[2].value) {
+                const uint8_t rIter = compileExpr(*(*args)[2].value, static_cast<uint8_t>(callBase + 2 * kStringSlots), sema::kIntType);
+                if (rIter != static_cast<uint8_t>(callBase + 2 * kStringSlots)) {
+                    emit(encodeABC(OpCode::Mov, static_cast<uint8_t>(callBase + 2 * kStringSlots), rIter), span.line);
+                }
+            } else {
+                emitIntConst(static_cast<uint8_t>(callBase + 2 * kStringSlots), 10000, span.line);
+            }
+            if (args->size() >= 4 && (*args)[3].value) {
+                const uint8_t rDk = compileExpr(*(*args)[3].value, static_cast<uint8_t>(callBase + 2 * kStringSlots + 1), sema::kIntType);
+                if (rDk != static_cast<uint8_t>(callBase + 2 * kStringSlots + 1)) {
+                    emit(encodeABC(OpCode::Mov, static_cast<uint8_t>(callBase + 2 * kStringSlots + 1), rDk), span.line);
+                }
+            } else {
+                emitIntConst(static_cast<uint8_t>(callBase + 2 * kStringSlots + 1), 32, span.line);
+            }
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::CryptoPbkdf2Sha256)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::MovN, dst, callBase, kStringSlots), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "bcryptHash" && args && args->size() >= 1) {
+            const uint8_t callBase = allocRegs(kStringSlots + 1);
+            const uint8_t rPw = compileExpr(*(*args)[0].value, callBase, sema::kStringType);
+            if (rPw != callBase) emit(encodeABC(OpCode::StrClone, callBase, rPw), span.line);
+            if (args->size() >= 2 && (*args)[1].value) {
+                const uint8_t rCost = compileExpr(*(*args)[1].value, static_cast<uint8_t>(callBase + kStringSlots), sema::kIntType);
+                if (rCost != static_cast<uint8_t>(callBase + kStringSlots)) {
+                    emit(encodeABC(OpCode::Mov, static_cast<uint8_t>(callBase + kStringSlots), rCost), span.line);
+                }
+            } else {
+                emitIntConst(static_cast<uint8_t>(callBase + kStringSlots), 10, span.line);
+            }
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::CryptoBcryptHash)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::MovN, dst, callBase, kStringSlots), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "randomHex") {
+            const uint8_t callBase = allocRegs(kStringSlots);
+            if (args && !args->empty() && (*args)[0].value) {
+                const uint8_t rN = compileExpr(*(*args)[0].value, callBase, sema::kIntType);
+                if (rN != callBase) emit(encodeABC(OpCode::Mov, callBase, rN), span.line);
+            } else {
+                emitIntConst(callBase, 16, span.line);
+            }
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::CryptoRandomHex)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::MovN, dst, callBase, kStringSlots), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+    }
+
+    if (cls == "Platform") {
+        const uint8_t savedTop = regTop_;
+        if (fn == "env" && args && args->size() == 1) {
+            const uint8_t callBase = allocRegs(kStringSlots);
+            const uint8_t rName = compileExpr(*(*args)[0].value, callBase, sema::kStringType);
+            if (rName != callBase) emit(encodeABC(OpCode::StrClone, callBase, rName), span.line);
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::PlatformEnv)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::MovN, dst, callBase, kStringSlots), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        int64_t q = -1;
+        if (fn == "osName") q = 0;
+        else if (fn == "archName") q = 1;
+        else if (fn == "triple") q = 2;
+        else if (fn == "pointerSize") q = 3;
+        else if (fn == "pathSeparator") q = 4;
+        else if (fn == "lineSeparator") q = 5;
+        if (q >= 0) {
+            const uint8_t rw = (q == 3) ? 1 : kStringSlots;
+            const uint8_t callBase = allocRegs(rw);
+            emitIntConst(callBase, q, span.line);
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::PlatformQuery)), span.line);
+            if (dst != callBase) {
+                if (rw > 1) emit(encodeABC(OpCode::MovN, dst, callBase, rw), span.line);
+                else emit(encodeABC(OpCode::Mov, dst, callBase), span.line);
+            }
+            regTop_ = savedTop;
+            return dst;
+        }
+    }
+
     if (cls == "Time") {
         const uint8_t savedTop = regTop_;
         if (fn == "nowMillis" || fn == "nowNanos") {
@@ -8909,6 +9764,283 @@ std::optional<uint8_t> Compiler::tryCompileConcurrencyIntrinsic(const sema::Meth
                 if (r != callBase) emit(encodeABC(OpCode::Mov, callBase, r), span.line);
             }
             emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::TimeSleepMillis)), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "epochToParts") {
+            const uint8_t callBase = allocRegs(2);
+            if (args && args->size() >= 1) {
+                const uint8_t r0 = compileExpr(*(*args)[0].value, callBase, sema::kLongType);
+                if (r0 != callBase) emit(encodeABC(OpCode::Mov, callBase, r0), span.line);
+            }
+            if (args && args->size() >= 2) {
+                const uint8_t r1 = compileExpr(*(*args)[1].value, static_cast<uint8_t>(callBase + 1), sema::kBoolType);
+                if (r1 != static_cast<uint8_t>(callBase + 1)) emit(encodeABC(OpCode::Mov, static_cast<uint8_t>(callBase + 1), r1), span.line);
+            } else {
+                emitIntConst(static_cast<uint8_t>(callBase + 1), 0, span.line);
+            }
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::TimeEpochToParts)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::Mov, dst, callBase), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "partsToEpoch") {
+            const uint8_t callBase = allocRegs(8);
+            for (size_t i = 0; i < 8; ++i) {
+                const sema::TypeID pt = (i == 7) ? sema::kBoolType : sema::kIntType;
+                if (args && i < args->size()) {
+                    const uint8_t r = compileExpr(*(*args)[i].value, static_cast<uint8_t>(callBase + i), pt);
+                    if (r != static_cast<uint8_t>(callBase + i)) emit(encodeABC(OpCode::Mov, static_cast<uint8_t>(callBase + i), r), span.line);
+                } else {
+                    emitIntConst(static_cast<uint8_t>(callBase + i), 0, span.line);
+                }
+            }
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::TimePartsToEpoch)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::Mov, dst, callBase), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "localOffsetSeconds") {
+            const uint8_t callBase = allocRegs(1);
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::TimeLocalOffsetSec)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::Mov, dst, callBase), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+    }
+
+    if (cls == "Process") {
+        const uint8_t savedTop = regTop_;
+        auto packStrArg = [&](size_t idx, uint8_t slot) {
+            if (args && idx < args->size()) {
+                const uint8_t r = compileExpr(*(*args)[idx].value, slot, sema::kStringType);
+                if (r != slot) emit(encodeABC(OpCode::StrClone, slot, r), span.line);
+            } else {
+                emit(encodeABx(OpCode::LoadKStr, slot, module_.constants.addString("")), span.line);
+            }
+        };
+        if (fn == "rawExec") {
+            const uint8_t callBase = allocRegs(kStringSlots);
+            packStrArg(0, callBase);
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::ProcessExec)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::Mov, dst, callBase), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "rawRun") {
+            const uint8_t callBase = allocRegs(static_cast<uint8_t>(kStringSlots + 1));
+            packStrArg(0, callBase);
+            const uint8_t aReg = static_cast<uint8_t>(callBase + kStringSlots);
+            if (args && args->size() >= 2) {
+                const uint8_t r = compileExpr(*(*args)[1].value, aReg);
+                if (r != aReg) emit(encodeABC(OpCode::Mov, aReg, r), span.line);
+            } else {
+                emit(encodeABC(OpCode::LoadNull, aReg), span.line);
+            }
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::ProcessRun)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::Mov, dst, callBase), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "rawEnv") {
+            const uint8_t callBase = allocRegs(kStringSlots);
+            packStrArg(0, callBase);
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::ProcessEnvGet)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::Mov, dst, callBase), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "setEnv") {
+            const uint8_t callBase = allocRegs(static_cast<uint8_t>(kStringSlots * 2));
+            packStrArg(0, callBase);
+            packStrArg(1, static_cast<uint8_t>(callBase + kStringSlots));
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::ProcessEnvSet)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::Mov, dst, callBase), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "cwd") {
+            const uint8_t callBase = allocRegs(kStringSlots);
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::ProcessCwd)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::MovN, dst, callBase, kStringSlots), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "setCwd") {
+            const uint8_t callBase = allocRegs(kStringSlots);
+            packStrArg(0, callBase);
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::ProcessSetCwd)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::Mov, dst, callBase), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "pid") {
+            const uint8_t callBase = allocRegs(1);
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::ProcessPid)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::Mov, dst, callBase), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "exit") {
+            const uint8_t callBase = allocRegs(1);
+            if (args && !args->empty()) {
+                const uint8_t r = compileExpr(*(*args)[0].value, callBase, sema::kIntType);
+                if (r != callBase) emit(encodeABC(OpCode::Mov, callBase, r), span.line);
+            } else {
+                emitIntConst(callBase, 0, span.line);
+            }
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::ProcessExit)), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+    }
+
+    if (cls == "Regex") {
+        const uint8_t savedTop = regTop_;
+        auto packStrArg = [&](size_t idx, uint8_t slot) {
+            if (args && idx < args->size()) {
+                const uint8_t r = compileExpr(*(*args)[idx].value, slot, sema::kStringType);
+                if (r != slot) emit(encodeABC(OpCode::StrClone, slot, r), span.line);
+            } else {
+                emit(encodeABx(OpCode::LoadKStr, slot, module_.constants.addString("")), span.line);
+            }
+        };
+        if (fn == "isValid") {
+            const uint8_t callBase = allocRegs(kStringSlots);
+            packStrArg(0, callBase);
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::RegexIsValid)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::Mov, dst, callBase), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "matches" || fn == "contains" || fn == "rawFind" || fn == "findAll" || fn == "split") {
+            const uint8_t callBase = allocRegs(static_cast<uint8_t>(kStringSlots * 2));
+            packStrArg(0, callBase);
+            packStrArg(1, static_cast<uint8_t>(callBase + kStringSlots));
+            const HostFuncId hid = (fn == "matches") ? HostFuncId::RegexMatches
+                                 : (fn == "contains") ? HostFuncId::RegexContains
+                                 : (fn == "rawFind") ? HostFuncId::RegexFind
+                                 : (fn == "findAll") ? HostFuncId::RegexFindAll
+                                 : HostFuncId::RegexSplit;
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(hid)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::Mov, dst, callBase), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "replace" || fn == "replaceFirst") {
+            const uint8_t callBase = allocRegs(static_cast<uint8_t>(kStringSlots * 3 + 1));
+            packStrArg(0, callBase);
+            packStrArg(1, static_cast<uint8_t>(callBase + kStringSlots));
+            packStrArg(2, static_cast<uint8_t>(callBase + kStringSlots * 2));
+            emitIntConst(static_cast<uint8_t>(callBase + kStringSlots * 3), fn == "replaceFirst" ? 1 : 0, span.line);
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::RegexReplace)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::MovN, dst, callBase, kStringSlots), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+    }
+
+    if (cls == "KarFile") {
+        const uint8_t savedTop = regTop_;
+        auto packStrArg = [&](size_t idx, uint8_t slot) {
+            if (args && idx < args->size()) {
+                const uint8_t r = compileExpr(*(*args)[idx].value, slot, sema::kStringType);
+                if (r != slot) emit(encodeABC(OpCode::StrClone, slot, r), span.line);
+            } else {
+                emit(encodeABx(OpCode::LoadKStr, slot, module_.constants.addString("")), span.line);
+            }
+        };
+        if (fn == "rawNew") {
+            const uint8_t callBase = allocRegs(1);
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::KarNew)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::Mov, dst, callBase), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "rawOpen") {
+            const uint8_t callBase = allocRegs(kStringSlots);
+            packStrArg(0, callBase);
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::KarOpen)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::Mov, dst, callBase), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "rawAddText" || fn == "rawAddFile") {
+            const uint8_t callBase = allocRegs(static_cast<uint8_t>(1 + kStringSlots * 2));
+            if (args && !args->empty()) {
+                const uint8_t r = compileExpr(*(*args)[0].value, callBase, sema::kLongType);
+                if (r != callBase) emit(encodeABC(OpCode::Mov, callBase, r), span.line);
+            }
+            packStrArg(1, static_cast<uint8_t>(callBase + 1));
+            packStrArg(2, static_cast<uint8_t>(callBase + 1 + kStringSlots));
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(fn == "rawAddText" ? HostFuncId::KarAddText : HostFuncId::KarAddFile)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::Mov, dst, callBase), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "rawHasEntry" || fn == "rawReadText" || fn == "rawRemoveEntry" || fn == "rawSave" || fn == "rawExtract") {
+            const uint8_t callBase = allocRegs(static_cast<uint8_t>(1 + kStringSlots));
+            if (args && !args->empty()) {
+                const uint8_t r = compileExpr(*(*args)[0].value, callBase, sema::kLongType);
+                if (r != callBase) emit(encodeABC(OpCode::Mov, callBase, r), span.line);
+            }
+            packStrArg(1, static_cast<uint8_t>(callBase + 1));
+            const HostFuncId hid = (fn == "rawHasEntry") ? HostFuncId::KarHasEntry
+                                 : (fn == "rawReadText") ? HostFuncId::KarReadText
+                                 : (fn == "rawRemoveEntry") ? HostFuncId::KarRemoveEntry
+                                 : (fn == "rawSave") ? HostFuncId::KarSave
+                                 : HostFuncId::KarExtract;
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(hid)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::Mov, dst, callBase), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "rawEntries" || fn == "rawClose") {
+            const uint8_t callBase = allocRegs(1);
+            if (args && !args->empty()) {
+                const uint8_t r = compileExpr(*(*args)[0].value, callBase, sema::kLongType);
+                if (r != callBase) emit(encodeABC(OpCode::Mov, callBase, r), span.line);
+            }
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(fn == "rawEntries" ? HostFuncId::KarEntries : HostFuncId::KarClose)), span.line);
+            if (fn == "rawEntries" && dst != callBase) emit(encodeABC(OpCode::Mov, dst, callBase), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+    }
+
+    if (cls == "Archive") {
+        const uint8_t savedTop = regTop_;
+        if (fn == "rawRun") {
+            const uint8_t callBase = allocRegs(static_cast<uint8_t>(kStringSlots * 4));
+            for (size_t i = 0; i < 4; ++i) {
+                const uint8_t slot = static_cast<uint8_t>(callBase + i * kStringSlots);
+                if (args && i < args->size()) {
+                    const uint8_t r = compileExpr(*(*args)[i].value, slot, sema::kStringType);
+                    if (r != slot) emit(encodeABC(OpCode::StrClone, slot, r), span.line);
+                } else {
+                    emit(encodeABx(OpCode::LoadKStr, slot, module_.constants.addString("")), span.line);
+                }
+            }
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::ArchiveRun)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::Mov, dst, callBase), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+    }
+
+    if (cls == "PluginLoader") {
+        const uint8_t savedTop = regTop_;
+        if (fn == "rawLoadKar" || fn == "rawListKars") {
+            const uint8_t callBase = allocRegs(kStringSlots);
+            if (args && !args->empty()) {
+                const uint8_t r = compileExpr(*(*args)[0].value, callBase, sema::kStringType);
+                if (r != callBase) emit(encodeABC(OpCode::StrClone, callBase, r), span.line);
+            } else {
+                emit(encodeABx(OpCode::LoadKStr, callBase, module_.constants.addString("")), span.line);
+            }
+            const HostFuncId hid = (fn == "rawLoadKar") ? HostFuncId::PluginLoadKar : HostFuncId::PluginListKars;
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(hid)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::Mov, dst, callBase), span.line);
             regTop_ = savedTop;
             return dst;
         }
@@ -9309,6 +10441,26 @@ void Compiler::emitToString(uint8_t dstStr, uint8_t srcReg, sema::TypeID srcType
         return;
     }
 
+    {
+        const sema::TypeInfo& uInfo = sema_->types.get(unwrapped);
+        if (uInfo.kind == sema::TypeKind::Intersection || uInfo.kind == sema::TypeKind::Self) {
+            const size_t nullJmp = emitJump(OpCode::JmpIfFalse, srcReg, line);
+            const uint8_t savedTop = regTop_;
+            const uint8_t callBase = allocRegs(kStringSlots);
+            emit(encodeABC(OpCode::Mov, callBase, srcReg), line);
+            const uint16_t vslot = module_.getOrCreateVtableSlot("toString^0#");
+            emit(encodeABx(OpCode::CallVirtual, callBase, vslot), line);
+            emit(encodeABC(OpCode::StrClone, dstStr, callBase), line);
+            emit(encodeABC(OpCode::StrFree, callBase), line);
+            regTop_ = savedTop;
+            const size_t endJmp = emitJump(OpCode::Jmp, 0, line);
+            patchJump(nullJmp, chunk_->code.size());
+            emit(encodeABx(OpCode::LoadKStr, dstStr, module_.constants.addString("null")), line);
+            patchJump(endJmp, chunk_->code.size());
+            return;
+        }
+    }
+
     if (const sema::ClassSymbol* cls = sema_->findClassByType(unwrapped)) {
         auto findToString = [&](auto&& self, const sema::ClassSymbol* c) -> const sema::MethodSig* {
             if (!c) return nullptr;
@@ -9331,7 +10483,7 @@ void Compiler::emitToString(uint8_t dstStr, uint8_t srcReg, sema::TypeID srcType
             const uint8_t callBase = allocRegs(std::max<uint8_t>(recvSlots, kStringSlots));
             emit(encodeABC(OpCode::MovN, callBase, srcReg, recvSlots), line);
             if (!cls->isFrame && !cls->isEnum) {
-                const uint16_t vslot = module_.getOrCreateVtableSlot(vtableKey(*toStringSig));
+                const uint16_t vslot = module_.getOrCreateVtableSlot("toString^0#");
                 emit(encodeABx(OpCode::CallVirtual, callBase, vslot), line);
             } else if (auto fit = sigToFuncIdx_.find(toStringSig); fit != sigToFuncIdx_.end()) {
                 emit(encodeABx(OpCode::Call, callBase, fit->second), line);
@@ -9343,11 +10495,7 @@ void Compiler::emitToString(uint8_t dstStr, uint8_t srcReg, sema::TypeID srcType
 
         if (!cls->isFrame && !cls->isEnum) {
             const size_t nullJmp = emitJump(OpCode::JmpIfFalse, srcReg, line);
-            if (toStringSig) {
-                emitCallToString();
-            } else {
-                emit(encodeABC(OpCode::ToStrI64, dstStr, srcReg), line);
-            }
+            emitCallToString();
             const size_t endJmp = emitJump(OpCode::Jmp, 0, line);
             patchJump(nullJmp, chunk_->code.size());
             emit(encodeABx(OpCode::LoadKStr, dstStr, module_.constants.addString("null")), line);

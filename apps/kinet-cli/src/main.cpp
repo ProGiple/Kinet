@@ -1,8 +1,11 @@
 #include "kinet/backend/JitEngine.hpp"
 #include "kinet/backend/LlvmAotEmitter.hpp"
+#include "kinet/backend/CrossToolchain.hpp"
 #include "kinet/core/Diagnostics.hpp"
 #include "kinet/core/KarArchive.hpp"
 #include "kinet/core/PackageFetcher.hpp"
+#include "kinet/core/Platform.hpp"
+#include "kinet/core/Target.hpp"
 #include "kinet/core/ProjectTemplate.hpp"
 #include "kinet/core/StdlibLoader.hpp"
 #include "kinet/frontend/CppBridgeGen.hpp"
@@ -10,6 +13,7 @@
 #include "kinet/ir/Serializer.hpp"
 #include "kinet/sema/TypeChecker.hpp"
 #include "kinet/vm/MarkProcessorBridge.hpp"
+#include "kinet/vm/PropsExecutor.hpp"
 #include "kinet/vm/Vm.hpp"
 
 #include <algorithm>
@@ -110,11 +114,15 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
     bool emitLlvmOnly = false;
     bool forceUpdateDeps = false;
     std::optional<TargetMode> forcedMode;
+    std::optional<TargetSpec> forcedTarget;
+    std::string sysrootPath;
     std::string outExePath;
     DiagMode diagMode = DiagMode::Normal;
     std::string entryName;
     std::vector<std::filesystem::path> files;
     std::vector<std::string> programArgs;
+    ProjectProps dynamicProps{};
+    bool hasDynamicProps = false;
     bool afterDashDash = false;
 
     for (size_t i = 0; i < args.size(); ++i) {
@@ -143,6 +151,16 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
         } else if (args[i] == "--emit-llvm") {
             emitLlvmOnly = true;
             forcedMode = TargetMode::AOT;
+        } else if (args[i] == "--target" && i + 1 < args.size()) {
+            const std::string specStr = args[++i];
+            const auto parsed = TargetSpec::parse(specStr);
+            if (!parsed) {
+                std::cerr << "Unknown target '" << specStr << "'. Run 'kn targets' to list supported targets.\n";
+                return EXIT_FAILURE;
+            }
+            forcedTarget = *parsed;
+        } else if (args[i] == "--sysroot" && i + 1 < args.size()) {
+            sysrootPath = args[++i];
         } else if ((args[i] == "-o" || args[i] == "--out") && i + 1 < args.size()) {
             outExePath = args[++i];
         } else if (args[i] == "--diag=compact") {
@@ -407,7 +425,28 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
         std::vector<const Program*> preProgs;
         preProgs.reserve(units.size());
         for (const auto& u : units) preProgs.push_back(&u.program);
-        const ProjectProps preProps = TypeChecker::parseProps(preProgs);
+        ProjectProps preProps = TypeChecker::parseProps(preProgs);
+        {
+            std::vector<const Program*> coreProgPtrs;
+            coreProgPtrs.reserve(coreUnits.size());
+            for (const auto& cu : coreUnits) coreProgPtrs.push_back(&cu.program);
+            std::string propsErr;
+            PropsExecOptions peo;
+            if (forcedTarget) peo.target = *forcedTarget;
+            if (!executeProps(coreProgPtrs, preProgs, preProps, &propsErr, peo)) {
+                std::cerr << renderer.render(Diagnostic{
+                    .severity = DiagSeverity::Error,
+                    .code = "E1001",
+                    .message = propsErr,
+                    .hint = "Check dynamic expressions and types inside your `props` block",
+                    .contextLabel = "props.kn execution failed",
+                    .filename = "props.kn",
+                }, "");
+                return EXIT_FAILURE;
+            }
+            dynamicProps = preProps;
+            hasDynamicProps = true;
+        }
 
         std::set<std::string> visitedExtraSpecs;
         auto isIgnoredPackageEntry = [](const std::filesystem::path& p) {
@@ -502,6 +541,14 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
                         for (const auto& dep : subProps.depends) {
                             if (!self(self, dep, p, subProps.repositories)) return false;
                         }
+                        for (const auto& sh : subProps.shade) {
+                            if (!self(self, sh, p, subProps.repositories)) return false;
+                        }
+                        if (command == "run") {
+                            for (const auto& ro : subProps.runtimeOnly) {
+                                if (!self(self, ro, p, subProps.repositories)) return false;
+                            }
+                        }
                     }
                 }
 
@@ -522,11 +569,79 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
             return true;
         };
 
+        auto isTestOrExampleMode = [&]() {
+            for (const auto& f : files) {
+                const std::string s = f.generic_string();
+                if (s.find("/test/") != std::string::npos || s.find("/tests/") != std::string::npos ||
+                    s.find("/example/") != std::string::npos || s.find("/examples/") != std::string::npos ||
+                    s.starts_with("test/") || s.starts_with("tests/") ||
+                    s.starts_with("example/") || s.starts_with("examples/")) {
+                    return true;
+                }
+            }
+            return false;
+        }();
+        const bool isRunCmd = (command == "run");
+        const bool isCompileCmd = (command == "check" || command == "build");
+
+        auto tryAddLocalKnFile = [&](const std::filesystem::path& fp) {
+            std::error_code ec;
+            const auto cf = std::filesystem::weakly_canonical(fp, ec);
+            if (cf.empty() || loadedCanonFiles.contains(cf)) return;
+            if (!canonStdlibDir.empty() && cf.string().starts_with(canonStdlibDir.string())) return;
+            const uint16_t fileId = static_cast<uint16_t>(units.size());
+            LoadedUnit dep = loadFile(cf, fileId);
+            if (!dep.ok) return;
+            totalLexMs += dep.lexMs;
+            totalParseMs += dep.parseMs;
+            totalTokens += dep.tokenCount;
+            totalDecls += dep.program.declarations.size();
+            loadedCanonFiles.insert(cf);
+            unitDirs.push_back(cf.parent_path());
+            units.push_back(std::move(dep));
+        };
+
+        // Auto-load project's own `src/*.kn` when props.kn is present so `kn run examples/Demo.kn` works directly.
+        if (!propsDir.empty()) {
+            std::error_code ec;
+            const auto selfSrcDir = propsDir / "src";
+            if (std::filesystem::is_directory(selfSrcDir, ec)) {
+                std::vector<std::filesystem::path> selfSrcFiles;
+                for (auto it = std::filesystem::recursive_directory_iterator(selfSrcDir, ec);
+                     it != std::filesystem::recursive_directory_iterator(); ++it) {
+                    if (it->is_regular_file(ec) && it->path().extension() == ".kn" &&
+                        it->path().filename() != "props.kn") {
+                        selfSrcFiles.push_back(it->path());
+                    }
+                }
+                std::sort(selfSrcFiles.begin(), selfSrcFiles.end());
+                for (const auto& sf : selfSrcFiles) tryAddLocalKnFile(sf);
+            }
+        }
+
         for (const auto& plug : preProps.plugins) {
             if (!loadExtraPath(loadExtraPath, plug, propsDir, preProps.repositories)) return EXIT_FAILURE;
         }
         for (const auto& dep : preProps.depends) {
             if (!loadExtraPath(loadExtraPath, dep, propsDir, preProps.repositories)) return EXIT_FAILURE;
+        }
+        for (const auto& sh : preProps.shade) {
+            if (!loadExtraPath(loadExtraPath, sh, propsDir, preProps.repositories)) return EXIT_FAILURE;
+        }
+        if (isCompileCmd) {
+            for (const auto& co : preProps.compileOnly) {
+                if (!loadExtraPath(loadExtraPath, co, propsDir, preProps.repositories)) return EXIT_FAILURE;
+            }
+        }
+        if (isRunCmd) {
+            for (const auto& ro : preProps.runtimeOnly) {
+                if (!loadExtraPath(loadExtraPath, ro, propsDir, preProps.repositories)) return EXIT_FAILURE;
+            }
+        }
+        if (isTestOrExampleMode) {
+            for (const auto& td : preProps.testDepends) {
+                if (!loadExtraPath(loadExtraPath, td, propsDir, preProps.repositories)) return EXIT_FAILURE;
+            }
         }
     }
 
@@ -670,9 +785,13 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
 
     const auto tSema = Clock::now();
     TypeChecker checker;
+    if (forcedTarget) checker.setTarget(*forcedTarget);
     checker.marks().setStrictUnknownMarks(true);
     attachNativeMarkProcessors(checker);
-    const SemaContext sema = checker.analyze(allProgs);
+    SemaContext sema = checker.analyze(allProgs);
+    if (hasDynamicProps) {
+        sema.props = dynamicProps;
+    }
     const double semaMs = msSince(tSema);
 
     const std::string_view primarySrc = units[primaryUnitIdx].source;
@@ -748,11 +867,16 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
                 std::cerr << "No entry point found for AOT build (define 'main' or pass --entry Class::method)\n";
                 return EXIT_FAILURE;
             }
+            const TargetSpec effTarget = forcedTarget.value_or(checker.target());
+            const std::string defaultExt = emitLlvmOnly ? ".ll" : (effTarget.os == TargetOS::Windows ? ".exe" : "");
             const std::filesystem::path outExe = outExePath.empty()
-                ? std::filesystem::path(files.back().stem().string() + (emitLlvmOnly ? ".ll" : ""))
+                ? std::filesystem::path(files.back().stem().string() + defaultExt)
                 : std::filesystem::path(outExePath);
             AotBuildOptions aotOpts;
             aotOpts.emitLlvmOnly = emitLlvmOnly;
+            aotOpts.target = effTarget;
+            if (!sysrootPath.empty()) aotOpts.sysroot = sysrootPath;
+            else if (!sema.props.sysroot.empty()) aotOpts.sysroot = sema.props.sysroot;
             const auto tAot = Clock::now();
             const AotBuildResult aotRes = LlvmAotEmitter::buildExecutable(compiled.module, entryName, outExe, aotOpts);
             const double aotMs = msSince(tAot);
@@ -853,8 +977,12 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
 
     if (mode == TargetMode::AOT) {
         const std::filesystem::path tmpExe = std::filesystem::temp_directory_path() / ("kinet_aot_" + std::to_string(Clock::now().time_since_epoch().count()));
+        AotBuildOptions aotOpts;
+        aotOpts.target = forcedTarget.value_or(checker.target());
+        if (!sysrootPath.empty()) aotOpts.sysroot = sysrootPath;
+        else if (!sema.props.sysroot.empty()) aotOpts.sysroot = sema.props.sysroot;
         const auto tAot = Clock::now();
-        const AotBuildResult aotRes = LlvmAotEmitter::buildExecutable(compiled.module, entryName, tmpExe);
+        const AotBuildResult aotRes = LlvmAotEmitter::buildExecutable(compiled.module, entryName, tmpExe, aotOpts);
         const double aotMs = msSince(tAot);
         if (!aotRes.ok) {
             std::cerr << "AOT failed: " << aotRes.error << '\n';
@@ -866,14 +994,10 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
             true
         });
         if (!quietMode) std::cout << renderer.renderPipelineBanner(entryName, phases, debugMode);
-        std::string aotCmd = "'" + tmpExe.string() + "'";
+        std::string aotCmd = kinet::core::platform::quoteShellArg(tmpExe.string());
         for (const auto& pa : programArgs) {
-            aotCmd += " '";
-            for (const char ch : pa) {
-                if (ch == '\'') aotCmd += "'\\''";
-                else aotCmd.push_back(ch);
-            }
-            aotCmd += "'";
+            aotCmd += " ";
+            aotCmd += kinet::core::platform::quoteShellArg(pa);
         }
         const int rc = std::system(aotCmd.c_str());
         std::error_code ec;
@@ -888,7 +1012,8 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
         .traceOut = &std::cout,
         .stdoutStream = &std::cout,
         .programArgs = programArgs,
-        .initialGcThreshold = static_cast<size_t>(std::max(16, sema.props.gcThreshold))
+        .initialGcThreshold = static_cast<size_t>(std::max(16, sema.props.gcThreshold)),
+        .target = forcedTarget.value_or(checker.target())
     };
     const VmResult res = vm.execute(compiled.module, entryName, vmCfg);
     const double vmMs = msSince(tVm);
@@ -915,8 +1040,9 @@ void printCliUsage(std::ostream& out) {
     out << "Kinet CLI v" << KINET_VERSION << "\n"
         << "Commands:\n"
         << "  kn init    [dir] [--force]          Scaffold props.kn, src/main.kn, AGENTS.md, .gitignore\n"
-        << "  kn run     <files...> [--vm|--jit|--aot] [--entry C::m] [-q|--quiet] [--update] [--debug] [--disasm]\n"
-        << "  kn build   <files...> [--aot|--emit-llvm] [-o|--out path] [--update]\n"
+        << "  kn run     <files...> [--vm|--jit|--aot] [--target T] [--entry C::m] [-q|--quiet] [--update] [--debug] [--disasm]\n"
+        << "  kn build   <files...> [--aot|--emit-llvm] [--target T] [--sysroot P] [-o|--out path] [--update]\n"
+        << "  kn targets                          List supported cross-compilation targets\n"
         << "  kn pack    [props.kn|dir] [-o out.kar] [--install] [--stdlib]\n"
         << "  kn check   <files...> [--diag=compact|normal|learn] [--update] [--no-color]\n"
         << "  kn install [props.kn|dir] [--update|-u] [-q|--quiet]\n"
@@ -1069,18 +1195,31 @@ int main(int argc, char** argv) {
                 std::cerr << "kn cpp error: no C/C++ source files found to build " << libFileName << '\n';
                 return EXIT_FAILURE;
             }
-            std::ostringstream cmd;
-            cmd << "g++ -shared -fPIC -std=" << cppStd << " -O2";
+            static const char* kAllowedStds[] = {
+                "c++11", "c++14", "c++17", "c++20", "c++23",
+                "gnu++11", "gnu++14", "gnu++17", "gnu++20", "gnu++23"
+            };
+            bool stdAllowed = false;
+            for (const char* s : kAllowedStds) {
+                if (cppStd == s) { stdAllowed = true; break; }
+            }
+            if (!stdAllowed) {
+                std::cerr << "kn cpp error: unsupported --std '" << cppStd << "'\n";
+                return EXIT_FAILURE;
+            }
+            std::vector<std::string> cxxArgs = {
+                "g++", "-shared", "-fPIC", "-std=" + cppStd, "-O2"
+            };
             for (const auto& inc : includeDirs) {
-                cmd << " -I'" << inc.string() << "'";
+                cxxArgs.push_back("-I" + inc.string());
             }
             for (const auto& src : allCompileUnits) {
-                cmd << " '" << src.string() << "'";
+                cxxArgs.push_back(src.string());
             }
-            cmd << " -o '" << libOutPath.string() << "'";
-            const int rc = std::system(cmd.str().c_str());
-            if (rc != 0) {
-                std::cerr << "kn cpp error: C++ compilation failed (exit code " << rc << ")\n";
+            cxxArgs.push_back("-o");
+            cxxArgs.push_back(libOutPath.string());
+            if (!kinet::core::runProcessNoShell(cxxArgs)) {
+                std::cerr << "kn cpp error: C++ compilation failed\n";
                 return EXIT_FAILURE;
             }
         }
@@ -1124,6 +1263,70 @@ int main(int argc, char** argv) {
         if (cmd == "help" || cmd == "--help" || cmd == "-h") {
             printCliUsage(std::cout);
             return EXIT_SUCCESS;
+        }
+        if (cmd == "targets" || cmd == "target") {
+            auto printTargetTable = [&]() {
+                const TargetSpec hostSpec = TargetSpec::host();
+                std::cout << "Supported Kinet targets (host: " << hostSpec.shortName() << "):\n";
+                for (const TargetSpec& ts : TargetSpec::allBuiltinTargets()) {
+                    const bool rtOk = CrossToolchain::isTargetRuntimeInstalled(ts);
+                    const ResolvedToolchain tc = CrossToolchain::resolveToolchain(ts);
+                    std::cout << "  " << ts.shortName();
+                    for (size_t sp = ts.shortName().size(); sp < 16; ++sp) std::cout << ' ';
+                    std::cout << ts.llvmTriple();
+                    for (size_t sp = ts.llvmTriple().size(); sp < 30; ++sp) std::cout << ' ';
+                    std::cout << (rtOk ? "[rt:ok]  " : "[rt:--]  ");
+                    if (tc.available) {
+                        std::cout << "[cxx: " << std::filesystem::path(tc.cxx).filename().string() << "]";
+                    } else {
+                        std::cout << "[missing: " << tc.installHint << "]";
+                    }
+                    if (ts == hostSpec) std::cout << "  (host)";
+                    std::cout << '\n';
+                }
+            };
+            if (cmd == "targets" || argc < 3 || std::string_view(argv[2]) == "list") {
+                printTargetTable();
+                return EXIT_SUCCESS;
+            }
+            const std::string sub = argv[2];
+            if (sub == "add" || sub == "remove") {
+                if (argc < 4) {
+                    std::cerr << "Usage: kn target " << sub << " <target> [--sysroot P] [--force]\n";
+                    return EXIT_FAILURE;
+                }
+                const auto parsed = TargetSpec::parse(argv[3]);
+                if (!parsed) {
+                    std::cerr << "Unknown target '" << argv[3] << "'. Run `kn target list` to see valid targets.\n";
+                    return EXIT_FAILURE;
+                }
+                std::filesystem::path sr;
+                bool force = false;
+                for (int i = 4; i < argc; ++i) {
+                    const std::string_view a = argv[i];
+                    if (a == "--force" || a == "-f") force = true;
+                    else if (a == "--sysroot" && i + 1 < argc) sr = argv[++i];
+                }
+                std::string err;
+                if (sub == "add") {
+                    std::cout << "Preparing Kinet runtime for '" << parsed->shortName() << "'...\n";
+                    if (!CrossToolchain::buildTargetRuntime(*parsed, sr, force, err, &std::cout)) {
+                        std::cerr << "Error: " << err << '\n';
+                        return EXIT_FAILURE;
+                    }
+                    std::cout << "Installed target runtime at: " << CrossToolchain::targetLibDir(*parsed).string() << '\n';
+                    return EXIT_SUCCESS;
+                } else {
+                    if (!CrossToolchain::removeTargetRuntime(*parsed, err)) {
+                        std::cerr << "Error: " << err << '\n';
+                        return EXIT_FAILURE;
+                    }
+                    std::cout << "Removed target runtime for '" << parsed->shortName() << "'.\n";
+                    return EXIT_SUCCESS;
+                }
+            }
+            std::cerr << "Unknown subcommand 'kn target " << sub << "'. Use: list | add | remove\n";
+            return EXIT_FAILURE;
         }
         if (cmd == "version" || cmd == "--version" || cmd == "-v") {
             std::cout << "Kinet CLI v" << KINET_VERSION << "\n"
@@ -1381,10 +1584,33 @@ int main(int argc, char** argv) {
                 for (const auto& dep : pr.depends) {
                     if (!handleEntry(dep)) return false;
                 }
+                for (const auto& sh : pr.shade) {
+                    if (!handleEntry(sh)) return false;
+                }
+                for (const auto& co : pr.compileOnly) {
+                    if (!handleEntry(co)) return false;
+                }
+                for (const auto& ro : pr.runtimeOnly) {
+                    if (!handleEntry(ro)) return false;
+                }
+                for (const auto& td : pr.testDepends) {
+                    if (!handleEntry(td)) return false;
+                }
                 return true;
             };
 
-            const ProjectProps rootProps = TypeChecker::parseProps({&pu.program});
+            ProjectProps rootProps = TypeChecker::parseProps({&pu.program});
+            {
+                std::vector<LoadedUnit> coreUnits;
+                std::vector<const Program*> coreProgs;
+                if (loadAllStdlib(stdlibDir, renderer, coreUnits, coreProgs)) {
+                    std::string propsErr;
+                    if (!executeProps(coreProgs, {&pu.program}, rootProps, &propsErr)) {
+                        std::cerr << "kn install error: " << propsErr << "\n";
+                        return EXIT_FAILURE;
+                    }
+                }
+            }
             if (!syncProps(syncProps, rootProps, propsDir)) return EXIT_FAILURE;
             if (!quiet) {
                 std::cout << "[kinet] install complete: " << fetchedCount
@@ -1480,11 +1706,24 @@ int main(int argc, char** argv) {
             std::vector<const Program*> coreProgs;
             if (!loadAllStdlib(stdlibDir, renderer, coreUnits, coreProgs)) return EXIT_FAILURE;
 
+            if (std::filesystem::exists(propsFile, ec)) {
+                LoadedUnit pu = loadFile(propsFile, 0);
+                if (pu.ok) {
+                    std::string propsErr;
+                    if (!executeProps(coreProgs, {&pu.program}, pr, &propsErr)) {
+                        std::cerr << "kn pack error: " << propsErr << "\n";
+                        return EXIT_FAILURE;
+                    }
+                }
+            }
+
             std::vector<LoadedUnit> projUnits;
             std::vector<std::filesystem::path> projFiles;
             auto isIgnoredDir = [](const std::filesystem::path& p) {
                 const std::string fn = p.filename().string();
-                return fn == ".git" || fn == "build" || fn == ".kinet" || fn.starts_with("cmake-build-");
+                return fn == ".git" || fn == "build" || fn == ".kinet" ||
+                       fn == "tests" || fn == "test" ||
+                       fn == "examples" || fn == "example" || fn.starts_with("cmake-build-");
             };
             for (auto it = std::filesystem::recursive_directory_iterator(projRoot, ec);
                  it != std::filesystem::recursive_directory_iterator(); ++it) {
@@ -1527,19 +1766,151 @@ int main(int argc, char** argv) {
                 std::filesystem::path np(nl);
                 if (np.is_relative()) np = projRoot / np;
                 if (std::filesystem::is_regular_file(np, ec)) {
-#ifdef _WIN32
-                    const std::string plat = "windows-x86_64";
-#elif defined(__APPLE__)
-                    const std::string plat = "macos-arm64";
-#else
-                    const std::string plat = "linux-x86_64";
-#endif
+                    const std::string plat = TargetSpec::host().karPlatformId();
                     arch.addEntry("native/" + plat + "/" + np.filename().string(), readBinary(np));
                 }
             }
 
-            std::vector<const Program*> allProgs = coreProgs;
+            std::vector<LoadedUnit> depUnits;
+            std::set<std::filesystem::path> packLoadedFiles;
+            for (const auto& pf : projFiles) {
+                const auto cf = std::filesystem::weakly_canonical(pf, ec);
+                if (!cf.empty()) packLoadedFiles.insert(cf);
+            }
+            std::set<std::string> packVisited;
+            auto isPackIgnored = [](const std::filesystem::path& p) {
+                const std::string fn = p.filename().string();
+                return fn == ".git" || fn == "build" || fn == ".kinet" ||
+                       fn == "tests" || fn == "test" ||
+                       fn == "examples" || fn == "example" || fn.starts_with("cmake-build-");
+            };
+            auto loadPackDep = [&](auto& self,
+                                   const std::string& rawPath,
+                                   const std::filesystem::path& baseDir,
+                                   const std::vector<std::string>& repos,
+                                   bool embedShaded) -> bool {
+                if (rawPath.empty()) return true;
+                const std::string key = baseDir.string() + "::" + rawPath + (embedShaded ? "::shade" : "");
+                if (!packVisited.insert(key).second) return true;
+
+                std::error_code dec;
+                std::filesystem::path p;
+                const PackageSpec spec = parsePackageSpec(rawPath, baseDir, repos);
+                if (spec.isRemote) {
+                    std::string fetchErr;
+                    if (!fetchRemotePackage(spec, projRoot, false, quiet, p, fetchErr)) {
+                        std::cerr << "kn pack dependency error: " << fetchErr << "\n";
+                        return false;
+                    }
+                } else {
+                    p = std::filesystem::path(rawPath);
+                    if (p.is_relative() && !baseDir.empty()) p = baseDir / p;
+                }
+                p = std::filesystem::weakly_canonical(p, dec);
+                if (p.empty() || !std::filesystem::exists(p, dec)) return true;
+
+                auto addDepFile = [&](const std::filesystem::path& fp, const std::string& shadePrefix) {
+                    const auto cf = std::filesystem::weakly_canonical(fp, dec);
+                    if (cf.empty() || !packLoadedFiles.insert(cf).second) return true;
+                    LoadedUnit du = loadFile(cf, static_cast<uint16_t>(projUnits.size() + depUnits.size()));
+                    if (!du.ok) {
+                        for (const auto& d : du.diagnostics) std::cerr << renderer.render(d, du.source);
+                        return false;
+                    }
+                    if (embedShaded && !shadePrefix.empty()) {
+                        arch.addEntry("sources/shaded/" + shadePrefix + "/" + cf.filename().string(), readBinary(cf));
+                    }
+                    depUnits.push_back(std::move(du));
+                    return true;
+                };
+
+                if (std::filesystem::is_regular_file(p, dec) && p.extension() == ".kar") {
+                    std::string kerr;
+                    const auto depArch = KarArchive::readFromFile(p, &kerr);
+                    if (depArch) {
+                        for (const KarEntry* e : depArch->entriesWithPrefix("sources/")) {
+                            if (!e->path.ends_with(".kn")) continue;
+                            std::string src(e->data.begin(), e->data.end());
+                            LoadedUnit du = loadSource(std::filesystem::path(e->path).filename().string(),
+                                                       src,
+                                                       static_cast<uint16_t>(projUnits.size() + depUnits.size()));
+                            if (du.ok) {
+                                if (embedShaded) {
+                                    arch.addTextEntry("sources/shaded/" + p.stem().string() + "/" +
+                                                      std::filesystem::path(e->path).filename().string(), src);
+                                }
+                                depUnits.push_back(std::move(du));
+                            }
+                        }
+                    }
+                } else if (std::filesystem::is_regular_file(p, dec) && p.extension() == ".kn") {
+                    if (!addDepFile(p, embedShaded ? p.stem().string() : "")) return false;
+                } else if (std::filesystem::is_directory(p, dec)) {
+                    const std::string depName = p.filename().string();
+                    const auto subPropsPath = p / "props.kn";
+                    if (std::filesystem::is_regular_file(subPropsPath, dec)) {
+                        LoadedUnit subUnit = loadFile(subPropsPath, 0);
+                        if (subUnit.ok) {
+                            const ProjectProps subProps = TypeChecker::parseProps({&subUnit.program});
+                            for (const auto& plug : subProps.plugins) {
+                                if (!self(self, plug, p, subProps.repositories, embedShaded)) return false;
+                            }
+                            for (const auto& dep : subProps.depends) {
+                                if (!self(self, dep, p, subProps.repositories, embedShaded)) return false;
+                            }
+                            for (const auto& sh : subProps.shade) {
+                                if (!self(self, sh, p, subProps.repositories, true)) return false;
+                            }
+                            if (embedShaded) {
+                                const std::string plat = TargetSpec::host().karPlatformId();
+                                for (const auto& nl : subProps.nativeLibs) {
+                                    std::filesystem::path np(nl);
+                                    if (np.is_relative()) np = p / np;
+                                    if (std::filesystem::is_regular_file(np, dec)) {
+                                        arch.addEntry("native/" + plat + "/" + np.filename().string(), readBinary(np));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    std::vector<std::filesystem::path> depFiles;
+                    for (auto it = std::filesystem::recursive_directory_iterator(p, dec);
+                         it != std::filesystem::recursive_directory_iterator(); ++it) {
+                        if (it->is_directory(dec) && isPackIgnored(it->path())) {
+                            it.disable_recursion_pending();
+                            continue;
+                        }
+                        if (it->is_regular_file(dec) && it->path().extension() == ".kn" &&
+                            it->path().filename() != "props.kn") {
+                            depFiles.push_back(it->path());
+                        }
+                    }
+                    std::sort(depFiles.begin(), depFiles.end());
+                    for (const auto& df : depFiles) {
+                        if (!addDepFile(df, embedShaded ? depName : "")) return false;
+                    }
+                }
+                return true;
+            };
+
+            for (const auto& plug : pr.plugins) {
+                if (!loadPackDep(loadPackDep, plug, projRoot, pr.repositories, false)) return EXIT_FAILURE;
+            }
+            for (const auto& dep : pr.depends) {
+                if (!loadPackDep(loadPackDep, dep, projRoot, pr.repositories, false)) return EXIT_FAILURE;
+            }
+            for (const auto& co : pr.compileOnly) {
+                if (!loadPackDep(loadPackDep, co, projRoot, pr.repositories, false)) return EXIT_FAILURE;
+            }
+            for (const auto& sh : pr.shade) {
+                if (!loadPackDep(loadPackDep, sh, projRoot, pr.repositories, true)) return EXIT_FAILURE;
+            }
+
+            std::vector<const Program*> allProgs;
+            allProgs.reserve(depUnits.size() + projUnits.size() + coreProgs.size());
+            for (const auto& du : depUnits) allProgs.push_back(&du.program);
             for (const auto& u : projUnits) allProgs.push_back(&u.program);
+            for (const auto* cp : coreProgs) allProgs.push_back(cp);
             TypeChecker tc;
             attachNativeMarkProcessors(tc);
             const SemaContext sema = tc.analyze(allProgs);
@@ -1571,12 +1942,19 @@ int main(int argc, char** argv) {
 
             const std::string kindStr = (pr.kind == ProjectKind::Library) ? "library"
                                       : (pr.kind == ProjectKind::Plugin) ? "plugin" : "app";
+            std::string depsJson = "[";
+            for (size_t di = 0; di < pr.depends.size(); ++di) {
+                if (di > 0) depsJson += ", ";
+                depsJson += "\"" + KarArchive::jsonEscape(pr.depends[di]) + "\"";
+            }
+            depsJson += "]";
             std::string manifest = "{\n"
                 "  \"name\": \"" + KarArchive::jsonEscape(pkgName) + "\",\n"
                 "  \"version\": \"" + KarArchive::jsonEscape(pkgVer) + "\",\n"
                 "  \"kind\": \"" + kindStr + "\",\n"
                 "  \"entry\": \"" + KarArchive::jsonEscape(resolvedEntry) + "\",\n"
-                "  \"kinetVersion\": \"" + KarArchive::jsonEscape(pr.kinetVersion.empty() ? KINET_VERSION : pr.kinetVersion) + "\"\n"
+                "  \"kinetVersion\": \"" + KarArchive::jsonEscape(pr.kinetVersion.empty() ? KINET_VERSION : pr.kinetVersion) + "\",\n"
+                "  \"depends\": " + depsJson + "\n"
                 "}\n";
             arch.addTextEntry("META-INF/manifest.json", manifest);
 

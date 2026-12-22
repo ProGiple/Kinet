@@ -291,6 +291,17 @@ public:
         void exitArenasDownTo(size_t targetDepth, const ir::BytecodeModule& mod) {
             while (arenas.size() > targetDepth) exitArena(mod);
         }
+
+        bool containsPtr(const void* p) const noexcept {
+            const auto addr = reinterpret_cast<uintptr_t>(p);
+            for (const auto& scope : arenas) {
+                for (const ArenaChunk* c = scope.head; c != nullptr; c = c->next) {
+                    const auto base = reinterpret_cast<uintptr_t>(c->memory);
+                    if (addr >= base && addr < base + c->offset) return true;
+                }
+            }
+            return false;
+        }
     };
 
     VmHeap() = default;
@@ -420,20 +431,24 @@ public:
         return allocArraySlabUnlocked(length, elemSlots, bytes, elemFlags, color);
     }
 
-    inline bool isMarking() const noexcept { return gcPhase_ == GcPhase::Mark; }
+    inline bool isMarking() const noexcept {
+        return gcPhase_.load(std::memory_order_relaxed) == GcPhase::Mark;
+    }
+
+    inline bool needsGcStep() const noexcept {
+        return gcPhase_.load(std::memory_order_relaxed) != GcPhase::Idle ||
+               liveGcCount_ >= gcThreshold_;
+    }
 
     inline void writeBarrier(ObjectHeader* container, ObjectHeader* newChild, ObjectHeader* oldChild = nullptr) noexcept {
-        if (gcPhase_ != GcPhase::Mark) [[likely]] return;
-        if (oldChild && oldChild->color == static_cast<uint8_t>(HeapColor::Safe) &&
-            oldChild->gcColor() == GcMarkColor::White) {
-            shadeGray(oldChild);
+        if (gcPhase_.load(std::memory_order_relaxed) != GcPhase::Mark) [[likely]] return;
+        if (isMultithreaded()) {
+            std::lock_guard<std::mutex> lk(heapMutex_);
+            if (gcPhase_.load(std::memory_order_relaxed) != GcPhase::Mark) return;
+            writeBarrierUnlocked(container, newChild, oldChild);
+            return;
         }
-        if (container && container->gcColor() == GcMarkColor::Black &&
-            newChild &&
-            (newChild->color == static_cast<uint8_t>(HeapColor::Safe) || newChild->color == static_cast<uint8_t>(HeapColor::Owned)) &&
-            newChild->gcColor() == GcMarkColor::White) {
-            shadeGray(newChild);
-        }
+        writeBarrierUnlocked(container, newChild, oldChild);
     }
 
     void gcStep(const ir::BytecodeModule& mod, const RootScanFn& scanRoots) {
@@ -464,32 +479,14 @@ public:
     }
 
     void shadeChildrenOnCopy(ObjectHeader* dst, const ir::BytecodeModule& mod) noexcept {
-        if (!dst || gcPhase_ != GcPhase::Mark) return;
-        if (dst->color != static_cast<uint8_t>(HeapColor::Safe)) return;
-        if (dst->kind == static_cast<uint8_t>(HeapKind::Object)) {
-            if (dst->classIdx < mod.classes.size()) {
-                uint64_t* slots = objectSlots(dst);
-                const auto& meta = mod.classes[dst->classIdx];
-                for (const uint16_t off : meta.refFieldOffsets) {
-                    auto* child = reinterpret_cast<ObjectHeader*>(static_cast<uintptr_t>(slots[off]));
-                    if (child) shadeGray(child);
-                }
-                for (const auto& uf : meta.unionFieldSlots) {
-                    const uint32_t tag = static_cast<uint32_t>(slots[uf.tagOffset]);
-                    if (std::find(uf.refTags.begin(), uf.refTags.end(), tag) != uf.refTags.end()) {
-                        auto* child = reinterpret_cast<ObjectHeader*>(static_cast<uintptr_t>(slots[uf.tagOffset + 1]));
-                        if (child) shadeGray(child);
-                    }
-                }
-            }
-        } else if ((dst->flags & kHdrFlagRefElem) != 0) {
-            auto* arr = reinterpret_cast<ArrayHeader*>(dst);
-            uint64_t* data = arrayData(arr);
-            for (uint64_t i = 0; i < arr->length; ++i) {
-                auto* child = reinterpret_cast<ObjectHeader*>(static_cast<uintptr_t>(data[i * arr->elemSlots]));
-                if (child) shadeGray(child);
-            }
+        if (!dst || gcPhase_.load(std::memory_order_relaxed) != GcPhase::Mark) return;
+        if (isMultithreaded()) {
+            std::lock_guard<std::mutex> lk(heapMutex_);
+            if (gcPhase_.load(std::memory_order_relaxed) != GcPhase::Mark) return;
+            shadeChildrenOnCopyUnlocked(dst, mod);
+            return;
         }
+        shadeChildrenOnCopyUnlocked(dst, mod);
     }
 
     ObjectHeader* promoteArenaObject(ObjectHeader* src, HeapColor targetCol, const ir::BytecodeModule& mod) {
@@ -563,12 +560,12 @@ private:
         raw->flags     = 0;
         raw->slabClass = slabCls;
         if (color == HeapColor::Safe) {
-            if (gcPhase_ == GcPhase::Mark) raw->setGcColor(GcMarkColor::Black);
+            if (gcPhase_.load(std::memory_order_relaxed) == GcPhase::Mark) raw->setGcColor(GcMarkColor::Black);
             linkNode(gcHead_, raw);
             ++liveGcCount_;
             ++totalGcAllocs_;
         } else {
-            if (gcPhase_ == GcPhase::Mark) raw->setGcColor(GcMarkColor::Black);
+            if (gcPhase_.load(std::memory_order_relaxed) == GcPhase::Mark) raw->setGcColor(GcMarkColor::Black);
             linkNode(ownedHead_, raw);
             ++liveOwnedCount_;
             ++totalOwnedAllocs_;
@@ -587,11 +584,12 @@ private:
         raw->length           = length;
         raw->elemSlots        = elemSlots;
         if (color == HeapColor::Safe) {
-            if (gcPhase_ == GcPhase::Mark) raw->header.setGcColor(GcMarkColor::Black);
+            if (gcPhase_.load(std::memory_order_relaxed) == GcPhase::Mark) raw->header.setGcColor(GcMarkColor::Black);
             linkNode(gcHead_, &raw->header);
             ++liveGcCount_;
             ++totalGcAllocs_;
         } else {
+            if (gcPhase_.load(std::memory_order_relaxed) == GcPhase::Mark) raw->header.setGcColor(GcMarkColor::Black);
             linkNode(ownedHead_, &raw->header);
             ++liveOwnedCount_;
             ++totalOwnedAllocs_;
@@ -599,8 +597,50 @@ private:
         return raw;
     }
 
+    void writeBarrierUnlocked(ObjectHeader* container, ObjectHeader* newChild, ObjectHeader* oldChild) noexcept {
+        if (oldChild && oldChild->color == static_cast<uint8_t>(HeapColor::Safe) &&
+            oldChild->gcColor() == GcMarkColor::White) {
+            shadeGray(oldChild);
+        }
+        if (container && container->gcColor() == GcMarkColor::Black &&
+            newChild &&
+            (newChild->color == static_cast<uint8_t>(HeapColor::Safe) || newChild->color == static_cast<uint8_t>(HeapColor::Owned)) &&
+            newChild->gcColor() == GcMarkColor::White) {
+            shadeGray(newChild);
+        }
+    }
+
+    void shadeChildrenOnCopyUnlocked(ObjectHeader* dst, const ir::BytecodeModule& mod) noexcept {
+        if (!dst || dst->color != static_cast<uint8_t>(HeapColor::Safe)) return;
+        if (dst->kind == static_cast<uint8_t>(HeapKind::Object)) {
+            if (dst->classIdx < mod.classes.size()) {
+                uint64_t* slots = objectSlots(dst);
+                const auto& meta = mod.classes[dst->classIdx];
+                for (const uint16_t off : meta.refFieldOffsets) {
+                    auto* child = reinterpret_cast<ObjectHeader*>(static_cast<uintptr_t>(slots[off]));
+                    if (child) shadeGray(child);
+                }
+                for (const auto& uf : meta.unionFieldSlots) {
+                    const uint32_t tag = static_cast<uint32_t>(slots[uf.tagOffset]);
+                    if (std::find(uf.refTags.begin(), uf.refTags.end(), tag) != uf.refTags.end()) {
+                        auto* child = reinterpret_cast<ObjectHeader*>(static_cast<uintptr_t>(slots[uf.tagOffset + 1]));
+                        if (child) shadeGray(child);
+                    }
+                }
+            }
+        } else if ((dst->flags & kHdrFlagRefElem) != 0) {
+            auto* arr = reinterpret_cast<ArrayHeader*>(dst);
+            uint64_t* data = arrayData(arr);
+            for (uint64_t i = 0; i < arr->length; ++i) {
+                auto* child = reinterpret_cast<ObjectHeader*>(static_cast<uintptr_t>(data[i * arr->elemSlots]));
+                if (child) shadeGray(child);
+            }
+        }
+    }
+
     bool freeOwnedUnlocked(ObjectHeader* hdr, const ir::BytecodeModule& mod) {
         if (!hdr) return true;
+        if (!isLiveObjectPtrUnlocked(hdr)) return false;
         if ((hdr->flags & kHdrFlagFreed) != 0) return false;
         if (hdr->color == static_cast<uint8_t>(HeapColor::Safe)) return false;
         if (hdr->color == static_cast<uint8_t>(HeapColor::Arena)) return true;
@@ -614,31 +654,39 @@ private:
     }
 
     void gcStepUnlocked(const ir::BytecodeModule& mod, const RootScanFn& scanRoots) {
-        if (gcPhase_ == GcPhase::Idle) {
+        const GcPhase ph = gcPhase_.load(std::memory_order_relaxed);
+        if (ph == GcPhase::Idle) {
             if (liveGcCount_ < gcThreshold_) return;
             beginMark(scanRoots);
         }
-        if (gcPhase_ == GcPhase::Mark) {
+        const GcPhase cur = gcPhase_.load(std::memory_order_relaxed);
+        if (cur == GcPhase::Mark) {
             markStep(mod, kMarkBudget);
-        } else if (gcPhase_ == GcPhase::Sweep) {
+        } else if (cur == GcPhase::Sweep) {
             sweepStep(mod, kSweepBudget);
         }
     }
 
     void collectFullUnlocked(const ir::BytecodeModule& mod, const RootScanFn& scanRoots) {
-        if (gcHead_ == nullptr && gcPhase_ == GcPhase::Idle) return;
-        if (gcPhase_ == GcPhase::Sweep) {
-            while (gcPhase_ == GcPhase::Sweep) sweepStep(mod, std::numeric_limits<size_t>::max());
+        if (gcHead_ == nullptr && gcPhase_.load(std::memory_order_relaxed) == GcPhase::Idle) return;
+        if (gcPhase_.load(std::memory_order_relaxed) == GcPhase::Sweep) {
+            while (gcPhase_.load(std::memory_order_relaxed) == GcPhase::Sweep) sweepStep(mod, std::numeric_limits<size_t>::max());
             if (gcHead_ == nullptr) return;
         }
-        if (gcPhase_ == GcPhase::Idle) beginMark(scanRoots);
-        while (gcPhase_ == GcPhase::Mark) markStep(mod, std::numeric_limits<size_t>::max());
-        while (gcPhase_ == GcPhase::Sweep) sweepStep(mod, std::numeric_limits<size_t>::max());
+        if (gcPhase_.load(std::memory_order_relaxed) == GcPhase::Idle) beginMark(scanRoots);
+        while (gcPhase_.load(std::memory_order_relaxed) == GcPhase::Mark) markStep(mod, std::numeric_limits<size_t>::max());
+        while (gcPhase_.load(std::memory_order_relaxed) == GcPhase::Sweep) sweepStep(mod, std::numeric_limits<size_t>::max());
     }
 
     ObjectHeader* promoteArenaObjectUnlocked(ObjectHeader* src, HeapColor targetCol, const ir::BytecodeModule& mod) {
         std::unordered_map<ObjectHeader*, ObjectHeader*> visited;
-        auto promoteRec = [&](auto&& self, ObjectHeader* cur) -> ObjectHeader* {
+        struct PatchTask {
+            ObjectHeader* srcObj;
+            ObjectHeader* dstObj;
+        };
+        std::vector<PatchTask> worklist;
+
+        auto cloneShallow = [&](ObjectHeader* cur) -> ObjectHeader* {
             if (!cur || cur->color != static_cast<uint8_t>(HeapColor::Arena)) return cur;
             if (auto vit = visited.find(cur); vit != visited.end()) return vit->second;
 
@@ -655,38 +703,22 @@ private:
                 for (const uint16_t off : meta.stringFieldOffsets) {
                     std::memset(srcSlots + off, 0, sizeof(StringFrame));
                 }
-                for (const uint16_t off : meta.refFieldOffsets) {
-                    auto* child = reinterpret_cast<ObjectHeader*>(static_cast<uintptr_t>(dstSlots[off]));
-                    if (child && child->color == static_cast<uint8_t>(HeapColor::Arena)) {
-                        ObjectHeader* pChild = self(self, child);
-                        if (!pChild) return nullptr;
-                        dstSlots[off] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pChild));
-                    }
-                }
                 for (const auto& uf : meta.unionFieldSlots) {
                     const uint32_t tag = static_cast<uint32_t>(dstSlots[uf.tagOffset]);
                     if (uf.hasString && tag == kStringTypeId) {
                         std::memset(srcSlots + uf.tagOffset + 1, 0, sizeof(StringFrame));
-                    } else if (std::find(uf.refTags.begin(), uf.refTags.end(), tag) != uf.refTags.end()) {
-                        auto* child = reinterpret_cast<ObjectHeader*>(static_cast<uintptr_t>(dstSlots[uf.tagOffset + 1]));
-                        if (child && child->color == static_cast<uint8_t>(HeapColor::Arena)) {
-                            ObjectHeader* pChild = self(self, child);
-                            if (!pChild) return nullptr;
-                            dstSlots[uf.tagOffset + 1] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pChild));
-                        }
                     }
                 }
-                if (targetCol == HeapColor::Safe) shadeChildrenOnCopy(dstObj, mod);
+                worklist.push_back(PatchTask{cur, dstObj});
                 return dstObj;
             }
 
             if (cur->kind == static_cast<uint8_t>(HeapKind::Array)) {
                 auto* srcArr = reinterpret_cast<ArrayHeader*>(cur);
                 const bool isStr = (cur->flags & kHdrFlagStringElem) != 0;
-                const bool isRef = (cur->flags & kHdrFlagRefElem) != 0;
                 const size_t bytes = sizeof(ArrayHeader) + static_cast<size_t>(srcArr->length * srcArr->elemSlots) * sizeof(uint64_t);
                 const uint8_t elemFlags = static_cast<uint8_t>(
-                    (isStr ? kHdrFlagStringElem : 0u) | (isRef ? kHdrFlagRefElem : 0u));
+                    (isStr ? kHdrFlagStringElem : 0u) | ((cur->flags & kHdrFlagRefElem) != 0 ? kHdrFlagRefElem : 0u));
                 ArrayHeader* dstArr = allocArraySlabUnlocked(srcArr->length, srcArr->elemSlots, bytes, elemFlags, targetCol);
                 if (!dstArr) return nullptr;
                 visited.emplace(cur, &dstArr->header);
@@ -696,22 +728,63 @@ private:
                 std::memcpy(dstData, srcData, dataBytes);
                 if (isStr) {
                     std::memset(srcData, 0, dataBytes);
-                } else if (isRef && srcArr->elemSlots == 1) {
-                    for (uint64_t i = 0; i < srcArr->length; ++i) {
+                } else {
+                    worklist.push_back(PatchTask{cur, &dstArr->header});
+                }
+                return &dstArr->header;
+            }
+            return cur;
+        };
+
+        ObjectHeader* rootDst = cloneShallow(src);
+        if (!rootDst) return nullptr;
+
+        while (!worklist.empty()) {
+            const PatchTask task = worklist.back();
+            worklist.pop_back();
+            ObjectHeader* dst = task.dstObj;
+            if (dst->kind == static_cast<uint8_t>(HeapKind::Object)) {
+                const auto& meta = mod.classes[dst->classIdx];
+                uint64_t* dstSlots = objectSlots(dst);
+                for (const uint16_t off : meta.refFieldOffsets) {
+                    auto* child = reinterpret_cast<ObjectHeader*>(static_cast<uintptr_t>(dstSlots[off]));
+                    if (child && child->color == static_cast<uint8_t>(HeapColor::Arena)) {
+                        ObjectHeader* pChild = cloneShallow(child);
+                        if (!pChild) return nullptr;
+                        dstSlots[off] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pChild));
+                    }
+                }
+                for (const auto& uf : meta.unionFieldSlots) {
+                    const uint32_t tag = static_cast<uint32_t>(dstSlots[uf.tagOffset]);
+                    if (!(uf.hasString && tag == kStringTypeId) &&
+                        std::find(uf.refTags.begin(), uf.refTags.end(), tag) != uf.refTags.end()) {
+                        auto* child = reinterpret_cast<ObjectHeader*>(static_cast<uintptr_t>(dstSlots[uf.tagOffset + 1]));
+                        if (child && child->color == static_cast<uint8_t>(HeapColor::Arena)) {
+                            ObjectHeader* pChild = cloneShallow(child);
+                            if (!pChild) return nullptr;
+                            dstSlots[uf.tagOffset + 1] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pChild));
+                        }
+                    }
+                }
+                if (targetCol == HeapColor::Safe) shadeChildrenOnCopyUnlocked(dst, mod);
+            } else if (dst->kind == static_cast<uint8_t>(HeapKind::Array)) {
+                auto* dstArr = reinterpret_cast<ArrayHeader*>(dst);
+                const bool isRef = (dst->flags & kHdrFlagRefElem) != 0;
+                if (isRef && dstArr->elemSlots == 1) {
+                    uint64_t* dstData = arrayData(dstArr);
+                    for (uint64_t i = 0; i < dstArr->length; ++i) {
                         auto* child = reinterpret_cast<ObjectHeader*>(static_cast<uintptr_t>(dstData[i]));
                         if (child && child->color == static_cast<uint8_t>(HeapColor::Arena)) {
-                            ObjectHeader* pChild = self(self, child);
+                            ObjectHeader* pChild = cloneShallow(child);
                             if (!pChild) return nullptr;
                             dstData[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pChild));
                         }
                     }
                 }
-                if (targetCol == HeapColor::Safe) shadeChildrenOnCopy(&dstArr->header, mod);
-                return &dstArr->header;
+                if (targetCol == HeapColor::Safe) shadeChildrenOnCopyUnlocked(dst, mod);
             }
-            return cur;
-        };
-        return promoteRec(promoteRec, src);
+        }
+        return rootDst;
     }
 
     void linkNode(ObjectHeader*& head, ObjectHeader* node) noexcept {
@@ -732,7 +805,7 @@ private:
     }
 
     void shadeGray(ObjectHeader* obj) noexcept {
-        if (!obj) return;
+        if (!obj || !livePtrs_.contains(obj)) return;
         if (obj->color != static_cast<uint8_t>(HeapColor::Safe) &&
             obj->color != static_cast<uint8_t>(HeapColor::Owned)) return;
         if (obj->gcColor() != GcMarkColor::White) return;
@@ -839,6 +912,106 @@ private:
         }
     }
 
+    struct FlatPtrSet {
+        static constexpr uintptr_t kEmpty = 0;
+        static constexpr uintptr_t kTomb  = 1;
+        std::vector<uintptr_t> slots{};
+        size_t count = 0;
+        size_t tombs = 0;
+
+        static size_t hashPtr(uintptr_t v) noexcept {
+            v >>= 4;
+            v ^= v >> 30;
+            v *= 0xbf58476d1ce4e5b9ULL;
+            v ^= v >> 27;
+            v *= 0x94d049bb133111ebULL;
+            v ^= v >> 31;
+            return static_cast<size_t>(v);
+        }
+
+        void clear() noexcept {
+            slots.clear();
+            count = 0;
+            tombs = 0;
+        }
+
+        void rehash(size_t newCap) {
+            std::vector<uintptr_t> next(newCap, kEmpty);
+            const size_t mask = newCap - 1;
+            for (uintptr_t v : slots) {
+                if (v > kTomb) {
+                    size_t idx = hashPtr(v) & mask;
+                    while (next[idx] != kEmpty) idx = (idx + 1) & mask;
+                    next[idx] = v;
+                }
+            }
+            slots = std::move(next);
+            tombs = 0;
+        }
+
+        void insert(const ObjectHeader* p) {
+            const uintptr_t key = reinterpret_cast<uintptr_t>(p);
+            if (slots.empty()) {
+                slots.assign(256, kEmpty);
+            } else if ((count + tombs + 1) * 4 >= slots.size() * 3) {
+                const size_t nextCap = (count * 2 >= slots.size()) ? (slots.size() * 2) : slots.size();
+                rehash(nextCap);
+            }
+            const size_t mask = slots.size() - 1;
+            size_t idx = hashPtr(key) & mask;
+            size_t firstTomb = std::numeric_limits<size_t>::max();
+            while (true) {
+                const uintptr_t cur = slots[idx];
+                if (cur == key) return;
+                if (cur == kEmpty) {
+                    if (firstTomb != std::numeric_limits<size_t>::max()) {
+                        slots[firstTomb] = key;
+                        --tombs;
+                    } else {
+                        slots[idx] = key;
+                    }
+                    ++count;
+                    return;
+                }
+                if (cur == kTomb && firstTomb == std::numeric_limits<size_t>::max()) {
+                    firstTomb = idx;
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+
+        void erase(const ObjectHeader* p) noexcept {
+            if (slots.empty()) return;
+            const uintptr_t key = reinterpret_cast<uintptr_t>(p);
+            const size_t mask = slots.size() - 1;
+            size_t idx = hashPtr(key) & mask;
+            while (true) {
+                const uintptr_t cur = slots[idx];
+                if (cur == kEmpty) return;
+                if (cur == key) {
+                    slots[idx] = kTomb;
+                    --count;
+                    ++tombs;
+                    return;
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+
+        bool contains(const ObjectHeader* p) const noexcept {
+            if (count == 0 || slots.empty()) return false;
+            const uintptr_t key = reinterpret_cast<uintptr_t>(p);
+            const size_t mask = slots.size() - 1;
+            size_t idx = hashPtr(key) & mask;
+            while (true) {
+                const uintptr_t cur = slots[idx];
+                if (cur == kEmpty) return false;
+                if (cur == key) return true;
+                idx = (idx + 1) & mask;
+            }
+        }
+    };
+
     std::atomic<bool> multithreaded_{false};
     mutable std::mutex heapMutex_{};
 
@@ -850,7 +1023,7 @@ private:
     size_t totalGcAllocs_ = 0;
     size_t totalOwnedAllocs_ = 0;
 
-    GcPhase gcPhase_ = GcPhase::Idle;
+    std::atomic<GcPhase> gcPhase_{GcPhase::Idle};
     size_t gcThreshold_ = kMinGcThreshold;
     std::vector<ObjectHeader*> grayStack_{};
     ObjectHeader* sweepCursor_ = nullptr;
@@ -858,14 +1031,31 @@ private:
     size_t gcObjectsCollected_ = 0;
 
     ArenaState mainArena_{};
-    std::unordered_set<const ObjectHeader*> livePtrs_{};
+    FlatPtrSet livePtrs_{};
 
-public:
-    bool isLiveObjectPtr(const ObjectHeader* ptr) const noexcept {
+    bool isLiveObjectPtrUnlocked(const ObjectHeader* ptr, const ArenaState* arena = nullptr) const noexcept {
         if (!ptr || reinterpret_cast<uintptr_t>(ptr) < 0x10000u || (reinterpret_cast<uintptr_t>(ptr) & 7u) != 0) {
             return false;
         }
-        return livePtrs_.contains(ptr);
+        return livePtrs_.contains(ptr) ||
+               mainArena_.containsPtr(ptr) ||
+               (arena && arena != &mainArena_ && arena->containsPtr(ptr));
+    }
+
+public:
+    bool isLiveObjectPtr(const ObjectHeader* ptr, const ArenaState* arena = nullptr) const noexcept {
+        if (!ptr || reinterpret_cast<uintptr_t>(ptr) < 0x10000u || (reinterpret_cast<uintptr_t>(ptr) & 7u) != 0) {
+            return false;
+        }
+        if (isMultithreaded()) {
+            std::lock_guard<std::mutex> lk(heapMutex_);
+            return livePtrs_.contains(ptr) ||
+                   mainArena_.containsPtr(ptr) ||
+                   (arena && arena != &mainArena_ && arena->containsPtr(ptr));
+        }
+        return livePtrs_.contains(ptr) ||
+               mainArena_.containsPtr(ptr) ||
+               (arena && arena != &mainArena_ && arena->containsPtr(ptr));
     }
 };
 

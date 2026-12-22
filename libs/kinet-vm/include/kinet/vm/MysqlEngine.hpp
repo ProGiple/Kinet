@@ -1,6 +1,9 @@
 #pragma once
 
+#include "kinet/core/Platform.hpp"
+
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -10,10 +13,6 @@
 #include <string_view>
 #include <unordered_map>
 #include <vector>
-
-#ifndef _WIN32
-#include <dlfcn.h>
-#endif
 
 namespace kinet::vm::db {
 
@@ -67,11 +66,11 @@ struct MysqlApi {
     static const MysqlApi& instance() {
         static MysqlApi api = []() {
             MysqlApi a;
-#ifdef _WIN32
-            a.loadError = "MySQL dynamic loading is not supported on this platform build";
-#else
             const char* candidates[] = {
-#ifdef __APPLE__
+#ifdef _WIN32
+                "libmariadb.dll",
+                "libmysql.dll",
+#elif defined(__APPLE__)
                 "libmariadb.dylib",
                 "libmysqlclient.dylib",
 #else
@@ -82,15 +81,15 @@ struct MysqlApi {
 #endif
             };
             for (const char* name : candidates) {
-                a.lib = dlopen(name, RTLD_LAZY | RTLD_LOCAL);
+                a.lib = core::platform::openLibrary(name);
                 if (a.lib) break;
             }
             if (!a.lib) {
-                a.loadError = "Failed to load libmariadb/libmysqlclient (install mariadb-libs or mysql-client)";
+                a.loadError = "Failed to load mariadb/mysqlclient runtime library";
                 return a;
             }
             auto loadSym = [&](auto& dst, const char* sym) -> bool {
-                dst = reinterpret_cast<std::decay_t<decltype(dst)>>(dlsym(a.lib, sym));
+                dst = reinterpret_cast<std::decay_t<decltype(dst)>>(core::platform::findSymbol(a.lib, sym));
                 if (!dst) {
                     a.loadError = std::string("Missing MySQL symbol: ") + sym;
                     return false;
@@ -118,7 +117,6 @@ struct MysqlApi {
                 return a;
             }
             a.loaded = true;
-#endif
             return a;
         }();
         return api;
@@ -250,7 +248,7 @@ struct MysqlStmtState {
     bool closed = false;
 
     void setParam(int oneBasedIdx, MysqlBoundParam p) {
-        if (oneBasedIdx <= 0) return;
+        if (oneBasedIdx <= 0 || oneBasedIdx > 65535) return;
         const size_t idx = static_cast<size_t>(oneBasedIdx - 1);
         if (idx >= params.size()) params.resize(idx + 1);
         params[idx] = std::move(p);
@@ -264,13 +262,71 @@ struct MysqlStmtState {
         size_t paramIdx = 0;
         bool inSingle = false;
         bool inDouble = false;
+        bool inLineComment = false;
+        bool inBlockComment = false;
         for (size_t i = 0; i < sqlTemplate.size(); ++i) {
             const char c = sqlTemplate[i];
-            if (c == '\'' && !inDouble) {
-                inSingle = !inSingle;
+            if (inLineComment) {
                 out.push_back(c);
-            } else if (c == '"' && !inSingle) {
-                inDouble = !inDouble;
+                if (c == '\n') inLineComment = false;
+                continue;
+            }
+            if (inBlockComment) {
+                out.push_back(c);
+                if (c == '*' && i + 1 < sqlTemplate.size() && sqlTemplate[i + 1] == '/') {
+                    out.push_back(sqlTemplate[++i]);
+                    inBlockComment = false;
+                }
+                continue;
+            }
+            if (inSingle) {
+                out.push_back(c);
+                if (c == '\\' && i + 1 < sqlTemplate.size()) {
+                    out.push_back(sqlTemplate[++i]);
+                } else if (c == '\'') {
+                    if (i + 1 < sqlTemplate.size() && sqlTemplate[i + 1] == '\'') {
+                        out.push_back(sqlTemplate[++i]);
+                    } else {
+                        inSingle = false;
+                    }
+                }
+                continue;
+            }
+            if (inDouble) {
+                out.push_back(c);
+                if (c == '\\' && i + 1 < sqlTemplate.size()) {
+                    out.push_back(sqlTemplate[++i]);
+                } else if (c == '"') {
+                    if (i + 1 < sqlTemplate.size() && sqlTemplate[i + 1] == '"') {
+                        out.push_back(sqlTemplate[++i]);
+                    } else {
+                        inDouble = false;
+                    }
+                }
+                continue;
+            }
+            if (c == '-' && i + 1 < sqlTemplate.size() && sqlTemplate[i + 1] == '-') {
+                inLineComment = true;
+                out.push_back(c);
+                out.push_back(sqlTemplate[++i]);
+                continue;
+            }
+            if (c == '#') {
+                inLineComment = true;
+                out.push_back(c);
+                continue;
+            }
+            if (c == '/' && i + 1 < sqlTemplate.size() && sqlTemplate[i + 1] == '*') {
+                inBlockComment = true;
+                out.push_back(c);
+                out.push_back(sqlTemplate[++i]);
+                continue;
+            }
+            if (c == '\'') {
+                inSingle = true;
+                out.push_back(c);
+            } else if (c == '"') {
+                inDouble = true;
                 out.push_back(c);
             } else if (c == '?' && !inSingle && !inDouble) {
                 if (paramIdx < params.size()) {
@@ -286,19 +342,27 @@ struct MysqlStmtState {
                             out += (p.iVal != 0 ? "1" : "0");
                             break;
                         case MysqlBoundParam::Kind::Double: {
-                            std::ostringstream oss;
-                            oss << p.dVal;
-                            out += oss.str();
+                            if (!std::isfinite(p.dVal)) {
+                                out += "NULL";
+                            } else {
+                                std::ostringstream oss;
+                                oss << p.dVal;
+                                out += oss.str();
+                            }
                             break;
                         }
                         case MysqlBoundParam::Kind::String: {
                             std::string esc(p.sVal.size() * 2 + 1, '\0');
                             const unsigned long escLen = api.realEscapeString(
                                 db->handle, esc.data(), p.sVal.data(), static_cast<unsigned long>(p.sVal.size()));
-                            esc.resize(escLen);
-                            out.push_back('\'');
-                            out += esc;
-                            out.push_back('\'');
+                            if (escLen == static_cast<unsigned long>(-1)) {
+                                out += "NULL";
+                            } else {
+                                esc.resize(escLen);
+                                out.push_back('\'');
+                                out += esc;
+                                out.push_back('\'');
+                            }
                             break;
                         }
                     }

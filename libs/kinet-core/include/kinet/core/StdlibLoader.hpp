@@ -2,6 +2,7 @@
 
 #include "kinet/core/Diagnostics.hpp"
 #include "kinet/core/KarArchive.hpp"
+#include "kinet/core/Platform.hpp"
 #include "kinet/frontend/Lexer.hpp"
 #include "kinet/frontend/Parser.hpp"
 
@@ -15,6 +16,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace kinet::core {
@@ -145,6 +147,14 @@ inline bool loadAllStdlib(const std::filesystem::path& stdlibRoot,
         outUnits.push_back(std::move(hu));
         ++nextFid;
     }
+    for (auto& nu : loadCoreStdlib(stdlibRoot / "kinet" / "net", nextFid)) {
+        outUnits.push_back(std::move(nu));
+        ++nextFid;
+    }
+    for (auto& cu : loadCoreStdlib(stdlibRoot / "kinet" / "crypto", nextFid)) {
+        outUnits.push_back(std::move(cu));
+        ++nextFid;
+    }
     for (auto& uu : loadCoreStdlib(stdlibRoot / "kinet" / "util", nextFid)) {
         outUnits.push_back(std::move(uu));
         ++nextFid;
@@ -181,14 +191,18 @@ inline bool loadAllStdlibFromKar(const std::filesystem::path& karPath,
     const std::string_view order[] = {
         "sources/kinet/core/",
         "sources/kinet/io/",
+        "sources/kinet/crypto/",
+        "sources/kinet/net/",
         "sources/kinet/net/http/",
         "sources/kinet/util/",
         "sources/kinet/db/"
     };
     uint16_t nextFid = 0x8000u;
+    std::unordered_set<std::string> loadedPaths;
     for (const auto& pref : order) {
         for (const KarEntry* e : srcEntries) {
             if (!e->path.starts_with(pref) || !e->path.ends_with(".kn")) continue;
+            if (!loadedPaths.insert(e->path).second) continue;
             std::string src(e->data.begin(), e->data.end());
             std::string fname = std::filesystem::path(e->path).filename().string();
             LoadedUnit u = loadSource(std::move(fname), std::move(src), nextFid++);
@@ -255,17 +269,7 @@ inline std::filesystem::path resolveStdlibDir(const char* argv0,
         if (isValidStdlib(p)) return std::filesystem::weakly_canonical(p, ec);
     }
 
-    std::filesystem::path exePath;
-    const std::filesystem::path procExe("/proc/self/exe");
-    if (std::filesystem::exists(procExe, ec)) {
-        exePath = std::filesystem::read_symlink(procExe, ec);
-    }
-    if (exePath.empty() && argv0 && *argv0) {
-        const std::filesystem::path a0(argv0);
-        if (a0.is_absolute() || a0.has_parent_path()) {
-            exePath = std::filesystem::weakly_canonical(a0, ec);
-        }
-    }
+    std::filesystem::path exePath = platform::executablePath(argv0);
     if (!exePath.empty()) {
         const std::filesystem::path exeDir = exePath.parent_path();
         const std::filesystem::path candidates[] = {
@@ -278,16 +282,10 @@ inline std::filesystem::path resolveStdlibDir(const char* argv0,
         }
     }
 
-    if (const char* home = std::getenv("HOME"); home && *home) {
-        const std::filesystem::path homeStdlib = std::filesystem::path(home) / ".kinet" / "stdlib";
+    if (const std::filesystem::path home = platform::homeDir(); !home.empty()) {
+        const std::filesystem::path homeStdlib = home / ".kinet" / "stdlib";
         if (isValidStdlib(homeStdlib)) return std::filesystem::weakly_canonical(homeStdlib, ec);
     }
-#ifdef _WIN32
-    if (const char* userProfile = std::getenv("USERPROFILE"); userProfile && *userProfile) {
-        const std::filesystem::path winStdlib = std::filesystem::path(userProfile) / ".kinet" / "stdlib";
-        if (isValidStdlib(winStdlib)) return std::filesystem::weakly_canonical(winStdlib, ec);
-    }
-#endif
 
     const std::filesystem::path sysCandidates[] = {
         "/usr/local/share/kinet/stdlib",

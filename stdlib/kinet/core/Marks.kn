@@ -105,6 +105,16 @@ public mark Props {
     field path: string;
 }
 
+/// Marks a declaration as a static utility container (automatically `lock` and `class-manage`).
 *applicate <- Application.TYPE_DECL, Application.METHOD, Application.FIELD, Application.STMT, Application.VAR
-public mark Utility {
+public mark Utility {}
+
+/// Disables static infinite-loop rejection for an intentional daemon or event loop.
+*applicate <- Application.LOOP, Application.METHOD
+public mark AllowInfinite {}
+
+/// Restricts a declaration (class, frame, contract, method, or field) to specific target operating systems.
+*applicate <- Application.TYPE_DECL, Application.METHOD, Application.FIELD
+public mark Target {
+    field os: TargetOS[];
 }

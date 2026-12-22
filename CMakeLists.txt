@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(kinet VERSION 1.5.0 LANGUAGES CXX)
+project(kinet VERSION 1.6.0 LANGUAGES CXX)
 
 find_package(Threads REQUIRED)
 
@@ -11,6 +11,8 @@ add_library(kinet-core INTERFACE)
 target_sources(kinet-core INTERFACE
         ${CMAKE_CURRENT_SOURCE_DIR}/libs/kinet-core/include/kinet/core/Span.h
         ${CMAKE_CURRENT_SOURCE_DIR}/libs/kinet-core/include/kinet/core/Diagnostics.hpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/libs/kinet-core/include/kinet/core/Target.hpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/libs/kinet-core/include/kinet/core/Platform.hpp
         ${CMAKE_CURRENT_SOURCE_DIR}/libs/kinet-core/include/kinet/core/PropsConfig.hpp
         ${CMAKE_CURRENT_SOURCE_DIR}/libs/kinet-core/include/kinet/core/PackageFetcher.hpp
         ${CMAKE_CURRENT_SOURCE_DIR}/libs/kinet-core/include/kinet/core/ProjectTemplate.hpp
@@ -70,12 +72,47 @@ add_library(kinet-vm STATIC
         libs/kinet-vm/include/kinet/vm/MarkProcessorBridge.hpp
         libs/kinet-vm/include/kinet/vm/SqliteEngine.hpp
         libs/kinet-vm/include/kinet/vm/MysqlEngine.hpp
+        libs/kinet-vm/include/kinet/vm/PostgresEngine.hpp
+        libs/kinet-vm/include/kinet/vm/CryptoEngine.hpp
         libs/kinet-vm/src/Vm.cpp
 )
 target_include_directories(kinet-vm PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/libs/kinet-vm/include
 )
-target_link_libraries(kinet-vm PUBLIC kinet-ir Threads::Threads ${CMAKE_DL_LIBS})
+if (WIN32)
+    target_link_libraries(kinet-vm PUBLIC kinet-ir Threads::Threads ws2_32)
+elseif (ANDROID)
+    target_link_libraries(kinet-vm PUBLIC kinet-ir Threads::Threads ${CMAKE_DL_LIBS} log)
+else()
+    target_link_libraries(kinet-vm PUBLIC kinet-ir Threads::Threads ${CMAKE_DL_LIBS})
+endif()
+
+find_package(OpenSSL QUIET)
+if (OpenSSL_FOUND)
+    target_link_libraries(kinet-vm PUBLIC OpenSSL::Crypto)
+    target_compile_definitions(kinet-vm PUBLIC KINET_HAVE_OPENSSL=1)
+endif()
+
+find_package(PkgConfig QUIET)
+if (PkgConfig_FOUND)
+    pkg_check_modules(SODIUM QUIET IMPORTED_TARGET libsodium)
+    if (SODIUM_FOUND)
+        target_link_libraries(kinet-vm PUBLIC PkgConfig::SODIUM)
+        target_compile_definitions(kinet-vm PUBLIC KINET_HAVE_LIBSODIUM=1)
+    endif()
+    pkg_check_modules(LIBCRYPT QUIET IMPORTED_TARGET libxcrypt)
+    if (LIBCRYPT_FOUND)
+        target_link_libraries(kinet-vm PUBLIC PkgConfig::LIBCRYPT)
+        target_compile_definitions(kinet-vm PUBLIC KINET_HAVE_LIBCRYPT=1)
+    endif()
+endif()
+if (NOT LIBCRYPT_FOUND AND NOT WIN32)
+    find_library(LIBCRYPT_LIB crypt)
+    if (LIBCRYPT_LIB)
+        target_link_libraries(kinet-vm PUBLIC ${LIBCRYPT_LIB})
+        target_compile_definitions(kinet-vm PUBLIC KINET_HAVE_LIBCRYPT=1)
+    endif()
+endif()
 
 add_library(kinet-rt STATIC
         libs/kinet-rt/include/kinet/rt/KinetRt.h
@@ -89,24 +126,36 @@ target_link_libraries(kinet-rt PUBLIC kinet-vm)
 add_library(kinet-backend STATIC
         libs/kinet-backend/include/kinet/backend/JitEngine.hpp
         libs/kinet-backend/include/kinet/backend/LlvmAotEmitter.hpp
+        libs/kinet-backend/include/kinet/backend/CrossToolchain.hpp
         libs/kinet-backend/src/JitEngine.cpp
         libs/kinet-backend/src/LlvmAotEmitter.cpp
+        libs/kinet-backend/src/CrossToolchain.cpp
 )
 target_include_directories(kinet-backend PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/libs/kinet-backend/include
 )
 target_link_libraries(kinet-backend PUBLIC kinet-rt)
-target_compile_definitions(kinet-backend PRIVATE KINET_RT_LIB_PATH="$<TARGET_FILE:kinet-rt>")
+target_compile_definitions(kinet-backend PRIVATE
+        KINET_RT_LIB_PATH="$<TARGET_FILE:kinet-rt>"
+        KINET_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+)
 
-add_executable(kn apps/kinet-cli/src/main.cpp)
-target_link_libraries(kn PRIVATE kinet-backend)
-target_compile_definitions(kn PRIVATE KINET_STDLIB_DIR="${CMAKE_CURRENT_SOURCE_DIR}/stdlib")
+option(KINET_BUILD_CLI "Build the kn CLI executable" ON)
+option(KINET_BUILD_TESTS "Build the kn_tests test suite" ON)
 
-enable_testing()
-add_executable(kn_tests tests/main.cpp)
-target_link_libraries(kn_tests PRIVATE kinet-backend)
-target_compile_definitions(kn_tests PRIVATE KINET_STDLIB_DIR="${CMAKE_CURRENT_SOURCE_DIR}/stdlib")
-add_test(NAME kinet_suite COMMAND kn_tests)
+if (KINET_BUILD_CLI)
+    add_executable(kn apps/kinet-cli/src/main.cpp)
+    target_link_libraries(kn PRIVATE kinet-backend)
+    target_compile_definitions(kn PRIVATE KINET_STDLIB_DIR="${CMAKE_CURRENT_SOURCE_DIR}/stdlib")
+endif()
+
+if (KINET_BUILD_TESTS)
+    enable_testing()
+    add_executable(kn_tests tests/main.cpp)
+    target_link_libraries(kn_tests PRIVATE kinet-backend)
+    target_compile_definitions(kn_tests PRIVATE KINET_STDLIB_DIR="${CMAKE_CURRENT_SOURCE_DIR}/stdlib")
+    add_test(NAME kinet_suite COMMAND kn_tests)
+endif()
 
 if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(kinet-frontend PRIVATE -Wall -Wextra -Wpedantic)
@@ -115,8 +164,12 @@ if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(kinet-vm PRIVATE -Wall -Wextra -Wpedantic)
     target_compile_options(kinet-rt PRIVATE -Wall -Wextra -Wpedantic)
     target_compile_options(kinet-backend PRIVATE -Wall -Wextra -Wpedantic)
-    target_compile_options(kn PRIVATE -Wall -Wextra -Wpedantic)
-    target_compile_options(kn_tests PRIVATE -Wall -Wextra -Wpedantic)
+    if (KINET_BUILD_CLI)
+        target_compile_options(kn PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    if (KINET_BUILD_TESTS)
+        target_compile_options(kn_tests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
 endif()
 
 include(GNUInstallDirs)

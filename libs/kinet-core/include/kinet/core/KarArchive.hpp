@@ -132,22 +132,39 @@ public:
             return true;
         };
 
+        auto isSafeEntryPath = [](std::string_view p) -> bool {
+            if (p.empty() || p.front() == '/' || p.front() == '\\') return false;
+            if (p.find('\0') != std::string_view::npos || p.find('\\') != std::string_view::npos) return false;
+            if (p.size() >= 2 && std::isalpha(static_cast<unsigned char>(p[0])) && p[1] == ':') return false;
+            size_t s = 0;
+            while (s <= p.size()) {
+                const size_t slash = p.find('/', s);
+                const std::string_view seg = (slash == std::string_view::npos) ? p.substr(s) : p.substr(s, slash - s);
+                if (seg == "..") return false;
+                if (slash == std::string_view::npos) break;
+                s = slash + 1;
+            }
+            return true;
+        };
+
         uint16_t ver = 0;
         uint32_t count = 0;
         if (!readU16(ver) || ver != kVersion) return fail("Unsupported .kar version");
         if (!readU32(count)) return fail("Truncated .kar entry count");
+        if (count > (bytes.size() - pos) / 12) return fail("Invalid .kar entry count");
 
         KarArchive arch;
         arch.entries.reserve(count);
         for (uint32_t i = 0; i < count; ++i) {
             uint32_t pLen = 0;
-            if (!readU32(pLen) || pos + pLen > bytes.size()) return fail("Truncated .kar entry path");
+            if (!readU32(pLen) || pLen > bytes.size() - pos) return fail("Truncated .kar entry path");
             std::string path(reinterpret_cast<const char*>(bytes.data() + pos), pLen);
+            if (!isSafeEntryPath(path)) return fail("Unsafe .kar entry path: " + path);
             pos += pLen;
             uint64_t dLen = 0;
-            if (!readU64(dLen) || pos + dLen > bytes.size()) return fail("Truncated .kar entry data");
+            if (!readU64(dLen) || dLen > bytes.size() - pos) return fail("Truncated .kar entry data");
             std::vector<uint8_t> data(bytes.begin() + static_cast<std::ptrdiff_t>(pos),
-                                      bytes.begin() + static_cast<std::ptrdiff_t>(pos + dLen));
+                                      bytes.begin() + static_cast<std::ptrdiff_t>(pos + static_cast<size_t>(dLen)));
             pos += static_cast<size_t>(dLen);
             arch.entries.push_back(KarEntry{.path = std::move(path), .data = std::move(data)});
         }
@@ -167,7 +184,10 @@ public:
         }
         std::vector<uint8_t> bytes(static_cast<size_t>(sz));
         in.seekg(0);
-        in.read(reinterpret_cast<char*>(bytes.data()), sz);
+        if (!in.read(reinterpret_cast<char*>(bytes.data()), sz)) {
+            if (err) *err = "Failed to read .kar archive: " + path.string();
+            return std::nullopt;
+        }
         return deserialize(bytes, err);
     }
 
@@ -193,11 +213,23 @@ public:
     }
 
     static std::string jsonEscape(std::string_view s) {
+        static constexpr char kHex[] = "0123456789abcdef";
         std::string out;
         out.reserve(s.size() + 4);
-        for (const char c : s) {
-            if (c == '"' || c == '\\') out.push_back('\\');
-            out.push_back(c);
+        for (const unsigned char uc : s) {
+            if (uc == '"' || uc == '\\') { out.push_back('\\'); out.push_back(static_cast<char>(uc)); }
+            else if (uc == '\b') out += "\\b";
+            else if (uc == '\f') out += "\\f";
+            else if (uc == '\n') out += "\\n";
+            else if (uc == '\r') out += "\\r";
+            else if (uc == '\t') out += "\\t";
+            else if (uc < 0x20) {
+                out += "\\u00";
+                out.push_back(kHex[(uc >> 4) & 0x0Fu]);
+                out.push_back(kHex[uc & 0x0Fu]);
+            } else {
+                out.push_back(static_cast<char>(uc));
+            }
         }
         return out;
     }

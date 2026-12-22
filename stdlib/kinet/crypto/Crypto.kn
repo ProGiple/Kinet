@@ -1,0 +1,100 @@
+namespace kinet.crypto;
+
+/// Cross-platform Base64 and Base64URL encoder/decoder backed by native C++.
+*no-gc
+public class Base64 {
+    *native
+    public class-manage lock encode (string) {
+        -arg data: string;
+        return "";
+    }
+
+    *native
+    public class-manage lock decode (string) {
+        -arg encoded: string;
+        return "";
+    }
+
+    *native
+    public class-manage lock encodeUrl (string) {
+        -arg data: string;
+        return "";
+    }
+
+    *native
+    public class-manage lock decodeUrl (string) {
+        -arg encoded: string;
+        return "";
+    }
+}
+
+/// Cross-platform cryptographic hashing, key derivation, and constant-time comparison API.
+*no-gc
+public class Crypto {
+    *native
+    public class-manage lock sha1 (string) {
+        -arg data: string;
+        return "";
+    }
+
+    *native
+    public class-manage lock sha1Base64 (string) {
+        -arg data: string;
+        return "";
+    }
+
+    *native
+    public class-manage lock sha256 (string) {
+        -arg data: string;
+        return "";
+    }
+
+    *native
+    public class-manage lock sha512 (string) {
+        -arg data: string;
+        return "";
+    }
+
+    *native
+    public class-manage lock hmacSha256 (string) {
+        -arg key: string;
+        -arg message: string;
+        return "";
+    }
+
+    *native
+    public class-manage lock pbkdf2Sha256 (string) {
+        -arg password: string;
+        -arg salt: string;
+        -arg iterations: int = 10000;
+        -arg dkLen: int = 32;
+        return "";
+    }
+
+    *native
+    public class-manage lock bcryptHash (string) {
+        -arg password: string;
+        -arg cost: int = 10;
+        return "";
+    }
+
+    *native
+    public class-manage lock bcryptVerify (bool) {
+        -arg password: string;
+        -arg hash: string;
+        return false;
+    }
+
+    *native
+    public class-manage lock randomHex (string) {
+        -arg numBytes: int = 16;
+        return "";
+    }
+
+    *native
+    public class-manage lock constantTimeEquals (bool) {
+        -arg a: string;
+        -arg b: string;
+        return false;
+    }
+}

@@ -11,7 +11,9 @@
 #include "kinet/ir/Serializer.hpp"
 #include "kinet/sema/TypeChecker.hpp"
 #include "kinet/vm/MarkProcessorBridge.hpp"
+#include "kinet/vm/CryptoEngine.hpp"
 #include "kinet/vm/HttpEngine.hpp"
+#include "kinet/vm/PostgresEngine.hpp"
 #include "kinet/vm/Vm.hpp"
 
 #include <chrono>
@@ -301,11 +303,11 @@ private:
         ++passed_;
         std::cout << ansi_.green() << "[PASS]" << ansi_.reset() << " " << name;
         if (!note.empty()) std::cout << ansi_.gray() << " -> " << note << ansi_.reset();
-        std::cout << '\n';
+        std::cout << std::endl;
     }
 
     void fail(std::string_view name, const std::string& reason) {
-        std::cout << ansi_.red() << "[FAIL]" << ansi_.reset() << " " << name << "\n  " << reason << '\n';
+        std::cout << ansi_.red() << "[FAIL]" << ansi_.reset() << " " << name << "\n  " << reason << std::endl;
     }
 
     std::vector<const Program*> coreProgs_;
@@ -5157,13 +5159,13 @@ class AccessTest {
             return !sema.hasErrors() && sema.props.targetMode == expected;
         };
         const bool okJit = parseAndCheckProps(
-            "props ProjectProps { prop targetMode { link -arg m: any; m = TargetMode.JIT; } }\n*no-gc class App { main {} }\n",
+            "props ProjectProps { prop targetMode { link -arg m: any; m = TargetMode.JIT; } }\n",
             TargetMode::JIT);
         const bool okAot = parseAndCheckProps(
-            "props ProjectProps { prop targetMode { link -arg m: any; m = TargetMode.AOT; } }\n*no-gc class App { main {} }\n",
+            "props ProjectProps { prop targetMode { link -arg m: any; m = TargetMode.AOT; } }\n",
             TargetMode::AOT);
         const bool okVm = parseAndCheckProps(
-            "props ProjectProps { prop targetMode { link -arg m: any; m = TargetMode.VM; } }\n*no-gc class App { main {} }\n",
+            "props ProjectProps { prop targetMode { link -arg m: any; m = TargetMode.VM; } }\n",
             TargetMode::VM);
         t.expectBool("190. Props 7: props.kn targetMode = TargetMode.JIT / AOT / VM",
                      okJit && okAot && okVm,
@@ -6305,6 +6307,7 @@ class UncheckedCastWarnApp {
         std::vector<const Program*> progs = coreProgs;
         progs.push_back(&prog);
         TypeChecker tc(true);
+        attachNativeMarkProcessors(tc);
         const SemaContext sema = tc.analyze(progs);
         bool hasUncheckedWarn = false;
         for (const auto& w : sema.diagnostics) {
@@ -6809,6 +6812,2044 @@ class EventsApp {
         "3",
         "once;obj;obj;"
     });
+
+    t.expectVmOutput("255. VM: diamond <> subtype inference (List/Map) + cascade ..", R"kn(
+import kinet.util.*;
+
+*no-gc
+class Box<T> {
+    public field value: T;
+    constructor { -arg v: T; value = v; }
+}
+
+class DiamondApp {
+    main {
+        list: List<int> = new ArrayList<>
+            ..add <- 10
+            ..add <- 20
+            ..add <- 30;
+        map: Map<string, int> = new HashMap<>
+            ..put <- "k1", 7
+            ..put <- "k2", 9;
+        box: Box<string> = new Box<> <- "ok";
+        Console.log <- "$[list.size]:$[list.get <- 1]:$[map.get <- "k2"]:$[box.value]";
+    }
+}
+)kn", "DiamondApp::main", {
+        "3:20:9:ok"
+    });
+
+    t.expectVmOutput("256. VM: target-typed new <- args, new { ... }, return new, call arg", R"kn(
+*no-gc
+class PairBox {
+    public field a: int = 0;
+    public field b: int = 0;
+    constructor {}
+    constructor { -arg x: int; -arg y: int; a = x; b = y; }
+    public sum (int) { return a + b; }
+}
+
+class TargetNewApp {
+    makeBox (PairBox) {
+        return new <- 4, 5;
+    }
+
+    takeSum (int) {
+        -arg p: PairBox;
+        return p.sum;
+    }
+
+    main {
+        p1: PairBox = new <- 10, 20;
+        p2: PairBox = new { a = 3, b = 7 };
+        p3: PairBox = makeBox;
+        s: int = takeSum <- (new <- 11, 22);
+        Console.log <- "$[p1.sum]:$[p2.sum]:$[p3.sum]:$[s]";
+    }
+}
+)kn", "TargetNewApp::main", {
+        "30:10:9:33"
+    });
+
+    t.expectSema("257. Sema: bare new without expected type rejected", R"kn(
+class NoCtx {
+    main {
+        x = new;
+    }
+}
+)kn", true, "Cannot infer type for 'new'");
+
+    t.expectSema("258. Sema: diamond <> without expected type rejected", R"kn(
+class Box<T> {
+    public field v: T;
+}
+class BadDiamond {
+    main {
+        x = new Box<>;
+    }
+}
+)kn", true, "Cannot infer generic type arguments");
+
+    t.expectSema("259. Sema: while true with call and no exit rejected", R"kn(
+class InfCall {
+    main {
+        while true do {
+            Console.log <- "spin";
+        }
+    }
+}
+)kn", true, "condition is always true");
+
+    t.expectSema("260. Sema: unreachable mutation and break after proceed rejected", R"kn(
+class InfProceed {
+    main {
+        x: int = 0;
+        while x < 10 do {
+            proceed;
+            x++;
+            break;
+        }
+    }
+}
+)kn", true, "never modified");
+
+    t.expectSema("261. Sema: for i = 0, i < 10, i-- monotonic divergence rejected", R"kn(
+class InfDiverge {
+    main {
+        for i: int = 0, i < 10, i-- {
+        }
+    }
+}
+)kn", true, "never progresses toward termination bound");
+
+    t.expectSema("262. Sema: while x < 10 with self-canceling x += 0 rejected", R"kn(
+class InfNoOp {
+    main {
+        x: int = 0;
+        while x < 10 do {
+            x += 0;
+        }
+    }
+}
+)kn", true, "never modified");
+
+    t.expectSema("263. Sema: for i in 1..10 step 0 rejected", R"kn(
+class InfStepZero {
+    main {
+        for i in 1..10 step 0 {
+            Console.log <- i;
+        }
+    }
+}
+)kn", true, "step cannot be 0");
+
+    t.expectSema("264. Sema: while running with unmutated non-captured local across call rejected", R"kn(
+class InfLocalCall {
+    main {
+        running: bool = true;
+        while running do {
+            Console.log <- "tick";
+        }
+    }
+}
+)kn", true, "never modified");
+
+    t.expectVmOutput("265. VM: valid loops with *allow-infinite, .throw, arena break, and link arg", R"kn(
+*no-gc
+class ValidLoops {
+    bump {
+        link -arg flag: bool;
+        flag = false;
+    }
+
+    *allow-infinite
+    runDaemon (int) {
+        c: int = 0;
+        while true do {
+            c++;
+            if c == 2 { return c; }
+        }
+        return 0;
+    }
+
+    main {
+        flag: bool = true;
+        while flag do {
+            bump <- flag;
+        }
+        d: int = runDaemon;
+        *allow-infinite
+        while true do {
+            if d == 2 { break; }
+        }
+        arena 64 {
+            while true do {
+                break;
+            }
+        }
+        Console.log <- "ok:$[d]";
+    }
+}
+)kn", "ValidLoops::main", {
+        "ok:2"
+    });
+
+    {
+        const auto lin = TargetSpec::parse("linux-x64");
+        const auto mac = TargetSpec::parse("macos-arm64");
+        const auto win = TargetSpec::parse("windows-x64");
+        const auto andr = TargetSpec::parse("aarch64-linux-android24");
+        const auto ios = TargetSpec::parse("ios-arm64");
+        const auto iosSim = TargetSpec::parse("ios-sim-arm64");
+        t.expectBool("266. TargetSpec: parse all 5 OSes (linux, macos, windows, android, ios + triples)",
+                     lin && lin->os == TargetOS::Linux && lin->arch == TargetArch::X86_64 &&
+                     mac && mac->os == TargetOS::MacOS && mac->arch == TargetArch::Arm64 &&
+                     win && win->os == TargetOS::Windows && win->exeExt() == ".exe" &&
+                     andr && andr->os == TargetOS::Android && andr->isMobile() &&
+                     ios && ios->os == TargetOS::IOS && !ios->supportsJit() &&
+                     iosSim && iosSim->llvmTriple().find("simulator") != std::string::npos);
+    }
+
+    {
+        const std::string src = R"kn(
+class AotPlat {
+    main {
+        Console.log <- 42;
+    }
+}
+)kn";
+        Lexer lex(src, 0);
+        const auto lr = lex.tokenize();
+        Parser parser(lr.tokens, src);
+        const Program prog = parser.parseProgram();
+        std::vector<const Program*> progs = coreProgs;
+        progs.push_back(&prog);
+        TypeChecker tc;
+        attachNativeMarkProcessors(tc);
+        const SemaContext sema = tc.analyze(progs);
+        Compiler comp;
+        const CompileResult cr = comp.compile(progs, sema);
+        const std::string irAndroid = LlvmAotEmitter::emitLlvmIr(
+            cr.module, "AotPlat::main", *TargetSpec::parse("android-arm64"));
+        const std::string irIos = LlvmAotEmitter::emitLlvmIr(
+            cr.module, "AotPlat::main", *TargetSpec::parse("ios-arm64"));
+        t.expectBool("267. LlvmAotEmitter: emitLlvmIr emits target triple & datalayout for android-arm64 and ios-arm64",
+                     irAndroid.find("aarch64-linux-android24") != std::string::npos &&
+                     irAndroid.find("target datalayout = ") != std::string::npos &&
+                     irIos.find("arm64-apple-ios15.0") != std::string::npos);
+    }
+
+    t.expectVmOutput("268. VM: Platform.os, osName, archName, pointerSize, isDesktop", R"kn(
+*no-gc
+class PlatCheck {
+    main {
+        Console.log <- "$[Platform.os.name]:$[Platform.osName]:$[Platform.archName]:$[Platform.pointerSize]:$[Platform.isDesktop]";
+    }
+}
+)kn", "PlatCheck::main", {
+        std::string("LINUX:linux:x64:8:true")
+    });
+
+    {
+        const std::string condSrc = R"kn(
+*no-gc
+*target <- TargetOS.LINUX
+class PlatformDriver {
+    public kind (string) { return "linux-driver"; }
+}
+
+*no-gc
+*target <- TargetOS.ANDROID
+class PlatformDriver {
+    public kind (string) { return "android-driver"; }
+}
+
+*no-gc
+class DriverApp {
+    main {
+        scoped drv: PlatformDriver = new;
+        Console.log <- drv.kind;
+    }
+}
+)kn";
+        Lexer lex(condSrc, 0);
+        const auto lr = lex.tokenize();
+        Parser parser(lr.tokens, condSrc);
+        const Program prog = parser.parseProgram();
+        std::vector<const Program*> progs = coreProgs;
+        progs.push_back(&prog);
+
+        TypeChecker tcLin;
+        tcLin.setTarget(*TargetSpec::parse("linux-x64"));
+        attachNativeMarkProcessors(tcLin);
+        const SemaContext semaLin = tcLin.analyze(progs);
+        Compiler compLin;
+        const CompileResult crLin = compLin.compile(progs, semaLin);
+        VirtualMachine vmLin;
+        VmConfig cfgLin;
+        cfgLin.target = *TargetSpec::parse("linux-x64");
+        const VmResult resLin = vmLin.execute(crLin.module, "DriverApp::main", cfgLin);
+
+        TypeChecker tcAnd;
+        tcAnd.setTarget(*TargetSpec::parse("android-arm64"));
+        attachNativeMarkProcessors(tcAnd);
+        const SemaContext semaAnd = tcAnd.analyze(progs);
+        Compiler compAnd;
+        const CompileResult crAnd = compAnd.compile(progs, semaAnd);
+        VirtualMachine vmAnd;
+        VmConfig cfgAnd;
+        cfgAnd.target = *TargetSpec::parse("android-arm64");
+        const VmResult resAnd = vmAnd.execute(crAnd.module, "DriverApp::main", cfgAnd);
+
+        t.expectBool("269. Sema+VM: *target conditional compilation coexists across Linux and Android",
+                     !semaLin.hasErrors() && resLin.ok && resLin.output.size() == 1 && resLin.output[0] == "linux-driver" &&
+                     !semaAnd.hasErrors() && resAnd.ok && resAnd.output.size() == 1 && resAnd.output[0] == "android-driver");
+    }
+
+    {
+        const std::string pSrc = R"kn(
+props CrossProps {
+    prop target { return "android-arm64"; }
+    prop targets { return ["linux-x64", "android-arm64", "ios-arm64"]; }
+    prop sysroot { return "/opt/android-ndk/sysroot"; }
+}
+)kn";
+        Lexer pLex(pSrc, 0);
+        const auto pLr = pLex.tokenize();
+        Parser pParser(pLr.tokens, pSrc);
+        const Program pProg = pParser.parseProgram();
+        const ProjectProps cp = TypeChecker::parseProps({&pProg});
+        t.expectBool("270. Props: props.kn parses target, targets, and sysroot",
+                     cp.target == "android-arm64" &&
+                     cp.targets.size() == 3 &&
+                     cp.sysroot == "/opt/android-ndk/sysroot");
+    }
+
+    auto readProjectSources = [](const std::string& projectName) -> std::vector<std::string> {
+        const std::filesystem::path srcDir = std::filesystem::path("/home/progiple/KinetProjects") / projectName / "src";
+        std::vector<std::filesystem::path> files;
+        for (const auto& entry : std::filesystem::directory_iterator(srcDir)) {
+            if (entry.is_regular_file() && entry.path().extension() == ".kn") {
+                files.push_back(entry.path());
+            }
+        }
+        std::sort(files.begin(), files.end());
+        std::vector<std::string> out;
+        out.reserve(files.size());
+        for (const auto& p : files) {
+            std::ifstream in(p);
+            std::ostringstream ss;
+            ss << in.rdbuf();
+            out.push_back(ss.str());
+        }
+        return out;
+    };
+    auto buildMulti = [](const std::vector<std::string>& pkgFiles, std::string_view appSrc) -> std::vector<std::string_view> {
+        std::vector<std::string_view> views;
+        views.reserve(pkgFiles.size() + 1);
+        for (const auto& s : pkgFiles) views.push_back(s);
+        views.push_back(appSrc);
+        return views;
+    };
+
+    t.expectVmOutput("271. Stdlib: StringUtil", R"kn(
+*no-gc
+class StringUtilApp {
+    main {
+        Console.log <- (StringUtil.isNullOrEmpty <- null) as string;
+        Console.log <- (StringUtil.isNullOrBlank <- "   ") as string;
+        Console.log <- StringUtil.defaultIfEmpty <- "", "fallback";
+        Console.log <- StringUtil.reverse <- "Kinet";
+        Console.log <- StringUtil.padLeft <- "42", 5, "0";
+        Console.log <- StringUtil.padRight <- "hi", 4, "!";
+        Console.log <- StringUtil.truncate <- "HelloWorld", 6, "..";
+        Console.log <- StringUtil.capitalize <- "kinet";
+        Console.log <- StringUtil.camelToSnake <- "userFirstName";
+        Console.log <- StringUtil.snakeToCamel <- "user_first_name";
+        Console.log <- (StringUtil.countOccurrences <- "ababa", "aba") as string;
+        Console.log <- StringUtil.removePrefix <- "pre_name", "pre_";
+        Console.log <- StringUtil.removeSuffix <- "file.kn", ".kn";
+        Console.log <- StringUtil.join <- ["a", "b", "c"], "-";
+        Console.log <- StringUtil.substringBetween <- "[hello]", "[", "]";
+        Console.log <- (StringUtil.isDigits <- "12345") as string;
+        Console.log <- (StringUtil.isAlpha <- "Kinet") as string;
+        Console.log <- (StringUtil.isAlphaNumeric <- "Kinet2026") as string;
+    }
+}
+)kn", "StringUtilApp::main", {
+        "true", "true", "fallback", "teniK", "00042", "hi!!",
+        "Hell..", "Kinet", "user_first_name", "userFirstName",
+        "1", "name", "file", "a-b-c", "hello", "true", "true", "true"
+    });
+
+    t.expectVmOutput("272. Stdlib: Crypto (SHA-1/256/512, HMAC, PBKDF2, bcrypt) + Base64", R"kn(
+import kinet.crypto.Base64;
+import kinet.crypto.Crypto;
+
+*no-gc
+class CryptoApp {
+    main {
+        b64: string = Base64.encode <- "Kinet!";
+        Console.log <- b64;
+        Console.log <- Base64.decode <- b64;
+        u64: string = Base64.encodeUrl <- "a+b/c=";
+        Console.log <- Base64.decodeUrl <- u64;
+        Console.log <- Crypto.sha1 <- "abc";
+        Console.log <- Crypto.sha256 <- "abc";
+        s512: string = Crypto.sha512 <- "abc";
+        Console.log <- (s512.len) as string;
+        hm: string = Crypto.hmacSha256 <- "key", "The quick brown fox";
+        Console.log <- (hm.len) as string;
+        pb: string = Crypto.pbkdf2Sha256 <- "password", "salt", 1, 32;
+        Console.log <- pb;
+        bc: string = Crypto.bcryptHash <- "secret123", 4;
+        Console.log <- (Crypto.bcryptVerify <- "secret123", bc) as string;
+        Console.log <- (Crypto.bcryptVerify <- "wrong", bc) as string;
+        Console.log <- (Crypto.constantTimeEquals <- "abc", "abc") as string;
+        Console.log <- (Crypto.constantTimeEquals <- "abc", "abd") as string;
+    }
+}
+)kn", "CryptoApp::main", {
+        "S2luZXQh", "Kinet!", "a+b/c=",
+        "a9993e364706816aba3e25717850c26c9cd0d89d",
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "128", "64",
+        "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b",
+        "true", "false", "true", "false"
+    });
+
+    t.expectVmOutput("273. Stdlib: Stream & ParallelStream", R"kn(
+import kinet.util.ArrayList;
+import kinet.util.HashSet;
+import kinet.util.ParallelStream;
+import kinet.util.Stream;
+
+*no-gc
+class StreamApp {
+    main {
+        scoped list: ArrayList<int> = new ArrayList<>;
+        for i in 1..8 { list.add <- i; }
+        scoped s1: Stream<int> = list.stream
+            ..filter <- ([x] => x % 2 == 1)
+            ..map <- ([x] => x * 10)
+            ..skip <- 1
+            ..limit <- 2;
+        scoped res: ArrayList<int> = s1.toList;
+        Console.log <- (res.size) as string;
+        Console.log <- (res.get <- 0) as string;
+        Console.log <- (res.get <- 1) as string;
+
+        scoped s2: Stream<int> = list.stream;
+        s2.filter <- ([x] => x <= 4);
+        sum: int = s2.reduce <- 0, ([a, b] => a + b);
+        Console.log <- sum as string;
+        scoped s3: Stream<int> = list.stream;
+        Console.log <- (s3.anyMatch <- ([x] => x == 5)) as string;
+        scoped s4: Stream<int> = list.stream;
+        Console.log <- (s4.allMatch <- ([x] => x < 10)) as string;
+        scoped s5: Stream<int> = list.stream;
+        Console.log <- (s5.noneMatch <- ([x] => x > 10)) as string;
+
+        scoped big: ArrayList<int> = new ArrayList<>;
+        for i in 1..32 { big.add <- i; }
+        scoped ps: ParallelStream<int> = big.parallelStream
+            ..filter <- ([x] => x % 2 == 0)
+            ..map <- ([x] => x / 2);
+        pSum: int = ps.reduce <- 0, ([a, b] => a + b);
+        Console.log <- pSum as string;
+    }
+}
+)kn", "StreamApp::main", {
+        "2", "30", "50", "10", "true", "true", "true", "136"
+    });
+
+    t.expectVmOutput("274. Stdlib: LiveStream & ParallelLiveStream eager stage-fusing trace", R"kn(
+import kinet.util.ArrayList;
+import kinet.util.LiveStream;
+import kinet.util.ParallelLiveStream;
+
+*no-gc
+class LiveStreamApp {
+    main {
+        scoped list: ArrayList<int> = new ArrayList<>;
+        list.add <- 1;
+        list.add <- 2;
+        list.add <- 3;
+        trace: string = "";
+
+        scoped s: LiveStream<int> = list.liveStream
+            ..map <- ([x] => {
+                trace += "F(" + (x as string) + ");";
+                return x + 1;
+            })
+            ..map <- ([x] => {
+                trace += "F2(" + (x as string) + ");";
+                return x * 10;
+            });
+        Console.log <- "after_maps:" + trace;
+
+        s.filter <- ([x] => {
+            trace += "P(" + (x as string) + ");";
+            return x >= 30;
+        });
+        Console.log <- "after_filter1:" + trace;
+
+        s.map <- ([x] => {
+            trace += "F3(" + (x as string) + ");";
+            return x + 5;
+        });
+        Console.log <- "after_map3:" + trace;
+
+        s.filter <- ([x] => {
+            trace += "P2(" + (x as string) + ");";
+            return x > 35;
+        });
+        Console.log <- "after_filter2:" + trace;
+
+        scoped out: ArrayList<int> = s.toList;
+        Console.log <- "after_toList:" + trace;
+        Console.log <- (out.size) as string;
+        Console.log <- (out.get <- 0) as string;
+
+        scoped big: ArrayList<int> = new ArrayList<>;
+        for i in 1..20 { big.add <- i; }
+        scoped pls: ParallelLiveStream<int> = big.parallelLiveStream
+            ..map <- ([x] => x * 2)
+            ..filter <- ([x] => x <= 10);
+        pRes: int = pls.reduce <- 0, ([a, b] => a + b);
+        Console.log <- pRes as string;
+    }
+}
+)kn", "LiveStreamApp::main", {
+        "after_maps:",
+        "after_filter1:F(1);F2(2);F(2);F2(3);F(3);F2(4);",
+        "after_map3:F(1);F2(2);F(2);F2(3);F(3);F2(4);P(20);P(30);P(40);",
+        "after_filter2:F(1);F2(2);F(2);F2(3);F(3);F2(4);P(20);P(30);P(40);F3(30);F3(40);",
+        "after_toList:F(1);F2(2);F(2);F2(3);F(3);F2(4);P(20);P(30);P(40);F3(30);F3(40);P2(35);P2(45);",
+        "1",
+        "45",
+        "30"
+    });
+
+    t.expectVmOutput("275. Stdlib: Sql savepoints & Transactions.inTransaction", R"kn(
+import kinet.db.Connection;
+import kinet.db.Database;
+import kinet.db.ResultSet;
+import kinet.db.SqlException;
+import kinet.db.Transaction;
+import kinet.db.Transactions;
+
+*no-gc
+class SqlTxApp {
+    main {
+        err: Exception? = null;
+        try err {
+            scoped conn: Connection = Database.openSqlite <- ":memory:";
+            conn.execute <- "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)";
+            scoped tx: Transaction = conn.beginTransaction;
+            conn.execute <- "INSERT INTO items (id, name) VALUES (1, 'a')";
+            tx.savepoint <- "sp1";
+            conn.execute <- "INSERT INTO items (id, name) VALUES (2, 'b')";
+            tx.rollbackTo <- "sp1";
+            tx.releaseSavepoint <- "sp1";
+            tx.commit;
+
+            scoped rs: ResultSet = conn.query <- "SELECT COUNT(*) FROM items";
+            if rs.next {
+                Console.log <- (rs.getInt <- 0) as string;
+            }
+            rs.close;
+            Transactions.inTransaction <- (conn), ([itx] => {
+                itx.savepoint <- "sp_inner";
+                itx.releaseSavepoint <- "sp_inner";
+                return true;
+            });
+            scoped rs2: ResultSet = conn.query <- "SELECT COUNT(*) FROM items";
+            if rs2.next {
+                Console.log <- (rs2.getInt <- 0) as string;
+            }
+            rs2.close;
+            conn.close;
+        } else-if err as SqlException e {
+            Console.log <- "ERR:" + e.message;
+        }
+    }
+}
+)kn", "SqlTxApp::main", {"1", "1"});
+
+    {
+        kinet::vm::db::PgConnParams pgp;
+        const bool okUrl = kinet::vm::db::parsePostgresUrl("postgres://alice:s3cr3t@db.local:5433/appdb", pgp);
+        const std::string pgSql = kinet::vm::db::convertQMarksToPgParams("SELECT * FROM users WHERE name = ? AND age > ? AND tag = '?'");
+        t.expectBool("275b. PostgresEngine: URL parser & ? -> $N parameter converter",
+                     okUrl && pgp.user == "alice" && pgp.password == "s3cr3t" &&
+                     pgp.host == "db.local" && pgp.port == 5433 && pgp.database == "appdb" &&
+                     pgSql == "SELECT * FROM users WHERE name = $1 AND age > $2 AND tag = '?'");
+    }
+
+    {
+        const auto kedisFiles = readProjectSources("Kedis");
+        t.expectVmOutputMulti("276. Package: Kedis (RESP2 codec, KV/Hash/List/Set/PubSub, DTO Repo, Marks Mapper)",
+            buildMulti(kedisFiles, R"kn(
+import kedis.KedisClient;
+import kedis.KedisCodec;
+import kedis.KedisDocument;
+import kedis.KedisEntity;
+import kedis.KedisField;
+import kedis.KedisId;
+import kedis.KedisIndex;
+import kedis.KedisMapper;
+import kedis.KedisOp;
+import kedis.KedisParams;
+import kedis.KedisRepo;
+import kedis.KedisRepoExecutor;
+import kedis.KedisRepository;
+import kedis.RespCodec;
+import kedis.RespDecodeResult;
+import kedis.RespValue;
+import kinet.util.ArrayList;
+
+*kedis-entity <- "sessions", 3600
+class SessionEntity {
+    *kedis-id
+    public field id: string = "";
+
+    *kedis-index
+    *kedis-field <- "user_id"
+    public field userId: string = "";
+
+    public field role: string = "guest";
+}
+
+*kedis-repo <- "SessionEntity"
+contract SessionRepo {
+    *kedis-op <- "FIND_BY_ID", ""
+    embody findSession (KedisDocument?) { -arg id: string; }
+
+    *kedis-op <- "FIND_BY_INDEX", "user_id"
+    embody findByUser (ArrayList<string>) { -arg userId: string; }
+}
+
+class UserDto {
+    public field name: string = "";
+    public field age: int = 0;
+    constructor { -arg n: string; -arg a: int; name = n; age = a; }
+}
+
+class UserCodec {
+    contract this public KedisCodec<UserDto>;
+    public encode (string) {
+        -arg value: UserDto;
+        return value.name + "|" + (value.age as string);
+    }
+    public decode (UserDto) {
+        -arg raw: string;
+        parts: string[] = raw.split <- "|";
+        return new UserDto <- parts[0], (StringUtil.parseInt <- parts[1]);
+    }
+}
+
+class KedisApp {
+    main {
+        wire: string = RespCodec.encodeCommand <- ["SET", "k1", "v1"];
+        decRes: RespDecodeResult = RespCodec.decode <- wire, 0;
+        decoded: RespValue = decRes.value;
+        Console.log <- (decoded.elementCount) as string;
+        Console.log <- decoded.elements[0].text;
+
+        scoped client: KedisClient = KedisClient.local;
+        client.set <- "greeting", "hello";
+        Console.log <- (client.get <- "greeting") ?? "";
+        Console.log <- (client.incr <- "hits") as string;
+        Console.log <- (client.incr <- "hits") as string;
+        client.hSet <- "user:1", "role", "admin";
+        Console.log <- (client.hGet <- "user:1", "role") ?? "";
+        client.lPush <- "q", "job1";
+        Console.log <- (client.rPop <- "q") ?? "";
+        client.sAdd <- "tags", "kinet";
+        Console.log <- (client.sIsMember <- "tags", "kinet") as string;
+
+        codec: UserCodec = new;
+        client.set <- "user:42", (codec.encode <- (new UserDto <- "Alice", 30));
+        rawDto: string? = client.get <- "user:42";
+        if rawDto != null {
+            rawStr: string = rawDto;
+            u: UserDto = codec.decode <- rawStr;
+            Console.log <- u.name + ":" + (u.age as string);
+        }
+
+        mapper: KedisMapper = new;
+        sdoc: KedisDocument = (new KedisDocument)..put <- "user_id", "u-42"..put <- "role", "owner";
+        mapper.save <- classOf(SessionEntity), "s-1", sdoc, client;
+        foundDoc: KedisDocument? = mapper.findById <- classOf(SessionEntity), "s-1", client;
+        if foundDoc != null {
+            d: KedisDocument = foundDoc;
+            Console.log <- d.get <- "role";
+        }
+        scoped idxIds: ArrayList<string> = mapper.findIdsByIndex <- classOf(SessionEntity), "user_id", "u-42", client;
+        Console.log <- idxIds.get <- 0;
+
+        repoExec: KedisRepoExecutor = new;
+        rDocOpt: KedisDocument? = repoExec.findOne <- classOf(SessionRepo), "findSession", ((new KedisParams)..put <- "id", "s-1"), client;
+        if rDocOpt != null {
+            rd: KedisDocument = rDocOpt;
+            Console.log <- rd.get <- "role";
+        }
+        scoped rIds: ArrayList<string> = repoExec.findByIndex <- classOf(SessionRepo), "findByUser", ((new KedisParams)..put <- "user_id", "u-42"), client;
+        Console.log <- rIds.get <- 0;
+    }
+}
+)kn"), "KedisApp::main", {
+            "3", "SET", "hello", "1", "2", "admin", "job1", "true", "Alice:30", "owner", "s-1", "owner", "s-1"
+        });
+    }
+
+    {
+        const auto kafkaFiles = readProjectSources("KinetKafka");
+        t.expectVmOutputMulti("277. Package: KinetKafka (topics, partitions, producer batch, consumer group, marks)",
+            buildMulti(kafkaFiles, R"kn(
+import kinet.kafka.ConsumerRecord;
+import kinet.kafka.KafkaBroker;
+import kinet.kafka.KafkaConsumer;
+import kinet.kafka.KafkaKey;
+import kinet.kafka.KafkaListener;
+import kinet.kafka.KafkaListenerMeta;
+import kinet.kafka.KafkaParams;
+import kinet.kafka.KafkaProducer;
+import kinet.kafka.KafkaPublish;
+import kinet.kafka.KafkaRepo;
+import kinet.kafka.KafkaRepoExecutor;
+import kinet.kafka.KafkaSchema;
+import kinet.kafka.KafkaTopic;
+import kinet.kafka.KafkaTopicMeta;
+import kinet.kafka.ProducerRecord;
+import kinet.util.ArrayList;
+
+*kafka-topic <- "orders", 3
+class OrderEvent {
+    *kafka-key
+    public field orderId: string = "";
+}
+
+class OrderListener {
+    *kafka-listener <- "orders", "billing-group"
+    public onOrder { -arg payload: string; }
+}
+
+*kafka-repo <- "orders"
+contract OrderPublisher {
+    *kafka-publish <- "orders", "orderId", "payload"
+    embody publishOrder (int, long) { -arg orderId: string; -arg payload: string; }
+}
+
+*no-gc
+class KafkaApp {
+    main {
+        broker: KafkaBroker = new;
+        provisioned: int = KafkaSchema.provisionTopics <- broker;
+        Console.log <- provisioned as string;
+        tMeta: KafkaTopicMeta = KafkaSchema.describeTopic <- classOf(OrderEvent);
+        Console.log <- tMeta.topicName + ":" + tMeta.keyField;
+        scoped ls: ArrayList<KafkaListenerMeta> = KafkaSchema.describeListeners <- classOf(OrderListener);
+        Console.log <- (ls.get <- 0).groupId;
+
+        producer: KafkaProducer = new <- broker;
+        p0, off0 = producer.send <- (new ProducerRecord <- "orders", "k1", "order-1", 0);
+        producer.enqueue <- (new ProducerRecord <- "orders", "k1", "order-2", 0);
+        producer.enqueue <- (new ProducerRecord <- "orders", "k2", "order-3", 1);
+        flushed: int = producer.flush;
+        Console.log <- flushed as string;
+        Console.log <- off0 as string;
+
+        consumer: KafkaConsumer = new <- broker, "billing-group";
+        consumer.subscribe <- "orders";
+        scoped batch: ArrayList<ConsumerRecord> = consumer.poll <- 10;
+        Console.log <- (batch.size) as string;
+        Console.log <- (broker.committedOffset <- "billing-group", "orders", p0) as string;
+
+        kp: KafkaParams = (new KafkaParams)..put <- "orderId", "k9"..put <- "payload", "order-9";
+        rp, roff = KafkaRepoExecutor.publish <- classOf(OrderPublisher), "publishOrder", kp, producer;
+        scoped lrecs: ArrayList<ConsumerRecord> = KafkaRepoExecutor.pollListener <- classOf(OrderListener), "onOrder", broker, 10;
+        Console.log <- (lrecs.get <- 0).value;
+    }
+}
+)kn"), "KafkaApp::main", {"1", "orders:orderId", "billing-group", "2", "0", "3", "2", "order-9"});
+    }
+
+    {
+        const auto kabbitFiles = readProjectSources("KabbitMQ");
+        t.expectVmOutputMulti("278. Package: KabbitMQ (DIRECT/FANOUT/TOPIC wildcards, ack/nack, marks topology)",
+            buildMulti(kabbitFiles, R"kn(
+import kabbitmq.ExchangeType;
+import kabbitmq.KabbitBroker;
+import kabbitmq.KabbitChannel;
+import kabbitmq.KabbitExchangeSpec;
+import kabbitmq.KabbitListener;
+import kabbitmq.KabbitMessage;
+import kabbitmq.KabbitParams;
+import kabbitmq.KabbitPublish;
+import kabbitmq.KabbitQueueSpec;
+import kabbitmq.KabbitRepo;
+import kabbitmq.KabbitRepoExecutor;
+import kabbitmq.KabbitTopology;
+
+*kabbit-exchange-spec <- "events", "TOPIC"
+*kabbit-queue-spec <- "q_orders", "events", "order.*.paid"
+class OrdersQueueSpec {}
+
+*kabbit-exchange-spec <- "events", "TOPIC"
+*kabbit-queue-spec <- "q_audit", "events", "#"
+class AuditQueueSpec {}
+
+*kabbit-repo <- "events"
+contract OrderPublisherRepo {
+    *kabbit-publish <- "events", "order.{region}.paid"
+    embody sendPaid (int) { -arg region: string; -arg body: string; }
+}
+
+class OrderConsumerHandler {
+    *kabbit-listener <- "q_orders", false
+    public onPaid { -arg body: string; }
+}
+
+*no-gc
+class KabbitApp {
+    main {
+        broker: KabbitBroker = new;
+        ch: KabbitChannel = new <- broker;
+        declared: int = KabbitTopology.declareAll <- ch;
+        Console.log <- declared as string;
+
+        d1: int = ch.basicPublish <- "events", "order.eu.paid", "payload-1";
+        d2: int = ch.basicPublish <- "events", "user.login", "payload-2";
+        Console.log <- d1 as string;
+        Console.log <- d2 as string;
+
+        m1: KabbitMessage? = ch.basicGet <- "q_orders", false;
+        if m1 != null {
+            msg: KabbitMessage = m1;
+            Console.log <- msg.body;
+            ch.basicNack <- msg.deliveryTag, true;
+        }
+        m2: KabbitMessage? = ch.basicGet <- "q_orders", false;
+        if m2 != null {
+            msg2: KabbitMessage = m2;
+            Console.log <- msg2.body;
+            ch.basicAck <- msg2.deliveryTag;
+        }
+        Console.log <- (broker.queueDepth <- "q_orders") as string;
+        Console.log <- (broker.queueDepth <- "q_audit") as string;
+
+            kp: KabbitParams = new KabbitParams;
+        kp.put <- "region", "us";
+        kp.put <- "body", "repo-paid";
+        pubCnt: int = KabbitRepoExecutor.publish <- classOf(OrderPublisherRepo), "sendPaid", kp, ch;
+        rmOpt: KabbitMessage? = KabbitRepoExecutor.consumeListener <- classOf(OrderConsumerHandler), "onPaid", ch;
+        if rmOpt != null {
+            rm: KabbitMessage = rmOpt;
+            Console.log <- rm.body;
+            ch.basicAck <- rm.deliveryTag;
+        }
+    }
+}
+)kn"), "KabbitApp::main", {"2", "2", "1", "payload-1", "payload-1", "0", "2", "repo-paid"});
+    }
+
+    {
+        const auto strataFiles = readProjectSources("Strata");
+        t.expectVmOutputMulti("279. Package: Strata ORM (marks, index/fk/transient, multi-dialect DDL, live SQLite CRUD)",
+            buildMulti(strataFiles, R"kn(
+import kinet.db.Connection;
+import kinet.db.Database;
+import kinet.db.SqlException;
+import kinet.db.Transaction;
+import kinet.db.TxCallback;
+import kinet.util.ArrayList;
+import strata.Agent;
+import strata.Column;
+import strata.CountBy;
+import strata.Entity;
+import strata.FindBy;
+import strata.ForeignKey;
+import strata.Id;
+import strata.Index;
+import strata.Inject;
+import strata.Modifying;
+import strata.NotNull;
+import strata.Param;
+import strata.Query;
+import strata.Repository;
+import strata.Service;
+import strata.SqlDialect;
+import strata.StrataAgentMeta;
+import strata.StrataCompiledQuery;
+import strata.StrataContext;
+import strata.StrataParams;
+import strata.StrataQueryEngine;
+import strata.StrataRepositoryExecutor;
+import strata.StrataRow;
+import strata.StrataSchema;
+import strata.StrataSession;
+import strata.StrataTableMeta;
+import strata.StrataTxManager;
+import strata.Table;
+import strata.Transactional;
+import strata.Transient;
+
+*entity
+*table <- "users"
+*no-gc
+class UserEntity {
+    *id
+    public field id: long = 0L;
+
+    *not-null
+    *index
+    *column <- "full_name"
+    public field fullName: string = "";
+
+    public field age: int = 0;
+
+    *transient
+    public field cachedLabel: string = "";
+}
+
+*repository <- "UserEntity", "userRepo"
+contract UserRepository {
+    *find-by <- ["full_name"], "id", 10
+    embody findByName (ArrayList<StrataRow>) { -arg fullName: string; }
+
+    *query <- "SELECT id, fullName, age FROM UserEntity WHERE age >= :minAge AND fullName ILIKE :pattern ORDER BY age"
+    embody searchAdults (ArrayList<StrataRow>) {
+        -arg minAge: int;
+        -arg pattern: string;
+    }
+
+    *count-by <- ["age"]
+    embody countWithAge (int) { -arg age: int; }
+
+    *modifying
+    *query <- "UPDATE UserEntity SET age = :newAge WHERE fullName = :name"
+    embody updateAgeByName (int) { -arg newAge: int; -arg name: string; }
+}
+
+*agent
+class AuditAgent {
+    public field tag: string = "AUDIT_OK";
+    constructor {}
+}
+
+*service <- "userService"
+class UserService {
+    public field ctorAudit: AuditAgent?;
+
+    *inject
+    public field extraAudit: AuditAgent?;
+
+    *inject
+    constructor {
+        -arg auditAgent: AuditAgent;
+        ctorAudit = auditAgent;
+    }
+
+    *transactional <- "SERIALIZABLE", false
+    public registerAdult { -arg name: string; }
+}
+
+class StrataTestTx {
+    contract this public TxCallback;
+    constructor {}
+    public run (bool) {
+        -arg tx: Transaction;
+        when tx {
+            as @Active {
+                tx.savepoint <- "sp_strata";
+                tx.releaseSavepoint <- "sp_strata";
+            }
+            as @Finished {}
+        };
+        return true;
+    }
+}
+
+class StrataApp {
+    class-manage runCrud (bool~) {
+        -arg session: StrataSession;
+        link -arg conn: Connection@Open;
+        row1: StrataRow = (new StrataRow)..put <- "full_name", "Alice"..putInt <- "age", 28;
+        id1: long = session.insert <- classOf(UserEntity), row1, conn;
+
+        row2: StrataRow = (new StrataRow)..put <- "full_name", "Bob"..putInt <- "age", 34;
+        id2: long = session.insert <- classOf(UserEntity), row2, conn;
+
+        found: StrataRow? = session.findById <- classOf(UserEntity), id1, conn;
+        if found != null {
+            r: StrataRow = found;
+            Console.log <- (r.get <- "full_name") + ":" + (r.get <- "age");
+        }
+        rowU: StrataRow = (new StrataRow)..put <- "full_name", "Alice2"..putInt <- "age", 29;
+        session.update <- classOf(UserEntity), id1, rowU, conn;
+        allCnt: int = session.countAll <- classOf(UserEntity), conn;
+        Console.log <- allCnt as string;
+        session.deleteById <- classOf(UserEntity), id2, conn;
+        afterDelCnt: int = session.countAll <- classOf(UserEntity), conn;
+        Console.log <- afterDelCnt as string;
+        return true;
+    }
+
+    class-manage runDiAndRepo (bool~) {
+        -arg session: StrataSession;
+        link -arg conn: Connection@Open;
+        ctx: StrataContext = new;
+        bootCnt: int = ctx.bootstrap;
+        scoped agents: ArrayList<StrataAgentMeta> = StrataContext.discoverAgents;
+        injs: string[] = StrataContext.describeInjections <- classOf(UserService);
+        svcOpt: any? = ctx.getAgent <- "userService";
+        diOk: bool = false;
+        if svcOpt as UserService svc {
+            if svc.ctorAudit != null && svc.extraAudit != null {
+                ca: AuditAgent = svc.ctorAudit;
+                ea: AuditAgent = svc.extraAudit;
+                diOk = (ca.tag == "AUDIT_OK") && (ea.tag == "AUDIT_OK");
+            }
+        }
+        Console.log <- (ctx.hasAgent <- "userService") as string + ":" + injs[0] + ":" + (diOk as string) + ":" + ((agents.size >= 3 && bootCnt >= 2) as string);
+
+        StrataTxManager.runInTx <- classOf(UserService), "registerAdult", conn, new StrataTestTx;
+        row3: StrataRow = (new StrataRow)..put <- "full_name", "Carol"..putInt <- "age", 40;
+        session.insert <- classOf(UserEntity), row3, conn;
+
+        pgCq: StrataCompiledQuery = StrataQueryEngine.compileMethod <- classOf(UserRepository), "searchAdults", SqlDialect.POSTGRES;
+        Console.log <- pgCq.sql;
+
+        exec: StrataRepositoryExecutor = new StrataRepositoryExecutor <- SqlDialect.SQLITE;
+        sp1: StrataParams = new StrataParams;
+        sp1.putInt <- "minAge", 35;
+        sp1.put <- "pattern", "%carol%";
+        adults: ArrayList<StrataRow> = exec.queryList <- classOf(UserRepository), "searchAdults", sp1, conn;
+        r0: StrataRow = adults.get <- 0;
+        Console.log <- r0.get <- "full_name";
+        cnt40: int = exec.queryCount <- classOf(UserRepository), "countWithAge", ((new StrataParams)..putInt <- "age", 40), conn;
+        Console.log <- cnt40 as string;
+        upd: int = exec.execute <- classOf(UserRepository), "updateAgeByName", ((new StrataParams)..putInt <- "newAge", 41..put <- "name", "Carol"), conn;
+        Console.log <- upd as string;
+        return true;
+    }
+
+    main {
+        meta: StrataTableMeta = StrataSchema.describe <- classOf(UserEntity);
+        Console.log <- meta.tableName;
+        Console.log <- meta.createTableSql <- SqlDialect.POSTGRES;
+        idxSqls: string[] = meta.createIndexSqls;
+        Console.log <- idxSqls[0];
+
+        err: Exception? = null;
+        try err {
+            scoped conn: Connection = Database.openSqlite <- ":memory:";
+            session: StrataSession = new <- SqlDialect.SQLITE;
+            session.createTable <- classOf(UserEntity), conn;
+            runCrud <- session, conn;
+            runDiAndRepo <- session, conn;
+            conn.close;
+        } else-if err as SqlException e {
+            Console.log <- "ERR:" + e.message;
+        }
+    }
+}
+)kn"), "StrataApp::main", {
+            "users",
+            "CREATE TABLE IF NOT EXISTS users (id BIGSERIAL PRIMARY KEY, full_name TEXT NOT NULL, age INT)",
+            "CREATE INDEX IF NOT EXISTS idx_users_full_name ON users (full_name)",
+            "Alice:28",
+            "2",
+            "1",
+            "true:ctor:auditAgent->auditAgent:true:true",
+            "SELECT id, full_name, age FROM users WHERE age >= ? AND full_name ILIKE ? ORDER BY age",
+            "Carol",
+            "1",
+            "1"
+        });
+    }
+
+    {
+        const auto wsFiles = readProjectSources("KinetWS");
+        t.expectVmOutputMulti("280. Package: KinetWS (RFC 6455 handshake + frame encode/decode + WsRouter marks)",
+            buildMulti(wsFiles, R"kn(
+import kinet.ws.WsDecodeResult;
+import kinet.ws.WsEndpoint;
+import kinet.ws.WsEndpointMeta;
+import kinet.ws.WsFrame;
+import kinet.ws.WsFrameCodec;
+import kinet.ws.WsHandshake;
+import kinet.ws.WsOnMessage;
+import kinet.ws.WsOpcode;
+import kinet.ws.WsRouter;
+
+*ws-endpoint <- "/ws/chat", "json"
+class ChatEndpoint {
+    *ws-on-message
+    public onMsg { -arg payload: string; }
+}
+
+class WsApp {
+    main {
+        ep: WsEndpointMeta? = WsRouter.findByPath <- "/ws/chat";
+        if ep != null {
+            em: WsEndpointMeta = ep;
+            Console.log <- em.path + ":" + em.onMessageMethod;
+        }
+
+        accept: string = WsHandshake.computeAcceptKey <- "dGhlIHNhbXBsZSBub25jZQ==";
+        Console.log <- accept;
+        resp: string = "HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n";
+        Console.log <- (WsHandshake.verifyUpgradeResponse <- resp, "dGhlIHNhbXBsZSBub25jZQ==") as string;
+
+        f: WsFrame = new <- WsOpcode.TEXT, "Hello Kinet WS!", true, true;
+        wire: string = WsFrameCodec.encode <- f;
+        decRes: WsDecodeResult = WsFrameCodec.decode <- wire, 0;
+        dec: WsFrame = decRes.frameVal;
+        Console.log <- dec.payload;
+        Console.log <- (dec.masked) as string;
+    }
+}
+)kn"), "WsApp::main", {
+            "/ws/chat:onMsg",
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
+            "true",
+            "Hello Kinet WS!",
+            "true"
+        });
+    }
+
+    {
+        const auto grpcFiles = readProjectSources("KinetGrpc");
+        t.expectVmOutputMulti("281. Package: KinetGrpc (Protobuf wire codec + gRPC framing + RPC + marks schema)",
+            buildMulti(grpcFiles, R"kn(
+import kinet.grpc.GrpcChannel;
+import kinet.grpc.GrpcFrameCodec;
+import kinet.grpc.GrpcMethod;
+import kinet.grpc.GrpcParams;
+import kinet.grpc.GrpcProtoMapper;
+import kinet.grpc.GrpcResponse;
+import kinet.grpc.GrpcSchema;
+import kinet.grpc.GrpcServer;
+import kinet.grpc.GrpcService;
+import kinet.grpc.GrpcServiceMeta;
+import kinet.grpc.GrpcStatus;
+import kinet.grpc.GrpcStubExecutor;
+import kinet.grpc.ProtoField;
+import kinet.grpc.ProtoMessage;
+import kinet.grpc.ProtoMessageMeta;
+import kinet.grpc.ProtoReader;
+import kinet.grpc.ProtoWriter;
+
+*proto-message <- "HelloReq"
+class HelloReq {
+    *proto-field <- 1, "string"
+    public field name: string = "";
+}
+
+*grpc-service <- "demo", "Greeter"
+class GreeterSvc {
+    *grpc-method <- "SayHello", false
+    public sayHello (string) { -arg n: string; return n; }
+}
+
+class GrpcApp {
+    main {
+        pm: ProtoMessageMeta = GrpcSchema.describeMessage <- classOf(HelloReq);
+        sm: GrpcServiceMeta = GrpcSchema.describeService <- classOf(GreeterSvc);
+        Console.log <- pm.messageName + ":" + sm.methods[0].fullPath;
+
+        scoped srv: GrpcServer = new;
+        srv.registerUnary <- "/demo.Greeter/SayHello", ([req] => {
+            scoped rd: ProtoReader = new <- req.payload;
+            t1, w1 = rd.readTag;
+            name: string = rd.readString;
+            t2, w2 = rd.readTag;
+            num: int = rd.readSint32;
+
+            scoped wr: ProtoWriter = new ProtoWriter;
+            wr.writeString <- 1, ("Hi " + name + "#" + (num as string));
+            return new GrpcResponse <- GrpcStatus.OK, (wr.toBytes);
+        });
+
+        scoped ch: GrpcChannel = new <- srv;
+        scoped reqWr: ProtoWriter = new ProtoWriter;
+        reqWr.writeString <- 1, "Kinet";
+        reqWr.writeSint32 <- 2, -42;
+
+        res: GrpcResponse = ch.callUnary <- "/demo.Greeter/SayHello", (reqWr.toBytes);
+        Console.log <- (res.status == GrpcStatus.OK) as string;
+        scoped outRd: ProtoReader = new <- res.payload;
+        t3, w3 = outRd.readTag;
+        Console.log <- outRd.readString;
+
+        miss: GrpcResponse = ch.callUnary <- "/demo.Greeter/Missing", "";
+        Console.log <- (miss.status == GrpcStatus.NOT_FOUND) as string;
+
+        stubExec: GrpcStubExecutor = new;
+        stubRes: GrpcResponse = stubExec.callUnary <- classOf(GreeterSvc), "SayHello", classOf(HelloReq), ((new GrpcParams)..put <- "name", "Stub"), ch;
+        scoped outRd2: ProtoReader = new <- stubRes.payload;
+        t4, w4 = outRd2.readTag;
+        Console.log <- outRd2.readString;
+    }
+}
+)kn"), "GrpcApp::main", {
+            "HelloReq:/demo.Greeter/SayHello",
+            "true",
+            "Hi Kinet#-42",
+            "true",
+            "Hi Stub#0"
+        });
+    }
+
+    {
+        // Security hardening verification
+        const std::string pgEsc = kinet::vm::db::convertQMarksToPgParams(
+            "SELECT * FROM t WHERE a = 'it''s ?' AND b = ? -- comment ?");
+        const bool pgOk = (pgEsc == "SELECT * FROM t WHERE a = 'it''s ?' AND b = $1 -- comment ?");
+        const std::string rnd1 = kinet::vm::crypto::randomHex(16);
+        const std::string rnd2 = kinet::vm::crypto::randomHex(16);
+        const bool cryptoOk = rnd1.size() == 32 && rnd2.size() == 32 && rnd1 != rnd2 &&
+                              kinet::vm::crypto::constantTimeEquals("secret123", "secret123") &&
+                              !kinet::vm::crypto::constantTimeEquals("secret123", "secret124");
+        t.expectBool("282. Security: Postgres escaped quotes/comments + OS CSPRNG + constant-time equals",
+                     pgOk && cryptoOk);
+    }
+
+    t.expectSemaMulti("283. Mark: ambiguous mark across wildcard imports rejected", {
+        R"kn(
+namespace lib.a;
+*runtime
+public mark Tag { field a: string = "A"; }
+)kn",
+        R"kn(
+namespace lib.b;
+*runtime
+public mark Tag { field b: string = "B"; }
+)kn",
+        R"kn(
+namespace app;
+import lib.a.*;
+import lib.b.*;
+
+*tag <- "x"
+class Demo {}
+)kn"
+    }, true);
+
+    t.expectVmOutputMulti("284. Mark: conflict resolved via # import and *namespace.mark qualification", {
+        R"kn(
+namespace lib.a;
+*runtime
+public mark Tag { field a: string = "A"; }
+)kn",
+        R"kn(
+namespace lib.b;
+import kinet.core.Class;
+import kinet.core.Mark;
+*runtime
+public mark Tag { field b: string = "B"; }
+public class LibBHelper {
+    public class-manage readB (string) {
+        -arg c: Class;
+        m: Mark? = c.getMark <- classOf(Tag);
+        if m as Tag t { return t.b; }
+        return "NONE";
+    }
+}
+)kn",
+        R"kn(
+namespace app;
+import lib.a.*;
+import lib.b.*;
+import lib.a.Marks#!Tag;
+
+*tag <- "fromA"
+class First {}
+
+*lib.b.tag <- "fromB"
+class Second {}
+
+class App {
+    main {
+        m1: Mark? = classOf(First).getMark <- classOf(Tag);
+        if m1 as Tag t1 { Console.log <- t1.a; }
+        Console.log <- LibBHelper.readB <- classOf(Second);
+    }
+}
+)kn"
+    }, "App::main", {"fromA", "fromB"});
+
+    // 285. Covariant 'this' return type in base class inherited without override
+    t.expectVmOutput("285. Self-type: covariant 'this' fluent chaining on subclass", R"kn(
+namespace test;
+
+class Base {
+    public field x: int = 0;
+
+    public setX (this) {
+        -arg v: int;
+        this.x = v;
+        return this;
+    }
+}
+
+class Child {
+    parent this public Base;
+    public field y: int = 0;
+
+    public setY (this) {
+        -arg v: int;
+        this.y = v;
+        return this;
+    }
+}
+
+class Main {
+    main {
+        c: Child = (new Child).setX <- 10 .. .setY <- 25;
+        Console.log <- c.x;
+        Console.log <- c.y;
+    }
+}
+)kn", "Main::main", {"10", "25"});
+
+    // 286. Self-type 'this' and nullable 'this?' in contract and template
+    t.expectVmOutput("286. Self-type: 'this' and 'this?' in contract and template", R"kn(
+namespace test;
+
+contract Cloneable {
+    embody clone (this);
+    embody maybeSelf (this?) {
+        -arg ok: bool;
+    }
+}
+
+class Box {
+    contract this public Cloneable;
+    public field val: int = 0;
+
+    constructor {
+        -arg v: int;
+        this.val = v;
+    }
+
+    public clone (this) => new Box <- this.val;
+    public maybeSelf (this?) {
+        -arg ok: bool;
+        if ok => return this;
+        return null;
+    }
+}
+
+class Main {
+    main {
+        b: Box = new Box <- 42;
+        b2: Box = b.clone;
+        Console.log <- b2.val;
+        m: Box? = b.maybeSelf <- true;
+        if m != null => Console.log <- m.val; else => Console.log <- -1;
+        m2: Box? = b.maybeSelf <- false;
+        if m2 != null => Console.log <- m2.val; else => Console.log <- -1;
+    }
+}
+)kn", "Main::main", {"42", "42", "-1"});
+
+    // 287. Operators in contract and template with polymorphic dispatch + stdlib operator templates
+    t.expectVmOutput("287. Operators: stdlib Addable, Subtractable, Arithmetic, Comparable, Negatable, Indexable", R"kn(
+namespace test;
+
+class Vec2 {
+    public field x: int = 0;
+    public field y: int = 0;
+
+    constructor {
+        -arg x: int;
+        -arg y: int;
+        this.x = x;
+        this.y = y;
+    }
+
+    public operator+ (this) {
+        -arg other: this;
+        return new Vec2 <- this.x + other.x, this.y + other.y;
+    }
+
+    public operator- (this) {
+        -arg other: this;
+        return new Vec2 <- this.x - other.x, this.y - other.y;
+    }
+
+    public operator- (this) => new Vec2 <- (0 - this.x), (0 - this.y);
+
+    public operator* (this) {
+        -arg other: this;
+        return new Vec2 <- this.x * other.x, this.y * other.y;
+    }
+
+    public operator/ (this) {
+        -arg other: this;
+        return new Vec2 <- this.x / other.x, this.y / other.y;
+    }
+
+    public operator== (bool) {
+        -arg other: this;
+        return this.x == other.x && this.y == other.y;
+    }
+
+    public operator< (bool) {
+        -arg other: this;
+        return (this.x + this.y) < (other.x + other.y);
+    }
+
+    public operator> (bool) {
+        -arg other: this;
+        return (this.x + this.y) > (other.x + other.y);
+    }
+
+    public operator[] (int) {
+        -arg idx: int;
+        if idx == 0 => return this.x;
+        return this.y;
+    }
+}
+
+class Main {
+    main {
+        v1: Vec2 = new Vec2 <- 6, 8;
+        v2: Vec2 = new Vec2 <- 2, 4;
+
+        sum: Vec2 = v1 + v2;
+        diff: Vec2 = v1 - v2;
+        neg: Vec2 = -v2;
+        Console.log <- sum[0];
+        Console.log <- diff[1];
+        Console.log <- neg[0];
+
+        Console.log <- v1 > v2;
+        Console.log <- v1 == v1;
+
+        a: Addable = v1;
+        av: Vec2 = (a + v2) as Vec2;
+        Console.log <- av[0];
+
+        b: Vec2 = new Vec2 <- 1, 1;
+        b += v2;
+        Console.log <- b.x;
+    }
+}
+)kn", "Main::main", {"8", "4", "-2", "true", "true", "8", "3"});
+
+    // 288. Intersection type A && B and multiple template conformance (positive)
+    t.expectVmOutput("288. Intersection: A && B and composed templates", R"kn(
+namespace test;
+
+class Num {
+    contract this public Addable, Subtractable;
+    public field v: int = 0;
+
+    constructor {
+        -arg v: int;
+        this.v = v;
+    }
+
+    public operator+ (this) {
+        -arg other: this;
+        return new Num <- this.v + other.v;
+    }
+
+    public operator- (this) {
+        -arg other: this;
+        return new Num <- this.v - other.v;
+    }
+}
+
+class Main {
+    useBoth (int) {
+        -arg x: Addable && Subtractable;
+        -arg y: Addable && Subtractable;
+        s: Num = (x + y) as Num;
+        d: Num = (x - y) as Num;
+        return s.v + d.v;
+    }
+
+    useBothGeneric<T> (int) {
+        -arg x: T;
+        -arg y: T;
+        contract T public Addable, Subtractable;
+        s: Num = (x + y) as Num;
+        return s.v;
+    }
+
+    main {
+        n1: Num = new Num <- 10;
+        n2: Num = new Num <- 3;
+        Console.log <- useBoth <- n1, n2;
+        Console.log <- useBothGeneric<Num> <- n1, n2;
+    }
+}
+)kn", "Main::main", {"20", "13"});
+
+    // 289. Intersection type A && B rejects incomplete implementation (negative)
+    t.expectSema("289. Intersection: rejects type implementing only Addable", R"kn(
+namespace test;
+
+class OnlyAdd {
+    public field v: int = 0;
+    public operator+ (this) {
+        -arg other: this;
+        return new OnlyAdd;
+    }
+}
+
+class Main {
+    needBoth {
+        -arg x: Addable && Subtractable;
+    }
+
+    main {
+        needBoth <- new OnlyAdd;
+    }
+}
+)kn", true);
+
+    // 290. Extra operators: <=, >=, **, &, |, <<, >>, unary ! in templates
+    t.expectVmOutput("290. Operators: <=, >=, **, &, |, <<, >>, unary ! in templates", R"kn(
+namespace test;
+
+class Bits {
+    public field v: int = 0;
+    constructor { -arg v: int; this.v = v; }
+
+    public operator<= (bool) { -arg other: this; return this.v <= other.v; }
+    public operator>= (bool) { -arg other: this; return this.v >= other.v; }
+    public operator& (this)  { -arg other: this; return new Bits <- (this.v & other.v); }
+    public operator| (this)  { -arg other: this; return new Bits <- (this.v | other.v); }
+    public operator<< (this) { -arg bits: int;   return new Bits <- (this.v << bits); }
+    public operator>> (this) { -arg bits: int;   return new Bits <- (this.v >> bits); }
+    public operator! (this)  { return new Bits <- (this.v == 0 ? 1 : 0); }
+}
+
+class Main {
+    main {
+        a: Bits = new Bits <- 6;
+        b: Bits = new Bits <- 3;
+        Console.log <- b <= a;
+        Console.log <- a >= b;
+        c: Bits = a & b;
+        d: Bits = a | b;
+        e: Bits = b << 2;
+        f: Bits = e >> 1;
+        g: Bits = !a;
+        Console.log <- c.v;
+        Console.log <- d.v;
+        Console.log <- e.v;
+        Console.log <- f.v;
+        Console.log <- g.v;
+    }
+}
+)kn", "Main::main", {"true", "true", "2", "7", "12", "6", "0"});
+
+    // 291. Dynamic virtual toString through template & intersection + default ClassName@0x...
+    t.expectVmOutput("291. toString: dynamic virtual dispatch via template and intersection", R"kn(
+namespace test;
+
+class TestVal {
+    public field val: int = 1;
+
+    public operator+ (this) {
+        -arg other: this;
+        res: TestVal = new TestVal;
+        res.val = this.val + other.val;
+        return res;
+    }
+
+    public operator- (this) {
+        -arg other: this;
+        res: TestVal = new TestVal;
+        res.val = this.val - other.val;
+        return res;
+    }
+
+    public toString (string) => this.val.toString;
+}
+
+class Plain {}
+
+class Main {
+    runAdd {
+        -arg a: Addable;
+        -arg b: Addable;
+        a += b;
+        Console.log <- a;
+    }
+
+    runBoth {
+        -arg a: Addable && Subtractable;
+        -arg b: Addable && Subtractable;
+        Console.log <- (a + b);
+    }
+
+    main {
+        t1: TestVal = new TestVal;
+        t2: TestVal = new TestVal;
+        runAdd <- t1, t2;
+        runBoth <- t1, t2;
+        p: Plain = new Plain;
+        s: string = p.toString;
+        Console.log <- s.startsWith <- "Plain@0x";
+    }
+}
+)kn", "Main::main", {"2", "2", "true"});
+
+    // 292. Universal .toString on primitives and nullable values
+    t.expectVmOutput("292. toString: universal .toString on primitives and nullables", R"kn(
+namespace test;
+
+class Main {
+    main {
+        i: int = 42;
+        l: long = 100L;
+        d: double = 2.5;
+        b: bool = true;
+        s: string = "hi";
+        ns: string? = null;
+        Console.log <- i.toString;
+        Console.log <- l.toString;
+        Console.log <- d.toString;
+        Console.log <- b.toString;
+        Console.log <- s.toString;
+        Console.log <- ns.toString;
+    }
+}
+)kn", "Main::main", {"42", "100", "2.5", "true", "hi", "null"});
+
+    // 293. Index assignment operator []= concrete and via MutableIndexable<K, V>
+    t.expectVmOutput("293. Operators: operator[]= concrete and via MutableIndexable", R"kn(
+namespace test;
+
+class IntPair {
+    public field a: int = 0;
+    public field b: int = 0;
+
+    public operator[] (int) {
+        -arg key: int;
+        if key == 0 => return this.a;
+        return this.b;
+    }
+
+    public operator[]= {
+        -arg key: int;
+        -arg value: int;
+        if key == 0 => this.a = value;
+        else => this.b = value;
+    }
+}
+
+class Main {
+    putAndGet (int) {
+        -arg m: MutableIndexable<int, int>;
+        -arg idx: int;
+        -arg val: int;
+        m[idx] = val;
+        return m[idx];
+    }
+
+    main {
+        p: IntPair = new IntPair;
+        p[0] = 11;
+        Console.log <- p[0];
+        Console.log <- putAndGet <- p, 1, 77;
+        Console.log <- p.b;
+    }
+}
+)kn", "Main::main", {"11", "77", "77"});
+
+    // 294. Primitives & strings & arrays satisfying operator templates (dynamic + generic)
+    t.expectVmOutput("294. Templates: primitives, strings, and arrays satisfy operator templates", R"kn(
+namespace test;
+
+class Main {
+    addAny {
+        -arg a: Addable;
+        -arg b: Addable;
+        a += b;
+        Console.log <- a;
+    }
+
+    addGeneric<T> (T) {
+        -arg a: T;
+        -arg b: T;
+        contract T public Addable;
+        return a + b;
+    }
+
+    readIdx<T> (int) {
+        -arg arr: T;
+        -arg i: int;
+        contract T public Indexable<int, int>;
+        return arr[i];
+    }
+
+    main {
+        addAny <- 10, 5;
+        addAny <- "hi-", "kinet";
+        Console.log <- addGeneric<int> <- 20, 22;
+        Console.log <- addGeneric<string> <- "foo", "bar";
+        Console.log <- "abc" < "abd";
+        Console.log <- "z" >= "a";
+        nums: int[] = [3, 7, 9];
+        Console.log <- readIdx<int[]> <- nums, 1;
+    }
+}
+)kn", "Main::main", {"15", "hi-kinet", "42", "foobar", "true", "true", "7"});
+
+    // 295. TreeSet, TreeMap, TreeList (with duplicates) & ConcurrentTree*
+    t.expectVmOutput("295. Stdlib: TreeSet, TreeMap, TreeList & ConcurrentTree*", R"kn(
+namespace test;
+import kinet.util.*;
+
+class Main {
+    main {
+        ts: TreeSet<int> = new TreeSet<int>;
+        ts.add <- 30;
+        ts.add <- 10;
+        ts.add <- 20;
+        ts.add <- 10;
+        Console.log <- ts.size;
+        Console.log <- ts[0];
+        Console.log <- ts[2];
+        ts.remove <- 20;
+        Console.log <- ts.contains <- 20;
+
+        tm: TreeMap<string, int> = new TreeMap<string, int>;
+        tm["pear"] = 3;
+        tm["apple"] = 1;
+        tm["mango"] = 2;
+        Console.log <- tm.firstKey;
+        Console.log <- tm.lastKey;
+        Console.log <- tm.getOrDefault <- "mango", -1;
+
+        tl: TreeList<int> = new TreeList<int>;
+        tl.add <- 5;
+        tl.add <- 1;
+        tl.add <- 5;
+        tl.add <- 3;
+        tl.add <- 5;
+        Console.log <- tl.size;
+        Console.log <- tl.countOf <- 5;
+        Console.log <- tl[0];
+        Console.log <- tl[2];
+        rng: ArrayList<int> = tl.range <- 2, 5;
+        Console.log <- rng.size;
+        Console.log <- tl.removeAll <- 5;
+        Console.log <- tl.size;
+
+        cts: ConcurrentTreeSet<int> = new ConcurrentTreeSet<int>;
+        cts.add <- 2;
+        cts.add <- 1;
+        Console.log <- cts.first;
+
+        ctm: ConcurrentTreeMap<string, int> = new ConcurrentTreeMap<string, int>;
+        ctm["b"] = 2;
+        ctm["a"] = 1;
+        Console.log <- ctm.firstKey;
+
+        ctl: ConcurrentTreeList<int> = new ConcurrentTreeList<int>;
+        ctl.add <- 4;
+        ctl.add <- 4;
+        Console.log <- ctl.countOf <- 4;
+    }
+}
+)kn", "Main::main", {"3", "10", "30", "false", "apple", "pear", "2", "5", "3", "1", "5", "4", "3", "2", "1", "a", "2"});
+
+    // 296. DateTime & Duration formatting, ISO parse, arithmetic, comparisons
+    t.expectVmOutput("296. Stdlib: DateTime and Duration", R"kn(
+namespace test;
+import kinet.util.*;
+
+*no-gc
+class Main {
+    main {
+        dt: DateTime? = DateTime.parseIso <- "2026-05-10T14:30:45.123Z";
+        if dt != null {
+            Console.log <- dt.format <- "YYYY/MM/DD HH:mm:ss";
+            dt2: DateTime = dt.plusHours <- 2L;
+            Console.log <- dt2.hour;
+            d: Duration = dt2.diff <- dt;
+            Console.log <- d.format;
+            Console.log <- dt < dt2;
+        }
+        dMin: Duration = Duration.ofMinutes <- 1L;
+        dSec: Duration = Duration.ofSeconds <- 30L;
+        d2: Duration = dMin + dSec;
+        Console.log <- d2.format;
+    }
+}
+)kn", "Main::main", {"2026/05/10 14:30:45", "16", "2h", "true", "1m 30s"});
+
+    // 297. Regex: matches, contains, find with groups, findAll, replace, split, invalid pattern
+    t.expectVmOutput("297. Stdlib: Regex", R"kn(
+namespace test;
+import kinet.util.*;
+
+*no-gc
+class Main {
+    main {
+        Console.log <- Regex.isValid <- "[a-z]+";
+        Console.log <- Regex.isValid <- "[unclosed";
+        Console.log <- Regex.matches <- "\\d+", "12345";
+        Console.log <- Regex.contains <- "world", "hello world!";
+        m: RegexMatch = Regex.find <- "(\\w+)=(\\d+)", "x=42";
+        Console.log <- m.matched;
+        Console.log <- m.group <- 1;
+        Console.log <- m.group <- 2;
+        all: string[] = Regex.findAll <- "\\d+", "a1 b22 c333";
+        Console.log <- all.len;
+        Console.log <- Regex.replace <- "\\d+", "a1 b2", "#";
+        Console.log <- Regex.replaceFirst <- "\\d+", "a1 b2", "#";
+        parts: string[] = Regex.split <- "[,;]+", "one,two;;three";
+        Console.log <- parts.len;
+    }
+}
+)kn", "Main::main", {"true", "false", "true", "true", "true", "x", "42", "3", "a# b#", "a# b2", "3"});
+
+    // 298. Uuid: v4, v7, nil, parse, isValid, ordering
+    t.expectVmOutput("298. Stdlib: Uuid", R"kn(
+namespace test;
+import kinet.util.*;
+
+*no-gc
+class Main {
+    main {
+        u1: Uuid = Uuid.v4;
+        u2: Uuid = Uuid.v4;
+        u7: Uuid = Uuid.v7;
+        Console.log <- Uuid.isValid <- u1.toString;
+        Console.log <- u1 != u2;
+        Console.log <- (u7.toString).substring <- 14, 15;
+        Console.log <- Uuid.isValid <- "not-a-uuid";
+        nilU: Uuid = Uuid.nil;
+        Console.log <- nilU.toString;
+        parsed: Uuid? = Uuid.parse <- "550E8400-E29B-41D4-A716-446655440000";
+        if parsed != null => Console.log <- parsed.toString;
+    }
+}
+)kn", "Main::main", {"true", "true", "7", "false", "00000000-0000-0000-0000-000000000000", "550e8400-e29b-41d4-a716-446655440000"});
+
+    // 299. Process & KarFile & Archive
+    t.expectVmOutput("299. Stdlib: Process, KarFile, and Archive", R"kn(
+namespace test;
+import kinet.io.*;
+
+*no-gc
+class Main {
+    main {
+        r: ProcessResult = Process.exec <- "echo hello-kinet";
+        Console.log <- r.ok;
+        Console.log <- r.stdout.trim;
+        r2: ProcessResult = Process.run <- "echo", ["safe-arg"];
+        Console.log <- r2.stdout.trim;
+        Console.log <- (Process.pid) > 0;
+        Console.log <- Process.setEnv <- "KINET_TEST_ENV_VAR", "ok42";
+        Console.log <- Process.env <- "KINET_TEST_ENV_VAR";
+
+        kar: KarFile = new KarFile;
+        Console.log <- kar.addText <- "a/hello.txt", "world!";
+        Console.log <- kar.hasEntry <- "a/hello.txt";
+        Console.log <- kar.entryCount;
+        Console.log <- kar.readText <- "a/hello.txt";
+        Console.log <- kar.save <- "build/test_stdlib.kar";
+        kar.close;
+
+        opened: KarFile? = KarFile.open <- "build/test_stdlib.kar";
+        if opened != null {
+            Console.log <- opened.readText <- "a/hello.txt";
+            Console.log <- opened.removeEntry <- "a/hello.txt";
+            Console.log <- opened.entryCount;
+            opened.close;
+        }
+        Process.exec <- "rm -f build/test_stdlib.kar";
+    }
+}
+)kn", "Main::main", {"true", "hello-kinet", "safe-arg", "true", "true", "ok42", "true", "true", "1", "world!", "true", "world!", "true", "0"});
+
+    // 300. Shared OOP contracts: SortedSet, SortedMap, SortedList, Deque (both regular & concurrent)
+    t.expectVmOutput("300. OOP: SortedSet, SortedMap, SortedList, Deque shared contracts", R"kn(
+namespace test;
+import kinet.util.*;
+
+*no-gc
+class Main {
+    useSortedSet (int) {
+        -arg s: SortedSet<int>;
+        s.add <- 30;
+        s.add <- 10;
+        s.add <- 20;
+        return s[1];
+    }
+
+    useSortedMap (int) {
+        -arg m: SortedMap<string, int>;
+        m["b"] = 2;
+        m["a"] = 1;
+        return m.getOrDefault <- "a", -1;
+    }
+
+    useSortedList (int) {
+        -arg l: SortedList<int>;
+        l.add <- 5;
+        l.add <- 5;
+        l.add <- 1;
+        return l.countOf <- 5;
+    }
+
+    useDeque (int) {
+        -arg d: Deque<int>;
+        d.addFirst <- 10;
+        d.addLast <- 20;
+        return d.peekFirst ?? -1;
+    }
+
+    main {
+        ts: TreeSet<int> = new TreeSet<int>;
+        cts: ConcurrentTreeSet<int> = new ConcurrentTreeSet<int>;
+        Console.log <- useSortedSet <- ts;
+        Console.log <- useSortedSet <- cts;
+
+        tm: TreeMap<string, int> = new TreeMap<string, int>;
+        ctm: ConcurrentTreeMap<string, int> = new ConcurrentTreeMap<string, int>;
+        Console.log <- useSortedMap <- tm;
+        Console.log <- useSortedMap <- ctm;
+
+        tl: TreeList<int> = new TreeList<int>;
+        ctl: ConcurrentTreeList<int> = new ConcurrentTreeList<int>;
+        Console.log <- useSortedList <- tl;
+        Console.log <- useSortedList <- ctl;
+
+        dq: ArrayDeque<int> = new ArrayDeque<int>;
+        cdq: ConcurrentQueue<int> = new ConcurrentQueue<int>;
+        Console.log <- useDeque <- dq;
+        Console.log <- useDeque <- cdq;
+    }
+}
+)kn", "Main::main", {"20", "20", "1", "1", "2", "2", "10", "10"});
+
+    // 301. Dynamic runtime .kar plugin loading (PlaceholderAPI / Minecraft server style)
+    {
+        const std::string apiSrc = R"kn(
+namespace papi;
+public contract PlaceholderExpansion {
+    embody id (string);
+    embody resolve (string) {
+        -arg key: string;
+    }
+}
+)kn";
+        const std::string pluginSrc = R"kn(
+namespace myplugin;
+import papi.*;
+public class PlayerExpansion {
+    contract this public PlaceholderExpansion;
+    public id (string) => "player";
+    public resolve (string) {
+        -arg key: string;
+        if key == "name" => return "Steve";
+        return "unknown";
+    }
+}
+)kn";
+        const std::string hostSrc = R"kn(
+namespace server;
+import papi.*;
+class Server {
+    main {
+        mod: LoadedModule? = PluginLoader.loadKar <- "build/test_papi_plugin.kar";
+        if mod != null {
+            Console.log <- mod.name;
+            cls: Class? = mod.findClass <- "myplugin.PlayerExpansion";
+            if cls == null => cls = mod.findClass <- "PlayerExpansion";
+            if cls != null {
+                inst: PlaceholderExpansion? = cls.newInstance;
+                if inst != null {
+                    Console.log <- inst.id;
+                    Console.log <- inst.resolve <- "name";
+                }
+            }
+        }
+    }
+}
+)kn";
+        // Compile plugin into build/test_papi_plugin.kar
+        auto apiU = loadSource("api.kn", apiSrc, 1);
+        auto plgU = loadSource("plugin.kn", pluginSrc, 2);
+        std::vector<const Program*> pProgs = coreProgs;
+        pProgs.push_back(&apiU.program);
+        pProgs.push_back(&plgU.program);
+        TypeChecker pTc;
+        auto pSema = pTc.analyze(pProgs);
+        Compiler pComp;
+        auto pCres = pComp.compile(pProgs, pSema);
+        bool packed = false;
+        if (!pSema.hasErrors() && pCres.ok()) {
+            kinet::core::KarArchive arch;
+            arch.addTextEntry("manifest.json", R"({"name":"PlayerPAPI","version":"1.0.0","entry":"myplugin.PlayerExpansion"})");
+            arch.addEntry("classes.kbc", KbcSerializer::serialize(pCres.module));
+            packed = arch.writeToFile("build/test_papi_plugin.kar", nullptr);
+        }
+        t.expectBool("301a. Plugin .kar packed for dynamic loading", packed);
+        t.expectVmOutputMulti("301b. Dynamic .kar plugin loading via PluginLoader", {apiSrc, hostSrc}, "Server::main",
+                              {"PlayerPAPI", "player", "Steve"});
+        std::error_code ec;
+        std::filesystem::remove("build/test_papi_plugin.kar", ec);
+    }
+
+    // 302. CompileField.set <- method, value and 1-arg set <- value AST template folding
+    t.expectVmOutput("302. Mark processor CompileField.set 2-arg and 1-arg forms", R"kn(
+import kinet.core.*;
+import kinet.io.Console;
+
+*applicate <- Application.FIELD
+public mark DoubleSet {}
+
+public mark-processor DoubleSetProcessor {
+    compileExecute {
+        -arg m: DoubleSet;
+        -arg f: CompileField;
+
+        arg: CompileArgument = (CompileArgument.of <- f.type).build;
+        mb1: CompileMethodBuilder = f.methodBuilder;
+        mb1.setName <- "setScaled$[f.name.capitalize]";
+        mb1.appendArguments <- arg;
+        mb1.body <- [method] => {
+            f.set <- method, ((arg.select <- method) * 2);
+        };
+        mb1.build.register;
+
+        mb2: CompileMethodBuilder = f.methodBuilder;
+        mb2.setName <- "reset$[f.name.capitalize]";
+        mb2.body <- [method] => {
+            f.set <- 42;
+        };
+        mb2.build.register;
+    }
+}
+
+public class Counter {
+    *double-set
+    public field value: int = 0;
+
+    public class-manage main {
+        c: Counter = new Counter;
+        c.setScaledValue <- 7;
+        Console.log <- c.value;
+        c.resetValue;
+        Console.log <- c.value;
+    }
+}
+)kn", "Counter::main", {"14", "42"});
 
     return t.summary();
 }

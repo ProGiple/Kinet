@@ -1,15 +1,25 @@
 #include "kinet/backend/LlvmAotEmitter.hpp"
+#include "kinet/backend/CrossToolchain.hpp"
 
+#include "kinet/core/Platform.hpp"
 #include "kinet/ir/Serializer.hpp"
 
+#include <atomic>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <iostream>
 #include <queue>
 #include <sstream>
 #include <unordered_set>
 #include <vector>
+
+#if defined(_WIN32)
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace kinet::backend {
 
@@ -100,17 +110,48 @@ bool collectLlvmReachable(const ir::BytecodeModule& mod,
     return true;
 }
 
-std::string shellQuote(const std::string& s) {
-    std::string q = "'";
-    for (const char ch : s) {
-        if (ch == '\'') q += "'\\''";
-        else q += ch;
+std::string targetLinkerFlags(const core::TargetSpec& target) {
+    switch (target.os) {
+        case core::TargetOS::Linux: {
+            std::string flags = "-lstdc++ -lpthread -ldl";
+#ifdef KINET_HAVE_OPENSSL
+            flags += " -lcrypto";
+#endif
+#ifdef KINET_HAVE_LIBSODIUM
+            flags += " -lsodium";
+#endif
+#ifdef KINET_HAVE_LIBCRYPT
+            flags += " -lcrypt";
+#endif
+            return flags;
+        }
+        case core::TargetOS::MacOS:
+        case core::TargetOS::IOS:
+            return "-lc++ -lpthread";
+        case core::TargetOS::Android:
+            return "-lc++_static -lc++abi -llog -ldl";
+        case core::TargetOS::Windows:
+            return "-lws2_32";
     }
-    q += "'";
-    return q;
+    return "-lstdc++ -lpthread -ldl";
+}
+
+std::string shellQuote(const std::string& s) {
+    return core::platform::quoteShellArg(s);
 }
 
 std::filesystem::path resolveRtLibPath(const AotBuildOptions& opts) {
+    if (opts.target != core::TargetSpec::host()) {
+        const std::string tName = opts.target.shortName();
+        if (const char* home = std::getenv("HOME"); home && *home) {
+            const std::filesystem::path p = std::filesystem::path(home) / ".kinet" / "lib" / tName / "libkinet-rt.a";
+            if (std::filesystem::exists(p)) return p;
+        }
+        if (!opts.rtLibPath.empty()) {
+            const std::filesystem::path p = opts.rtLibPath.parent_path() / tName / "libkinet-rt.a";
+            if (std::filesystem::exists(p)) return p;
+        }
+    }
     if (!opts.rtLibPath.empty() && std::filesystem::exists(opts.rtLibPath)) {
         return opts.rtLibPath;
     }
@@ -139,7 +180,9 @@ bool LlvmAotEmitter::canEmitNativeLlvm(const ir::BytecodeModule& mod, std::strin
     return collectLlvmReachable(mod, entryName, order);
 }
 
-std::string LlvmAotEmitter::emitLlvmIr(const ir::BytecodeModule& mod, std::string_view entryName) {
+std::string LlvmAotEmitter::emitLlvmIr(const ir::BytecodeModule& mod,
+                                       std::string_view entryName,
+                                       const core::TargetSpec& target) {
     std::vector<uint16_t> funcs;
     if (!mod.runtimeBootstrap.empty() || !collectLlvmReachable(mod, entryName, funcs)) {
         return {};
@@ -147,6 +190,8 @@ std::string LlvmAotEmitter::emitLlvmIr(const ir::BytecodeModule& mod, std::strin
 
     std::ostringstream os;
     os << "; Kinet LLVM IR AOT Output (SSA)\n";
+    os << "target datalayout = \"" << target.llvmDataLayout() << "\"\n";
+    os << "target triple = \"" << target.llvmTriple() << "\"\n\n";
     os << "declare void @kn_rt_print_i64(i64)\n";
     os << "declare void @kn_rt_print_f64(double)\n";
     os << "declare void @kn_rt_print_bool(i32)\n";
@@ -260,9 +305,11 @@ std::string LlvmAotEmitter::emitLlvmIr(const ir::BytecodeModule& mod, std::strin
                     emitStore(a, std::to_string(static_cast<int64_t>(sbx)));
                     break;
                 case ir::OpCode::LoadKI64:
+                    if (bx >= mod.constants.ints.size()) return {};
                     emitStore(a, std::to_string(mod.constants.ints[bx]));
                     break;
                 case ir::OpCode::LoadKF64: {
+                    if (bx >= mod.constants.floats.size()) return {};
                     uint64_t bits = 0;
                     std::memcpy(&bits, &mod.constants.floats[bx], sizeof(double));
                     emitStore(a, std::to_string(static_cast<int64_t>(bits)));
@@ -405,13 +452,15 @@ std::string LlvmAotEmitter::emitLlvmIr(const ir::BytecodeModule& mod, std::strin
                     break;
                 }
                 case ir::OpCode::Jmp: {
-                    const size_t target = static_cast<size_t>(static_cast<ptrdiff_t>(ip + 1) + sbx);
+                    const ptrdiff_t target = static_cast<ptrdiff_t>(ip + 1) + sbx;
+                    if (target < 0 || static_cast<size_t>(target) > codeLen) return {};
                     os << "  br label %bb_" << target << "\n";
                     terminated = true;
                     break;
                 }
                 case ir::OpCode::JmpIfFalse: {
-                    const size_t target = static_cast<size_t>(static_cast<ptrdiff_t>(ip + 1) + sbx);
+                    const ptrdiff_t target = static_cast<ptrdiff_t>(ip + 1) + sbx;
+                    if (target < 0 || static_cast<size_t>(target) > codeLen) return {};
                     const std::string v = emitLoad(a);
                     const std::string cond = nextTmp();
                     os << "  " << cond << " = icmp eq i64 " << v << ", 0\n";
@@ -420,7 +469,8 @@ std::string LlvmAotEmitter::emitLlvmIr(const ir::BytecodeModule& mod, std::strin
                     break;
                 }
                 case ir::OpCode::JmpIfTrue: {
-                    const size_t target = static_cast<size_t>(static_cast<ptrdiff_t>(ip + 1) + sbx);
+                    const ptrdiff_t target = static_cast<ptrdiff_t>(ip + 1) + sbx;
+                    if (target < 0 || static_cast<size_t>(target) > codeLen) return {};
                     const std::string v = emitLoad(a);
                     const std::string cond = nextTmp();
                     os << "  " << cond << " = icmp ne i64 " << v << ", 0\n";
@@ -503,7 +553,7 @@ AotBuildResult LlvmAotEmitter::buildExecutable(const ir::BytecodeModule& mod,
 
     if (canEmitNativeLlvm(mod, entryName)) {
         res.usedLlvmNative = true;
-        res.llvmIr = emitLlvmIr(mod, entryName);
+        res.llvmIr = emitLlvmIr(mod, entryName, opts.target);
         if (opts.emitLlvmOnly) {
             const std::filesystem::path llPath = opts.llvmIrOutPath.empty() ? outputExe : opts.llvmIrOutPath;
             std::ofstream out(llPath);
@@ -521,9 +571,18 @@ AotBuildResult LlvmAotEmitter::buildExecutable(const ir::BytecodeModule& mod,
         return res;
     }
 
+    const bool isCross = (opts.target != core::TargetSpec::host());
+    if (isCross && !CrossToolchain::isTargetRuntimeInstalled(opts.target)) {
+        std::string buildErr;
+        if (!CrossToolchain::buildTargetRuntime(opts.target, opts.sysroot, false, buildErr, &std::cerr)) {
+            res.error = buildErr;
+            return res;
+        }
+    }
+
     const std::filesystem::path rtLib = resolveRtLibPath(opts);
     if (rtLib.empty()) {
-        res.error = "libkinet-rt.a not found; build kinet-rt first";
+        res.error = "libkinet-rt.a not found; build kinet-rt or run 'kn target add " + opts.target.shortName() + "'";
         return res;
     }
 
@@ -532,10 +591,23 @@ AotBuildResult LlvmAotEmitter::buildExecutable(const ir::BytecodeModule& mod,
         ? (" " + shellQuote(vmLib.string()))
         : std::string{};
 
+    const ResolvedToolchain tc = CrossToolchain::resolveToolchain(opts.target, opts.sysroot);
+    std::string linkFlags = tc.available ? tc.extraLinkFlags : targetLinkerFlags(opts.target);
+    if (!isCross) {
+        linkFlags = targetLinkerFlags(opts.target);
+    }
+
+    static std::atomic<uint64_t> tmpSeq{0};
+#if defined(_WIN32)
+    const unsigned long pid = static_cast<unsigned long>(::GetCurrentProcessId());
+#else
+    const unsigned long pid = static_cast<unsigned long>(::getpid());
+#endif
+    const std::string uniqueTag = std::to_string(pid) + "_" + std::to_string(tmpSeq.fetch_add(1, std::memory_order_relaxed));
     const std::filesystem::path tmpDir = std::filesystem::temp_directory_path();
     if (res.usedLlvmNative) {
         const std::filesystem::path llPath = opts.llvmIrOutPath.empty()
-            ? (tmpDir / (outputExe.stem().string() + "_aot.ll"))
+            ? (tmpDir / (outputExe.stem().string() + "_" + uniqueTag + "_aot.ll"))
             : opts.llvmIrOutPath;
         {
             std::ofstream out(llPath);
@@ -545,10 +617,36 @@ AotBuildResult LlvmAotEmitter::buildExecutable(const ir::BytecodeModule& mod,
             }
             out << res.llvmIr;
         }
-        const std::string cmd = opts.compilerPath + " -O2 -Wno-override-module " +
-                                shellQuote(llPath.string()) + " " +
-                                shellQuote(rtLib.string()) + extraLibs + " -lstdc++ -lpthread -ldl -o " +
-                                shellQuote(outputExe.string()) + " 2>&1";
+        std::string cmd;
+        if (isCross && tc.available && !tc.isClang) {
+            const std::filesystem::path objPath = tmpDir / (outputExe.stem().string() + "_" + uniqueTag + "_aot.o");
+            const std::string llCompile = shellQuote(opts.compilerPath) + " -O2 -Wno-override-module --target=" + opts.target.llvmTriple() +
+                                          " -c " + shellQuote(llPath.string()) + " -o " + shellQuote(objPath.string()) + " 2>&1";
+            const int cRc = std::system(llCompile.c_str());
+            if (cRc != 0) {
+                if (opts.llvmIrOutPath.empty()) { std::error_code ec; std::filesystem::remove(llPath, ec); }
+                res.error = "AOT LLVM IR compile failed (cmd: " + llCompile + ")";
+                return res;
+            }
+            cmd = shellQuote(tc.cxx) + " " + tc.extraCompileFlags + " " + shellQuote(objPath.string()) + " " +
+                  shellQuote(rtLib.string()) + extraLibs + " " + linkFlags + " -o " + shellQuote(outputExe.string()) + " 2>&1";
+            const int rc = std::system(cmd.c_str());
+            { std::error_code ec; std::filesystem::remove(objPath, ec); }
+            if (opts.llvmIrOutPath.empty()) { std::error_code ec; std::filesystem::remove(llPath, ec); }
+            if (rc != 0) {
+                res.error = "AOT link failed (cmd: " + cmd + ")";
+                return res;
+            }
+            res.ok = true;
+            return res;
+        }
+        std::string clangTargetFlags;
+        if (isCross) clangTargetFlags += " --target=" + opts.target.llvmTriple();
+        if (!opts.sysroot.empty()) clangTargetFlags += " --sysroot=" + shellQuote(opts.sysroot.string());
+        cmd = shellQuote(opts.compilerPath) + " -O2 -Wno-override-module" + clangTargetFlags + " " +
+              shellQuote(llPath.string()) + " " +
+              shellQuote(rtLib.string()) + extraLibs + " " + linkFlags + " -o " +
+              shellQuote(outputExe.string()) + " 2>&1";
         const int rc = std::system(cmd.c_str());
         if (opts.llvmIrOutPath.empty()) {
             std::error_code ec;
@@ -562,8 +660,18 @@ AotBuildResult LlvmAotEmitter::buildExecutable(const ir::BytecodeModule& mod,
         return res;
     }
 
+    auto escapeCppStr = [](std::string_view sv) {
+        std::string out;
+        out.reserve(sv.size());
+        for (char c : sv) {
+            if (c == '\\' || c == '"') out.push_back('\\');
+            if (c != '\r' && c != '\n') out.push_back(c);
+        }
+        return out;
+    };
+
     const std::vector<uint8_t> kbcBytes = ir::KbcSerializer::serialize(mod);
-    const std::filesystem::path cppPath = tmpDir / (outputExe.stem().string() + "_aot_driver.cpp");
+    const std::filesystem::path cppPath = tmpDir / (outputExe.stem().string() + "_" + uniqueTag + "_aot_driver.cpp");
     {
         std::ofstream out(cppPath);
         if (!out) {
@@ -581,12 +689,21 @@ AotBuildResult LlvmAotEmitter::buildExecutable(const ir::BytecodeModule& mod,
         }
         out << "};\n";
         out << "int main(int argc, char** argv) {\n";
-        out << "  return kn_rt_exec_kbc_args(kKinetKbc, sizeof(kKinetKbc), \"" << entryName << "\", argc, argv);\n";
+        out << "  return kn_rt_exec_kbc_args(kKinetKbc, sizeof(kKinetKbc), \"" << escapeCppStr(entryName) << "\", argc, argv);\n";
         out << "}\n";
     }
 
-    const std::string cmd = "g++ -std=c++20 -O2 " + shellQuote(cppPath.string()) + " " +
-                            shellQuote(rtLib.string()) + extraLibs + " -lpthread -ldl -o " +
+    if (isCross && !tc.available) {
+        std::error_code ec;
+        std::filesystem::remove(cppPath, ec);
+        res.error = "No cross-toolchain for '" + opts.target.shortName() + "'. " + tc.installHint;
+        return res;
+    }
+    const std::string driverCompiler = tc.available ? shellQuote(tc.cxx) : (isCross ? shellQuote(opts.compilerPath) : std::string("g++"));
+    const std::string compileFlags = tc.available ? (" " + tc.extraCompileFlags) : std::string{};
+    const std::string cmd = driverCompiler + " -std=c++20 -O2" + compileFlags + " " +
+                            shellQuote(cppPath.string()) + " " +
+                            shellQuote(rtLib.string()) + extraLibs + " " + linkFlags + " -o " +
                             shellQuote(outputExe.string()) + " 2>&1";
     const int rc = std::system(cmd.c_str());
     std::error_code ec;

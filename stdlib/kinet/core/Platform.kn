@@ -1,0 +1,81 @@
+namespace kinet.core;
+
+/// Supported target operating systems for Kinet compilation and runtime queries.
+*no-gc
+public enum TargetOS {
+    LINUX;
+    MACOS;
+    WINDOWS;
+    ANDROID;
+    IOS;
+}
+
+/// Supported target CPU architectures for Kinet compilation and runtime queries.
+*no-gc
+public enum TargetArch {
+    X86_64;
+    ARM64;
+    X86;
+    ARM32;
+    WASM32;
+}
+
+/// Cross-platform runtime and target introspection API.
+*no-gc
+public class Platform {
+    *native
+    public class-manage lock osName (string) => "linux";
+
+    *native
+    public class-manage lock archName (string) => "x64";
+
+    *native
+    public class-manage lock triple (string) => "";
+
+    *native
+    public class-manage lock pointerSize (int) => 8;
+
+    *native
+    public class-manage lock pathSeparator (string) => "/";
+
+    *native
+    public class-manage lock lineSeparator (string) => "\n";
+
+    *native
+    public class-manage lock env (string?) {
+        -arg name: string;
+        return null;
+    }
+
+    public class-manage lock os (TargetOS) {
+        return when osName {
+            "linux" => TargetOS.LINUX;
+            "macos" => TargetOS.MACOS;
+            "windows" => TargetOS.WINDOWS;
+            "android" => TargetOS.ANDROID;
+            "ios" => TargetOS.IOS;
+            other => TargetOS.LINUX;
+        };
+    }
+
+    public class-manage lock arch (TargetArch) {
+        return when archName {
+            "x64" => TargetArch.X86_64;
+            "arm64" => TargetArch.ARM64;
+            "x86" => TargetArch.X86;
+            "arm32" => TargetArch.ARM32;
+            "wasm32" => TargetArch.WASM32;
+            other => TargetArch.X86_64;
+        };
+    }
+
+    public class-manage lock isLinux (bool)   => osName == "linux";
+    public class-manage lock isMacOS (bool)   => osName == "macos";
+    public class-manage lock isWindows (bool) => osName == "windows";
+    public class-manage lock isAndroid (bool) => osName == "android";
+    public class-manage lock isIOS (bool)     => osName == "ios";
+    public class-manage lock isMobile (bool)  => osName == "android" || osName == "ios";
+    public class-manage lock isDesktop (bool) => !isMobile;
+    public class-manage lock isPosix (bool)   => osName != "windows";
+    public class-manage lock isApple (bool)   => osName == "macos" || osName == "ios";
+}

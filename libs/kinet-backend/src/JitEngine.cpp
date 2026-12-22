@@ -1,12 +1,13 @@
 #include "kinet/backend/JitEngine.hpp"
 
+#include "kinet/core/Platform.hpp"
+#include "kinet/core/Target.hpp"
 #include "kinet/rt/KinetRt.h"
 #include "kinet/vm/Vm.hpp"
 
 #include <cstdint>
 #include <cstring>
 #include <queue>
-#include <sys/mman.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -76,10 +77,22 @@ bool collectReachableFunctions(const ir::BytecodeModule& mod,
         q.pop();
         outOrder.push_back(idx);
         const auto& fn = mod.functions[idx];
-        for (const uint32_t inst : fn.code) {
+        const size_t codeLen = fn.code.size();
+        for (size_t ip = 0; ip < codeLen; ++ip) {
+            const uint32_t inst = fn.code[ip];
             const ir::OpCode op = ir::decodeOp(inst);
             if (!isJitSupportedOp(op)) return false;
-            if (op == ir::OpCode::Call) {
+            const uint8_t a = ir::decodeA(inst);
+            const uint8_t b = ir::decodeB(inst);
+            const uint8_t c = ir::decodeC(inst);
+            if (op == ir::OpCode::LoadKI64) {
+                if (ir::decodeBx(inst) >= mod.constants.ints.size()) return false;
+            } else if (op == ir::OpCode::MovN) {
+                if (c > 0 && (static_cast<uint16_t>(a) + c > fn.maxRegs || static_cast<uint16_t>(b) + c > fn.maxRegs)) return false;
+            } else if (op == ir::OpCode::Jmp || op == ir::OpCode::JmpIfFalse || op == ir::OpCode::JmpIfTrue) {
+                const ptrdiff_t target = static_cast<ptrdiff_t>(ip + 1) + ir::decodeSBx(inst);
+                if (target < 0 || static_cast<size_t>(target) > codeLen) return false;
+            } else if (op == ir::OpCode::Call) {
                 const uint16_t calleeIdx = ir::decodeBx(inst);
                 if (calleeIdx >= mod.functions.size()) return false;
                 if (visited.insert(calleeIdx).second) {
@@ -96,7 +109,7 @@ void jitOutputSink(const char* line, void* userData) {
     if (out) out->emplace_back(line ? line : "");
 }
 
-#if defined(__x86_64__) || defined(_M_X64)
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_WIN32)
 
 enum X64Reg : uint8_t {
     RAX = 0,
@@ -180,7 +193,7 @@ struct X64Emitter {
 }
 
 bool JitEngine::canJitModule(const ir::BytecodeModule& mod, std::string_view entryName) const {
-#if defined(__x86_64__) || defined(_M_X64)
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_WIN32)
     if (!mod.runtimeBootstrap.empty()) return false;
     std::vector<uint16_t> order;
     return collectReachableFunctions(mod, entryName, order);
@@ -195,7 +208,7 @@ JitResult JitEngine::execute(const ir::BytecodeModule& mod,
                                 std::string_view entryName,
                                 const std::vector<std::string>& programArgs) {
     JitResult out;
-#if defined(__x86_64__) || defined(_M_X64)
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_WIN32)
     const ir::FunctionChunk* entryFn = mod.findFunction(entryName);
     std::vector<uint16_t> funcs;
     if ((!entryFn || entryFn->entryArgSlot < 0) &&
@@ -469,23 +482,29 @@ JitResult JitEngine::execute(const ir::BytecodeModule& mod,
         }
 
         const size_t codeSize = em.buf.size();
-        void* mem = ::mmap(nullptr, codeSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (mem != MAP_FAILED) {
-            for (const auto& cp : relCallPatches) {
-                const int32_t rel = static_cast<int32_t>(
-                    static_cast<ptrdiff_t>(funcOffsets[cp.calleeIdx]) -
-                    static_cast<ptrdiff_t>(cp.dispOffset + 4));
-                em.patch32(cp.dispOffset, rel);
-            }
-            std::memcpy(mem, em.buf.data(), codeSize);
-            if (::mprotect(mem, codeSize, PROT_READ | PROT_EXEC) == 0) {
+        if (core::TargetSpec::host().supportsJit()) {
+            if (void* mem = core::platform::allocExecMem(codeSize)) {
+                for (const auto& cp : relCallPatches) {
+                    const int32_t rel = static_cast<int32_t>(
+                        static_cast<ptrdiff_t>(funcOffsets[cp.calleeIdx]) -
+                        static_cast<ptrdiff_t>(cp.dispOffset + 4));
+                    em.patch32(cp.dispOffset, rel);
+                }
+                core::platform::beginWriteExecMem();
+                std::memcpy(mem, em.buf.data(), codeSize);
+                if (!core::platform::endWriteExecMem(mem, codeSize)) {
+                    core::platform::freeExecMem(mem, codeSize);
+                    mem = nullptr;
+                }
+                if (mem) {
+
                 using JitFn = int64_t (*)(int64_t*, int64_t*);
                 const JitFn entryFn = reinterpret_cast<JitFn>(mem);
                 std::vector<int64_t> regFile(65536, 0);
                 kn_rt_set_output_sink(&jitOutputSink, &out.output);
                 const int64_t trapCode = entryFn(regFile.data(), regFile.data() + regFile.size());
                 kn_rt_set_output_sink(nullptr, nullptr);
-                ::munmap(mem, codeSize);
+                core::platform::freeExecMem(mem, codeSize);
 
                 if (trapCode == 1) {
                     out.ok = false;
@@ -501,8 +520,8 @@ JitResult JitEngine::execute(const ir::BytecodeModule& mod,
                 out.codeBytes = codeSize;
                 out.liveOwnedAfterRun = 0;
                 return out;
+                }
             }
-            ::munmap(mem, codeSize);
         }
     }
 #endif

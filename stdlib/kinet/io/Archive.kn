@@ -1,0 +1,129 @@
+namespace kinet.io;
+
+/// Handle for creating, inspecting, modifying, saving, and extracting `.kar` (KAR1) archives.
+/// Implements `Closeable` and releases the native archive handle automatically in its `destructor`.
+*no-gc
+public scoped class KarFile {
+    contract this public Closeable;
+    field handleId: long = -1L;
+
+    *native class-manage rawNew (long) => -1L;
+    *native class-manage rawOpen (long) { -arg path: string; return -1L; }
+    *native class-manage rawAddText (bool) { -arg h: long; -arg entryPath: string; -arg content: string; return false; }
+    *native class-manage rawAddFile (bool) { -arg h: long; -arg entryPath: string; -arg diskPath: string; return false; }
+    *native class-manage rawHasEntry (bool) { -arg h: long; -arg entryPath: string; return false; }
+    *native class-manage rawReadText (string[]) { -arg h: long; -arg entryPath: string; return new string[0]; }
+    *native class-manage rawRemoveEntry (bool) { -arg h: long; -arg entryPath: string; return false; }
+    *native class-manage rawEntries (string[]) { -arg h: long; return new string[0]; }
+    *native class-manage rawSave (bool) { -arg h: long; -arg path: string; return false; }
+    *native class-manage rawExtract (bool) { -arg h: long; -arg destDir: string; return false; }
+    *native class-manage rawClose { -arg h: long; }
+
+    constructor {
+        -arg existingHandle: long = -1L;
+        if existingHandle >= 0L => handleId = existingHandle;
+        else => handleId = rawNew;
+    }
+
+    public class-manage open (KarFile?) {
+        -arg path: string;
+        h: long = rawOpen <- path;
+        if h < 0L => return null;
+        return new KarFile <- h;
+    }
+
+    public isValid (bool) => handleId >= 0L;
+    public addText (bool) { -arg entryPath: string; -arg content: string; return rawAddText <- handleId, entryPath, content; }
+    public addFile (bool) { -arg entryPath: string; -arg diskPath: string; return rawAddFile <- handleId, entryPath, diskPath; }
+    public hasEntry (bool) { -arg entryPath: string; return rawHasEntry <- handleId, entryPath; }
+
+    public readText (string?) {
+        -arg entryPath: string;
+        res: string[] = rawReadText <- handleId, entryPath;
+        if res.len == 0 => return null;
+        return res[0];
+    }
+
+    public removeEntry (bool) { -arg entryPath: string; return rawRemoveEntry <- handleId, entryPath; }
+    public entries (string[]) => rawEntries <- handleId;
+    public entryCount (int) => (rawEntries <- handleId).len;
+    public save (bool) { -arg path: string; return rawSave <- handleId, path; }
+    public extractTo (bool) { -arg destDir: string; return rawExtract <- handleId, destDir; }
+
+    public close {
+        if handleId >= 0L {
+            rawClose <- handleId;
+            handleId = -1L;
+        }
+    }
+
+    destructor {
+        close;
+    }
+}
+
+/// High-level utilities for creating, listing, and extracting `.zip` and `.tar`/`.tar.gz` archives.
+*no-gc
+public class Archive {
+    *native class-manage rawRun (string[]) {
+        -arg op: string;
+        -arg archivePath: string;
+        -arg targetPath: string;
+        -arg extra: string;
+        return new string[0];
+    }
+
+    class-manage runOk (bool) {
+        -arg op: string;
+        -arg archivePath: string;
+        -arg targetPath: string;
+        -arg extra: string = "";
+        res: string[] = rawRun <- op, archivePath, targetPath, extra;
+        return res.len >= 1 && res[0] == "0";
+    }
+
+    class-manage runList (string[]) {
+        -arg op: string;
+        -arg archivePath: string;
+        res: string[] = rawRun <- op, archivePath, "", "";
+        if res.len < 2 || res[0] != "0" => return new string[0];
+        raw: string = res[1].trim;
+        if raw.len == 0 => return new string[0];
+        return raw.split <- "\n";
+    }
+
+    public class-manage zipCreate (bool) {
+        -arg archivePath: string;
+        -arg sourcePath: string;
+        return runOk <- "zip_create", archivePath, sourcePath, "";
+    }
+
+    public class-manage zipExtract (bool) {
+        -arg archivePath: string;
+        -arg destDir: string;
+        return runOk <- "zip_extract", archivePath, destDir, "";
+    }
+
+    public class-manage zipList (string[]) {
+        -arg archivePath: string;
+        return runList <- "zip_list", archivePath;
+    }
+
+    public class-manage tarCreate (bool) {
+        -arg archivePath: string;
+        -arg sourcePath: string;
+        -arg baseDir: string = "";
+        return runOk <- "tar_create", archivePath, sourcePath, baseDir;
+    }
+
+    public class-manage tarExtract (bool) {
+        -arg archivePath: string;
+        -arg destDir: string;
+        return runOk <- "tar_extract", archivePath, destDir, "";
+    }
+
+    public class-manage tarList (string[]) {
+        -arg archivePath: string;
+        return runList <- "tar_list", archivePath;
+    }
+}

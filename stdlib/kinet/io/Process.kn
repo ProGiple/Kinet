@@ -1,0 +1,78 @@
+namespace kinet.io;
+
+/// Captured result of executing an external command or process.
+*no-gc
+public class ProcessResult {
+    public field exitCode: int = -1;
+    public field stdout: string = "";
+    public field stderr: string = "";
+
+    constructor {
+        -arg code: int = -1;
+        -arg outText: string = "";
+        -arg errText: string = "";
+        exitCode = code;
+        stdout = outText;
+        stderr = errText;
+    }
+
+    public ok (bool) => exitCode == 0;
+}
+
+/// System command execution, environment variables, working directory, PID, and process exit utilities.
+*no-gc
+public class Process {
+    *native class-manage rawExec (string[]) { -arg command: string; return new string[0]; }
+    *native class-manage rawRun (string[]) { -arg program: string; -arg args: string[]; return new string[0]; }
+    *native class-manage rawEnv (string[]) { -arg name: string; return new string[0]; }
+    *native public class-manage setEnv (bool) { -arg name: string; -arg value: string; return false; }
+    *native public class-manage cwd (string) => "";
+    *native public class-manage setCwd (bool) { -arg path: string; return false; }
+    *native public class-manage pid (int) => 0;
+    *native public class-manage exit { -arg code: int = 0; }
+
+    class-manage parseExitCode (int) {
+        -arg s: string;
+        if s.len == 0 => return -1;
+        neg: bool = false;
+        i: int = 0;
+        if (s.charCodeAt <- 0) == 45 {
+            neg = true;
+            i = 1;
+        }
+        acc: int = 0;
+        while i < s.len do {
+            c: int = s.charCodeAt <- i;
+            if c < 48 || c > 57 => break;
+            acc = acc * 10 + (c - 48);
+            i = i + 1;
+        }
+        if neg => return 0 - acc;
+        return acc;
+    }
+
+    /// Executes a command through the system shell (`/bin/sh -c`) and captures stdout, stderr, and exit code.
+    public class-manage exec (ProcessResult) {
+        -arg command: string;
+        parts: string[] = rawExec <- command;
+        if parts.len < 3 => return new ProcessResult <- -1, "", "exec failed";
+        return new ProcessResult <- (parseExitCode <- parts[0]), parts[1], parts[2];
+    }
+
+    /// Executes a program directly with an explicit argument array (no shell interpolation).
+    public class-manage run (ProcessResult) {
+        -arg program: string;
+        -arg args: string[] = new string[0];
+        parts: string[] = rawRun <- program, args;
+        if parts.len < 3 => return new ProcessResult <- -1, "", "run failed";
+        return new ProcessResult <- (parseExitCode <- parts[0]), parts[1], parts[2];
+    }
+
+    /// Returns the value of an environment variable, or `null` if it is not set.
+    public class-manage env (string?) {
+        -arg name: string;
+        parts: string[] = rawEnv <- name;
+        if parts.len == 0 => return null;
+        return parts[0];
+    }
+}

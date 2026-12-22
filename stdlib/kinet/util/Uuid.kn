@@ -1,0 +1,110 @@
+namespace kinet.util;
+
+import kinet.crypto.*;
+
+/// Immutable RFC 9562 UUID supporting random v4, time-ordered v7, nil, parsing, validation, and ordering.
+*no-gc
+public class Uuid {
+    field text: string = "00000000-0000-0000-0000-000000000000";
+
+    constructor {
+        -arg canonical: string = "00000000-0000-0000-0000-000000000000";
+        text = canonical.toLowerCase;
+    }
+
+    class-manage hexNibble (string) {
+        -arg n: int;
+        digits: string = "0123456789abcdef";
+        idx: int = n & 15;
+        return digits.substring <- idx, idx + 1;
+    }
+
+    class-manage variantNibble (string) {
+        -arg ch: string;
+        code: int = ch.charCodeAt <- 0;
+        val: int = 0;
+        if code >= 48 && code <= 57 => val = code - 48;
+        else-if code >= 97 && code <= 102 => val = 10 + (code - 97);
+        else-if code >= 65 && code <= 70 => val = 10 + (code - 65);
+        return hexNibble <- ((val & 3) | 8);
+    }
+
+    class-manage timestampHex12 (string) {
+        -arg ms: long;
+        out: string = "";
+        shift: long = 44L;
+        for i in 0 ..< 12 {
+            nib: int = ((ms >> shift) & 15L) as int;
+            out += hexNibble <- nib;
+            shift = shift - 4L;
+        }
+        return out;
+    }
+
+    /// Generates a cryptographically random UUID v4.
+    public class-manage v4 (Uuid) {
+        h: string = (Crypto.randomHex <- 16).toLowerCase;
+        p1: string = h.substring <- 0, 8;
+        p2: string = h.substring <- 8, 12;
+        p3: string = "4$[h.substring <- 13, 16]";
+        vCh: string = variantNibble <- (h.substring <- 16, 17);
+        p4: string = "$[vCh]$[h.substring <- 17, 20]";
+        p5: string = h.substring <- 20, 32;
+        return new Uuid <- "$[p1]-$[p2]-$[p3]-$[p4]-$[p5]";
+    }
+
+    /// Generates a Unix-timestamp-ordered UUID v7.
+    public class-manage v7 (Uuid) {
+        ts: string = timestampHex12 <- Time.nowMillis;
+        h: string = (Crypto.randomHex <- 10).toLowerCase;
+        p1: string = ts.substring <- 0, 8;
+        p2: string = ts.substring <- 8, 12;
+        p3: string = "7$[h.substring <- 1, 4]";
+        vCh: string = variantNibble <- (h.substring <- 4, 5);
+        p4: string = "$[vCh]$[h.substring <- 5, 8]";
+        p5: string = h.substring <- 8, 20;
+        return new Uuid <- "$[p1]-$[p2]-$[p3]-$[p4]-$[p5]";
+    }
+
+    public class-manage nil (Uuid) => new Uuid <- "00000000-0000-0000-0000-000000000000";
+
+    class-manage isHexChar (bool) {
+        -arg code: int;
+        return (code >= 48 && code <= 57) ||
+               (code >= 65 && code <= 70) ||
+               (code >= 97 && code <= 102);
+    }
+
+    public class-manage isValid (bool) {
+        -arg s: string;
+        t: string = s.trim;
+        if t.len != 36 => return false;
+        for i in 0 ..< 36 {
+            c: int = t.charCodeAt <- i;
+            if i == 8 || i == 13 || i == 18 || i == 23 {
+                if c != 45 => return false;
+            } else {
+                if !(isHexChar <- c) => return false;
+            }
+        }
+        return true;
+    }
+
+    public class-manage parse (Uuid?) {
+        -arg s: string;
+        if !(isValid <- s) => return null;
+        return new Uuid <- s.trim;
+    }
+
+    public equals (bool) {
+        -arg other: Uuid;
+        return text == other.text;
+    }
+
+    public operator== (bool) { -arg other: this; return text == other.text; }
+    public operator!= (bool) { -arg other: this; return text != other.text; }
+    public operator< (bool) { -arg other: this; return text < other.text; }
+    public operator> (bool) { -arg other: this; return text > other.text; }
+
+    public toString (string) => text;
+}

@@ -11,6 +11,21 @@
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#elif !defined(_WIN32)
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#else
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #endif
 #include <cctype>
 #include <cerrno>
@@ -27,6 +42,181 @@
 #include <mutex>
 
 namespace kinet::vm::http {
+
+namespace sock {
+
+#if defined(_WIN32)
+using SocketHandle = SOCKET;
+inline constexpr SocketHandle kInvalid = INVALID_SOCKET;
+using PollFd = WSAPOLLFD;
+
+inline void ensureInit() noexcept {
+    static std::once_flag flag;
+    std::call_once(flag, []() {
+        WSADATA wsa{};
+        (void)::WSAStartup(MAKEWORD(2, 2), &wsa);
+    });
+}
+
+inline void close(SocketHandle s) noexcept {
+    if (s != kInvalid) ::closesocket(s);
+}
+
+inline bool setNonBlocking(SocketHandle s) noexcept {
+    u_long mode = 1;
+    return ::ioctlsocket(s, FIONBIO, &mode) == 0;
+}
+
+inline SocketHandle createTcp(int family, int socktype, int protocol) noexcept {
+    ensureInit();
+    SocketHandle s = ::socket(family, socktype, protocol);
+    if (s != kInvalid && !setNonBlocking(s)) {
+        close(s);
+        return kInvalid;
+    }
+    return s;
+}
+
+inline SocketHandle acceptNonBlocking(SocketHandle listenFd) noexcept {
+    struct sockaddr_in cliAddr{};
+    int cliLen = sizeof(cliAddr);
+    SocketHandle s = ::accept(listenFd, reinterpret_cast<struct sockaddr*>(&cliAddr), &cliLen);
+    if (s != kInvalid && !setNonBlocking(s)) {
+        close(s);
+        return kInvalid;
+    }
+    return s;
+}
+
+inline void setTcpNoDelay(SocketHandle s) noexcept {
+    char one = 1;
+    ::setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+}
+
+inline void setReuseAddr(SocketHandle s) noexcept {
+    char one = 1;
+    ::setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+}
+
+inline int poll(PollFd* fds, unsigned long count, int timeoutMs) noexcept {
+    return ::WSAPoll(fds, count, timeoutMs);
+}
+
+inline long long sendData(SocketHandle s, const char* buf, size_t len) noexcept {
+    return static_cast<long long>(::send(s, buf, static_cast<int>(len), 0));
+}
+
+inline long long recvData(SocketHandle s, char* buf, size_t len) noexcept {
+    return static_cast<long long>(::recv(s, buf, static_cast<int>(len), 0));
+}
+
+inline bool isInProgress() noexcept {
+    const int e = ::WSAGetLastError();
+    return e == WSAEINPROGRESS || e == WSAEWOULDBLOCK;
+}
+
+inline bool isWouldBlock() noexcept {
+    const int e = ::WSAGetLastError();
+    return e == WSAEWOULDBLOCK || e == WSAEINPROGRESS;
+}
+
+inline bool isInterrupted() noexcept {
+    return ::WSAGetLastError() == WSAEINTR;
+}
+
+#else
+using SocketHandle = int;
+inline constexpr SocketHandle kInvalid = -1;
+using PollFd = struct pollfd;
+
+inline void ensureInit() noexcept {}
+
+inline void close(SocketHandle s) noexcept {
+    if (s >= 0) ::close(s);
+}
+
+inline bool setNonBlocking(SocketHandle s) noexcept {
+    const int flags = ::fcntl(s, F_GETFL, 0);
+    if (flags < 0 || ::fcntl(s, F_SETFL, flags | O_NONBLOCK) < 0) return false;
+    const int fdFlags = ::fcntl(s, F_GETFD, 0);
+    if (fdFlags >= 0) (void)::fcntl(s, F_SETFD, fdFlags | FD_CLOEXEC);
+    return true;
+}
+
+inline SocketHandle createTcp(int family, int socktype, int protocol) noexcept {
+#if defined(__linux__)
+    SocketHandle s = ::socket(family, socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, protocol);
+#else
+    SocketHandle s = ::socket(family, socktype, protocol);
+    if (s >= 0 && !setNonBlocking(s)) {
+        close(s);
+        return kInvalid;
+    }
+#endif
+#ifdef SO_NOSIGPIPE
+    if (s >= 0) {
+        int one = 1;
+        (void)::setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    }
+#endif
+    return s;
+}
+
+inline SocketHandle acceptNonBlocking(SocketHandle listenFd) noexcept {
+    struct sockaddr_in cliAddr{};
+    socklen_t cliLen = sizeof(cliAddr);
+#if defined(__linux__)
+    SocketHandle s = ::accept4(
+        listenFd, reinterpret_cast<struct sockaddr*>(&cliAddr), &cliLen,
+        SOCK_NONBLOCK | SOCK_CLOEXEC);
+#else
+    SocketHandle s = ::accept(listenFd, reinterpret_cast<struct sockaddr*>(&cliAddr), &cliLen);
+    if (s >= 0 && !setNonBlocking(s)) {
+        close(s);
+        return kInvalid;
+    }
+#endif
+#ifdef SO_NOSIGPIPE
+    if (s >= 0) {
+        int one = 1;
+        (void)::setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    }
+#endif
+    return s;
+}
+
+inline void setTcpNoDelay(SocketHandle s) noexcept {
+    int one = 1;
+    ::setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+}
+
+inline void setReuseAddr(SocketHandle s) noexcept {
+    int one = 1;
+    ::setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+}
+
+inline int poll(PollFd* fds, unsigned long count, int timeoutMs) noexcept {
+    return ::poll(fds, static_cast<nfds_t>(count), timeoutMs);
+}
+
+inline long long sendData(SocketHandle s, const char* buf, size_t len) noexcept {
+#ifdef MSG_NOSIGNAL
+    return static_cast<long long>(::send(s, buf, len, MSG_NOSIGNAL));
+#else
+    return static_cast<long long>(::send(s, buf, len, 0));
+#endif
+}
+
+inline long long recvData(SocketHandle s, char* buf, size_t len) noexcept {
+    return static_cast<long long>(::recv(s, buf, len, 0));
+}
+
+inline bool isInProgress() noexcept { return errno == EINPROGRESS; }
+inline bool isWouldBlock() noexcept { return errno == EAGAIN || errno == EWOULDBLOCK; }
+inline bool isInterrupted() noexcept { return errno == EINTR; }
+#endif
+
+} // namespace sock
 
 inline bool iequals(std::string_view a, std::string_view b) noexcept {
     if (a.size() != b.size()) return false;
@@ -169,6 +359,7 @@ inline ParseStatus parseHttpRequest(std::string_view buf, HttpRequestView& out, 
     out.headers.clear();
     out.pathParams.clear();
     size_t contentLength = 0;
+    bool hasContentLength = false;
     out.keepAlive = (out.version != "HTTP/1.0");
 
     if (lineEnd != std::string_view::npos) {
@@ -185,9 +376,14 @@ inline ParseStatus parseHttpRequest(std::string_view buf, HttpRequestView& out, 
                 out.headers.push_back(HeaderSlice{name, val});
                 if (iequals(name, "Content-Length")) {
                     size_t len = 0;
-                    auto [ptr, ec] = std::from_chars(val.data(), val.data() + val.size(), len);
-                    if (ec != std::errc{}) return ParseStatus::Error;
+                    const char* end = val.data() + val.size();
+                    auto [ptr, ec] = std::from_chars(val.data(), end, len);
+                    if (ec != std::errc{} || ptr != end) return ParseStatus::Error;
+                    if (hasContentLength && contentLength != len) return ParseStatus::Error;
+                    hasContentLength = true;
                     contentLength = len;
+                } else if (iequals(name, "Transfer-Encoding")) {
+                    return ParseStatus::Error;
                 } else if (iequals(name, "Connection")) {
                     if (iequals(val, "close")) out.keepAlive = false;
                     else if (iequals(val, "keep-alive")) out.keepAlive = true;
@@ -260,13 +456,14 @@ inline ParseStatus parseHttpResponse(std::string_view buf,
                 outHeaders.emplace_back(std::string(name), std::string(val));
                 if (iequals(name, "Content-Length")) {
                     size_t len = 0;
-                    auto [p2, ec2] = std::from_chars(val.data(), val.data() + val.size(), len);
-                    if (ec2 != std::errc{}) return ParseStatus::Error;
+                    const char* end = val.data() + val.size();
+                    auto [p2, ec2] = std::from_chars(val.data(), end, len);
+                    if (ec2 != std::errc{} || p2 != end) return ParseStatus::Error;
+                    if (hasContentLength && contentLength != len) return ParseStatus::Error;
                     hasContentLength = true;
                     contentLength = len;
                 } else if (iequals(name, "Transfer-Encoding")) {
-                    if (val.find("chunked") != std::string_view::npos ||
-                        val.find("CHUNKED") != std::string_view::npos) {
+                    if (iequals(val, "chunked")) {
                         isChunked = true;
                     }
                 } else if (iequals(name, "Connection")) {
@@ -291,8 +488,9 @@ inline ParseStatus parseHttpResponse(std::string_view buf,
             const size_t semi = szStr.find(';');
             if (semi != std::string_view::npos) szStr = szStr.substr(0, semi);
             size_t chunkSz = 0;
-            auto [p3, ec3] = std::from_chars(szStr.data(), szStr.data() + szStr.size(), chunkSz, 16);
-            if (ec3 != std::errc{} || chunkSz > kMaxHttpBodyBytes || decoded.size() + chunkSz > kMaxHttpBodyBytes) {
+            const char* szEnd = szStr.data() + szStr.size();
+            auto [p3, ec3] = std::from_chars(szStr.data(), szEnd, chunkSz, 16);
+            if (ec3 != std::errc{} || p3 != szEnd || chunkSz > kMaxHttpBodyBytes || decoded.size() + chunkSz > kMaxHttpBodyBytes) {
                 return ParseStatus::Error;
             }
             cur = crlf + 2;
@@ -455,6 +653,12 @@ inline bool parseHttpUrl(std::string_view url, ParsedUrl& out, std::string& outE
     if (colon != std::string_view::npos) {
         out.host = std::string(authority.substr(0, colon));
         out.port = std::string(authority.substr(colon + 1));
+        int portNum = 0;
+        auto [pPtr, pEc] = std::from_chars(out.port.data(), out.port.data() + out.port.size(), portNum);
+        if (pEc != std::errc{} || pPtr != out.port.data() + out.port.size() || portNum <= 0 || portNum > 65535) {
+            outErr = "Invalid port in URL: " + std::string(url);
+            return false;
+        }
     } else {
         out.host = std::string(authority);
         out.port = "80";
@@ -478,7 +682,7 @@ public:
     void closeAll() {
         std::lock_guard<std::mutex> lk(mu_);
         for (auto& [key, fd] : pool_) {
-            if (fd >= 0) ::close(fd);
+            sock::close(fd);
         }
         pool_.clear();
     }
@@ -491,11 +695,16 @@ public:
                         std::string& outErr) {
         ParsedUrl parsed;
         if (!parseHttpUrl(url, parsed, outErr)) return false;
-        auto hasCrlf = [](std::string_view sv) {
-            return sv.find('\r') != std::string_view::npos || sv.find('\n') != std::string_view::npos;
+        auto hasCtlOrSpace = [](std::string_view sv) {
+            for (unsigned char ch : sv) {
+                if (ch <= 0x20 || ch == 0x7F) return true;
+            }
+            return false;
         };
-        if (hasCrlf(method) || hasCrlf(parsed.target) || hasCrlf(parsed.host) || hasCrlf(contentType)) {
-            outErr = "Invalid CRLF characters in HTTP request";
+        if (method.empty() || hasCtlOrSpace(method) || hasCtlOrSpace(parsed.target) ||
+            hasCtlOrSpace(parsed.host) || parsed.target.find('\r') != std::string_view::npos ||
+            contentType.find('\r') != std::string_view::npos || contentType.find('\n') != std::string_view::npos) {
+            outErr = "Invalid characters in HTTP request";
             return false;
         }
 
@@ -525,7 +734,7 @@ public:
 
         for (int attempt = 0; attempt < 2; ++attempt) {
             bool fromPool = false;
-            int fd = -1;
+            sock::SocketHandle fd = sock::kInvalid;
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 auto it = pool_.find(poolKey);
@@ -535,9 +744,9 @@ public:
                     fromPool = true;
                 }
             }
-            if (fd < 0) {
+            if (fd == sock::kInvalid) {
                 fd = connectNonBlocking(parsed.host, parsed.port, outErr);
-                if (fd < 0) return false;
+                if (fd == sock::kInvalid) return false;
                 fromPool = false;
             }
 
@@ -548,15 +757,15 @@ public:
                     std::lock_guard<std::mutex> lk(mu_);
                     auto [it, inserted] = pool_.emplace(poolKey, fd);
                     if (!inserted) {
-                        ::close(fd);
+                        sock::close(fd);
                     }
                 } else {
-                    ::close(fd);
+                    sock::close(fd);
                 }
                 return true;
             }
 
-            ::close(fd);
+            sock::close(fd);
             if (!fromPool) {
                 return false;
             }
@@ -566,7 +775,8 @@ public:
     }
 
 private:
-    int connectNonBlocking(const std::string& host, const std::string& port, std::string& outErr) const {
+    sock::SocketHandle connectNonBlocking(const std::string& host, const std::string& port, std::string& outErr) const {
+        sock::ensureInit();
         struct addrinfo hints{};
         hints.ai_family = AF_UNSPEC;
         hints.ai_socktype = SOCK_STREAM;
@@ -574,54 +784,53 @@ private:
         const int gai = ::getaddrinfo(host.c_str(), port.c_str(), &hints, &res);
         if (gai != 0 || !res) {
             outErr = std::string("DNS resolution failed: ") + ::gai_strerror(gai);
-            return -1;
+            return sock::kInvalid;
         }
 
-        int sock = -1;
+        sock::SocketHandle sockFd = sock::kInvalid;
         for (struct addrinfo* p = res; p != nullptr; p = p->ai_next) {
-            sock = ::socket(p->ai_family, p->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, p->ai_protocol);
-            if (sock < 0) continue;
-            int one = 1;
-            ::setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+            sockFd = sock::createTcp(p->ai_family, p->ai_socktype, p->ai_protocol);
+            if (sockFd == sock::kInvalid) continue;
+            sock::setTcpNoDelay(sockFd);
 
-            const int rc = ::connect(sock, p->ai_addr, p->ai_addrlen);
+            const int rc = ::connect(sockFd, p->ai_addr, static_cast<socklen_t>(p->ai_addrlen));
             if (rc == 0) break;
-            if (errno == EINPROGRESS) {
-                struct pollfd pfd{sock, POLLOUT, 0};
-                const int pr = ::poll(&pfd, 1, timeoutMs_);
+            if (sock::isInProgress()) {
+                sock::PollFd pfd{sockFd, POLLOUT, 0};
+                const int pr = sock::poll(&pfd, 1, timeoutMs_);
                 if (pr > 0) {
                     int soErr = 0;
                     socklen_t len = sizeof(soErr);
-                    if (::getsockopt(sock, SOL_SOCKET, SO_ERROR, &soErr, &len) == 0 && soErr == 0) {
+                    if (::getsockopt(sockFd, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&soErr), &len) == 0 && soErr == 0) {
                         break;
                     }
                 }
             }
-            ::close(sock);
-            sock = -1;
+            sock::close(sockFd);
+            sockFd = sock::kInvalid;
         }
         ::freeaddrinfo(res);
-        if (sock < 0) {
+        if (sockFd == sock::kInvalid) {
             outErr = "Connection failed to " + host + ":" + port;
         }
-        return sock;
+        return sockFd;
     }
 
-    bool exchangeOnSocket(int fd,
+    bool exchangeOnSocket(sock::SocketHandle fd,
                           const std::string& reqBuf,
                           HttpResponseData& outResp,
                           bool& outKeepAlive,
                           std::string& outErr) const {
         size_t sent = 0;
         while (sent < reqBuf.size()) {
-            const ssize_t n = ::send(fd, reqBuf.data() + sent, reqBuf.size() - sent, MSG_NOSIGNAL);
+            const long long n = sock::sendData(fd, reqBuf.data() + sent, reqBuf.size() - sent);
             if (n > 0) {
                 sent += static_cast<size_t>(n);
                 continue;
             }
-            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                struct pollfd pfd{fd, POLLOUT, 0};
-                const int pr = ::poll(&pfd, 1, timeoutMs_);
+            if (n < 0 && sock::isWouldBlock()) {
+                sock::PollFd pfd{fd, POLLOUT, 0};
+                const int pr = sock::poll(&pfd, 1, timeoutMs_);
                 if (pr <= 0) {
                     outErr = "HTTP send timeout";
                     return false;
@@ -638,15 +847,20 @@ private:
         bool eof = false;
 
         while (true) {
-            const ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
+            constexpr size_t kMaxClientRxBytes = 16u * 1024u * 1024u + 65536u;
+            const long long n = sock::recvData(fd, chunk, sizeof(chunk));
             if (n > 0) {
+                if (rx.size() + static_cast<size_t>(n) > kMaxClientRxBytes) {
+                    outErr = "HTTP response exceeds maximum allowed size";
+                    return false;
+                }
                 rx.append(chunk, static_cast<size_t>(n));
             } else if (n == 0) {
                 eof = true;
             } else {
-                if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                    struct pollfd pfd{fd, POLLIN, 0};
-                    const int pr = ::poll(&pfd, 1, timeoutMs_);
+                if (sock::isWouldBlock()) {
+                    sock::PollFd pfd{fd, POLLIN, 0};
+                    const int pr = sock::poll(&pfd, 1, timeoutMs_);
                     if (pr <= 0) {
                         outErr = "HTTP recv timeout";
                         return false;
@@ -671,7 +885,7 @@ private:
 
     int timeoutMs_;
     std::mutex mu_;
-    std::unordered_map<std::string, int> pool_;
+    std::unordered_map<std::string, sock::SocketHandle> pool_;
 };
 
 class HttpServerState {
@@ -685,16 +899,15 @@ public:
     HttpServerState& operator=(const HttpServerState&) = delete;
 
     bool initSocket(std::string_view host, int port, std::string& outErr) {
-        if (listenFd_ >= 0) return true;
+        if (listenFd_ != sock::kInvalid) return true;
         host_ = host.empty() ? "127.0.0.1" : std::string(host);
 
-        listenFd_ = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-        if (listenFd_ < 0) {
+        listenFd_ = sock::createTcp(AF_INET, SOCK_STREAM, 0);
+        if (listenFd_ == sock::kInvalid) {
             outErr = "Failed to create server socket";
             return false;
         }
-        int one = 1;
-        ::setsockopt(listenFd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        sock::setReuseAddr(listenFd_);
 
         struct sockaddr_in addr{};
         addr.sin_family = AF_INET;
@@ -702,22 +915,22 @@ public:
         if (host_ == "0.0.0.0") {
             addr.sin_addr.s_addr = INADDR_ANY;
         } else if (::inet_pton(AF_INET, host_.c_str(), &addr.sin_addr) != 1) {
-            ::close(listenFd_);
-            listenFd_ = -1;
+            sock::close(listenFd_);
+            listenFd_ = sock::kInvalid;
             outErr = "Invalid bind host: " + host_;
             return false;
         }
 
         if (::bind(listenFd_, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
-            ::close(listenFd_);
-            listenFd_ = -1;
+            sock::close(listenFd_);
+            listenFd_ = sock::kInvalid;
             outErr = "Failed to bind " + host_ + ":" + std::to_string(port);
             return false;
         }
 
         if (::listen(listenFd_, SOMAXCONN) != 0) {
-            ::close(listenFd_);
-            listenFd_ = -1;
+            sock::close(listenFd_);
+            listenFd_ = sock::kInvalid;
             outErr = "Failed to listen on socket";
             return false;
         }
@@ -739,10 +952,11 @@ public:
             outErr = "HttpServer already running";
             return false;
         }
-        if (listenFd_ < 0 && !initSocket(host_, boundPort_, outErr)) {
+        if (listenFd_ == sock::kInvalid && !initSocket(host_, boundPort_, outErr)) {
             return false;
         }
 
+#if defined(__linux__)
         epollFd_ = ::epoll_create1(EPOLL_CLOEXEC);
         if (epollFd_ < 0) {
             outErr = "epoll_create1 failed";
@@ -765,6 +979,7 @@ public:
         evWake.events = EPOLLIN;
         evWake.data.fd = wakeFd_;
         ::epoll_ctl(epollFd_, EPOLL_CTL_ADD, wakeFd_, &evWake);
+#endif
 
         callback_ = std::move(cb);
         stopRequested_.store(false, std::memory_order_release);
@@ -777,14 +992,17 @@ public:
     void stop() {
         if (running_.exchange(false, std::memory_order_acq_rel)) {
             stopRequested_.store(true, std::memory_order_release);
+#if defined(__linux__)
             if (wakeFd_ >= 0) {
                 const uint64_t one = 1;
                 (void)::write(wakeFd_, &one, sizeof(one));
             }
+#endif
             if (worker_.joinable()) {
                 worker_.join();
             }
         }
+#if defined(__linux__)
         if (epollFd_ >= 0) {
             ::close(epollFd_);
             epollFd_ = -1;
@@ -793,15 +1011,16 @@ public:
             ::close(wakeFd_);
             wakeFd_ = -1;
         }
-        if (listenFd_ >= 0) {
-            ::close(listenFd_);
-            listenFd_ = -1;
+#endif
+        if (listenFd_ != sock::kInvalid) {
+            sock::close(listenFd_);
+            listenFd_ = sock::kInvalid;
         }
     }
 
 private:
     struct ConnState {
-        int fd = -1;
+        sock::SocketHandle fd = sock::kInvalid;
         std::string readBuf;
         std::string writeBuf;
         size_t writeOffset = 0;
@@ -809,29 +1028,104 @@ private:
         std::chrono::steady_clock::time_point lastActivity = std::chrono::steady_clock::now();
     };
 
-    void closeConn(std::unordered_map<int, ConnState>& conns, int fd) {
+    void handleReadable(ConnState& conn, bool& closed, char* chunk, size_t chunkSize) {
+        constexpr size_t kMaxReadBufBytes = 16u * 1024u * 1024u + 65536u;
+        while (true) {
+            const long long n = sock::recvData(conn.fd, chunk, chunkSize);
+            if (n > 0) {
+                if (conn.readBuf.size() + static_cast<size_t>(n) > kMaxReadBufBytes) {
+                    closed = true;
+                    return;
+                }
+                conn.readBuf.append(chunk, static_cast<size_t>(n));
+                conn.lastActivity = std::chrono::steady_clock::now();
+            } else if (n == 0) {
+                closed = true;
+                break;
+            } else {
+                if (sock::isWouldBlock()) break;
+                closed = true;
+                break;
+            }
+        }
+        while (!conn.readBuf.empty()) {
+            HttpRequestView req;
+            size_t consumed = 0;
+            const ParseStatus st = parseHttpRequest(conn.readBuf, req, consumed);
+            if (st == ParseStatus::Incomplete) break;
+            if (st == ParseStatus::Error) {
+                closed = true;
+                break;
+            }
+            HttpResponseData resp;
+            if (callback_) callback_(req, resp);
+            const std::string wire = serializeHttpResponse(resp, req.keepAlive);
+            conn.writeBuf.append(wire);
+            if (!req.keepAlive) conn.closeAfterWrite = true;
+            conn.readBuf.erase(0, consumed);
+        }
+        while (conn.writeOffset < conn.writeBuf.size()) {
+            const long long n = sock::sendData(
+                conn.fd, conn.writeBuf.data() + conn.writeOffset,
+                conn.writeBuf.size() - conn.writeOffset);
+            if (n > 0) {
+                conn.writeOffset += static_cast<size_t>(n);
+            } else if (n < 0 && sock::isWouldBlock()) {
+                break;
+            } else {
+                closed = true;
+                break;
+            }
+        }
+    }
+
+    void handleWritable(ConnState& conn, bool& closed) {
+        while (conn.writeOffset < conn.writeBuf.size()) {
+            const long long n = sock::sendData(
+                conn.fd, conn.writeBuf.data() + conn.writeOffset,
+                conn.writeBuf.size() - conn.writeOffset);
+            if (n > 0) {
+                conn.writeOffset += static_cast<size_t>(n);
+                conn.lastActivity = std::chrono::steady_clock::now();
+            } else if (n < 0 && sock::isWouldBlock()) {
+                break;
+            } else {
+                closed = true;
+                break;
+            }
+        }
+    }
+
+    void closeConn(std::unordered_map<sock::SocketHandle, ConnState>& conns, sock::SocketHandle fd) {
+#if defined(__linux__)
         ::epoll_ctl(epollFd_, EPOLL_CTL_DEL, fd, nullptr);
-        ::close(fd);
+#endif
+        sock::close(fd);
         conns.erase(fd);
     }
 
-    void updateEvents(int fd, uint32_t events) const {
+    void updateEvents(sock::SocketHandle fd, uint32_t events) const {
+#if defined(__linux__)
         struct epoll_event ev{};
         ev.events = events;
         ev.data.fd = fd;
         ::epoll_ctl(epollFd_, EPOLL_CTL_MOD, fd, &ev);
+#else
+        (void)fd; (void)events;
+#endif
     }
 
     void eventLoop() {
-        std::unordered_map<int, ConnState> conns;
+        std::unordered_map<sock::SocketHandle, ConnState> conns;
+        char chunk[4096];
+#if defined(__linux__)
         constexpr int kMaxEvents = 64;
         struct epoll_event events[kMaxEvents];
-        char chunk[4096];
 
         while (!stopRequested_.load(std::memory_order_acquire)) {
             const int nfds = ::epoll_wait(epollFd_, events, kMaxEvents, 100);
             if (nfds < 0) {
-                if (errno == EINTR) continue;
+                if (sock::isInterrupted()) continue;
                 break;
             }
             for (int i = 0; i < nfds; ++i) {
@@ -845,15 +1139,15 @@ private:
                 }
 
                 if (fd == listenFd_) {
+                    constexpr size_t kMaxServerConns = 4096;
                     while (true) {
-                        struct sockaddr_in cliAddr{};
-                        socklen_t cliLen = sizeof(cliAddr);
-                        const int cfd = ::accept4(
-                            listenFd_, reinterpret_cast<struct sockaddr*>(&cliAddr), &cliLen,
-                            SOCK_NONBLOCK | SOCK_CLOEXEC);
-                        if (cfd < 0) break;
-                        int one = 1;
-                        ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+                        const sock::SocketHandle cfd = sock::acceptNonBlocking(listenFd_);
+                        if (cfd == sock::kInvalid) break;
+                        if (conns.size() >= kMaxServerConns) {
+                            sock::close(cfd);
+                            continue;
+                        }
+                        sock::setTcpNoDelay(cfd);
                         struct epoll_event cev{};
                         cev.events = EPOLLIN;
                         cev.data.fd = cfd;
@@ -874,52 +1168,7 @@ private:
 
                 if (ev & EPOLLIN) {
                     bool closed = false;
-                    while (true) {
-                        const ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
-                        if (n > 0) {
-                            conn.readBuf.append(chunk, static_cast<size_t>(n));
-                            conn.lastActivity = std::chrono::steady_clock::now();
-                        } else if (n == 0) {
-                            closed = true;
-                            break;
-                        } else {
-                            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-                            closed = true;
-                            break;
-                        }
-                    }
-
-                    while (!conn.readBuf.empty()) {
-                        HttpRequestView req;
-                        size_t consumed = 0;
-                        const ParseStatus st = parseHttpRequest(conn.readBuf, req, consumed);
-                        if (st == ParseStatus::Incomplete) break;
-                        if (st == ParseStatus::Error) {
-                            closed = true;
-                            break;
-                        }
-
-                        HttpResponseData resp;
-                        if (callback_) callback_(req, resp);
-                        const std::string wire = serializeHttpResponse(resp, req.keepAlive);
-                        conn.writeBuf.append(wire);
-                        if (!req.keepAlive) conn.closeAfterWrite = true;
-                        conn.readBuf.erase(0, consumed);
-                    }
-
-                    while (conn.writeOffset < conn.writeBuf.size()) {
-                        const ssize_t n = ::send(
-                            fd, conn.writeBuf.data() + conn.writeOffset,
-                            conn.writeBuf.size() - conn.writeOffset, MSG_NOSIGNAL);
-                        if (n > 0) {
-                            conn.writeOffset += static_cast<size_t>(n);
-                        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                            break;
-                        } else {
-                            closed = true;
-                            break;
-                        }
-                    }
+                    handleReadable(conn, closed, chunk, sizeof(chunk));
                     if (conn.writeOffset >= conn.writeBuf.size()) {
                         conn.writeBuf.clear();
                         conn.writeOffset = 0;
@@ -927,7 +1176,6 @@ private:
                     } else if (!closed) {
                         updateEvents(fd, EPOLLIN | EPOLLOUT);
                     }
-
                     if (closed) {
                         closeConn(conns, fd);
                         continue;
@@ -936,20 +1184,7 @@ private:
 
                 if (ev & EPOLLOUT) {
                     bool closed = false;
-                    while (conn.writeOffset < conn.writeBuf.size()) {
-                        const ssize_t n = ::send(
-                            fd, conn.writeBuf.data() + conn.writeOffset,
-                            conn.writeBuf.size() - conn.writeOffset, MSG_NOSIGNAL);
-                        if (n > 0) {
-                            conn.writeOffset += static_cast<size_t>(n);
-                            conn.lastActivity = std::chrono::steady_clock::now();
-                        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                            break;
-                        } else {
-                            closed = true;
-                            break;
-                        }
-                    }
+                    handleWritable(conn, closed);
                     if (closed) {
                         closeConn(conns, fd);
                         continue;
@@ -965,10 +1200,66 @@ private:
                     }
                 }
             }
+#else
+        std::vector<sock::PollFd> pfds;
+        while (!stopRequested_.load(std::memory_order_acquire)) {
+            pfds.clear();
+            pfds.push_back(sock::PollFd{listenFd_, POLLIN, 0});
+            for (const auto& [fd, conn] : conns) {
+                short ev = POLLIN;
+                if (conn.writeOffset < conn.writeBuf.size()) ev |= POLLOUT;
+                pfds.push_back(sock::PollFd{fd, ev, 0});
+            }
+            const int pr = sock::poll(pfds.data(), static_cast<unsigned long>(pfds.size()), 50);
+            if (pr < 0) {
+                if (sock::isInterrupted()) continue;
+                break;
+            }
+            if (pr > 0) {
+                if (pfds[0].revents & POLLIN) {
+                    constexpr size_t kMaxServerConns = 4096;
+                    while (true) {
+                        const sock::SocketHandle cfd = sock::acceptNonBlocking(listenFd_);
+                        if (cfd == sock::kInvalid) break;
+                        if (conns.size() >= kMaxServerConns) {
+                            sock::close(cfd);
+                            continue;
+                        }
+                        sock::setTcpNoDelay(cfd);
+                        conns.emplace(cfd, ConnState{cfd, {}, {}, 0, false, std::chrono::steady_clock::now()});
+                    }
+                }
+                for (size_t i = 1; i < pfds.size(); ++i) {
+                    const sock::SocketHandle fd = pfds[i].fd;
+                    const short rev = pfds[i].revents;
+                    if (rev == 0) continue;
+                    auto it = conns.find(fd);
+                    if (it == conns.end()) continue;
+                    ConnState& conn = it->second;
+                    if (rev & (POLLERR | POLLHUP | POLLNVAL)) {
+                        closeConn(conns, fd);
+                        continue;
+                    }
+                    bool closed = false;
+                    if (rev & POLLIN) {
+                        handleReadable(conn, closed, chunk, sizeof(chunk));
+                    }
+                    if (!closed && (rev & POLLOUT)) {
+                        handleWritable(conn, closed);
+                    }
+                    if (!closed && conn.writeOffset >= conn.writeBuf.size()) {
+                        conn.writeBuf.clear();
+                        conn.writeOffset = 0;
+                        if (conn.closeAfterWrite) closed = true;
+                    }
+                    if (closed) closeConn(conns, fd);
+                }
+            }
+#endif
             const auto now = std::chrono::steady_clock::now();
             for (auto cit = conns.begin(); cit != conns.end();) {
                 if (now - cit->second.lastActivity > std::chrono::seconds(30)) {
-                    const int cfd = cit->first;
+                    const sock::SocketHandle cfd = cit->first;
                     ++cit;
                     closeConn(conns, cfd);
                 } else {
@@ -978,16 +1269,18 @@ private:
         }
 
         for (auto& [fd, conn] : conns) {
-            ::close(fd);
+            sock::close(fd);
         }
         conns.clear();
     }
 
     std::string host_ = "127.0.0.1";
     int boundPort_ = 0;
-    int listenFd_ = -1;
+    sock::SocketHandle listenFd_ = sock::kInvalid;
+#if defined(__linux__)
     int epollFd_ = -1;
     int wakeFd_ = -1;
+#endif
     std::atomic<bool> running_{false};
     std::atomic<bool> stopRequested_{false};
     RequestCallback callback_;

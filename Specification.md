@@ -8,6 +8,7 @@
    * [1.1. Комбинированные данные (кортежи) и `*full-split`](#глава-11-комбинированные-данные-кортежи-и-full-split)
    * [1.2. Именованные аргументы, значения по умолчанию (`any`) и варарги (`T[]`)](#глава-12-именованные-аргументы-значения-по-умолчанию-any-и-варарги-t)
    * [1.3. Числа, строгая типизация, оператор `as` и запрет shadowing](#глава-13-числа-строгая-типизация-оператор-as-и-запрет-shadowing)
+   * [1.4. Каскадный оператор (`..`), завершитель потокового вызова, diamond `<>` и target-typed `new`](#глава-14-каскадный-оператор--завершитель-потокового-вызова-diamond--и-target-typed-new)
 2. [Точка входа](#глава-2-точка-входа)
 3. [Пропсы (`props.kn`) и режим `*no-gc`](#глава-3-пропсы-propskn-и-режим-no-gc)
 4. [Абстракция: `contract`, `embody`, `sealed` и вариантность](#глава-4-абстракция-contract-embody-sealed-и-вариантность)
@@ -40,9 +41,12 @@
 31. [Скрытые `class-manage` и `lazy class-manage` переменные методов](#глава-31-скрытые-class-manage-и-lazy-class-manage-переменные-методов)
 32. [Фазы состояний (`phase` и `shared phase`)](#глава-32-фазы-состояний-phase-и-shared-phase)
 33. [Сетевой стек и HTTP (`kinet.net.http`)](#глава-33-сетевой-стек-и-http-kinetnethttp)
-34. [Архивы `.kar`, `kinet-std.kar` и менеджер зависимостей](#глава-34-архивы-kar-kinet-stdkar-и-менеджер-зависимостей)
-35. [Событийная система (`kinet.util.Events`)](#глава-35-событийная-система-kinetutilevents)
-36. [История изменений (Changelog)](#глава-36-история-изменений-changelog)
+34. [CLI-инструмент `kn`, режимы исполнения (`VM` / `JIT` / `AOT`) и профили сборки](#глава-34-cli-инструмент-kn-режимы-исполнения-vm--jit--aot-и-профили-сборки)
+35. [Архивы `.kar`, `kinet-std.kar` и менеджер зависимостей](#глава-35-архивы-kar-kinet-stdkar-и-менеджер-зависимостей)
+36. [Событийная система (`kinet.util.Events`)](#глава-36-событийная-система-kinetutilevents)
+37. [Кроссплатформенная разработка (`Platform`, `*target`, Linux/macOS/Windows/Android/iOS)](#глава-37-кроссплатформенная-разработка-platform-target-linuxmacoswindowsandroidios)
+38. [Обзор модулей стандартной библиотеки (`stdlib`)](#глава-38-обзор-модулей-стандартной-библиотеки-stdlib)
+39. [История изменений (Changelog)](#глава-39-история-изменений-changelog)
 
 ---
 
@@ -213,6 +217,7 @@ class NetClient {
 * **Разделители разрядов:** `1_000_000`, `0xFF_00U`, `0b1010_0101`, суффиксы `L`, `U`, `UL`, `F`.
 * **Строгие числовые переменные + умные литералы:** смешивание переменных разных числовых типов (`intVar + doubleVar`) запрещено — требуется явный `intVar as double + doubleVar`. Нетипизированные литералы (`10`, `3.14`) адаптируются к контексту (`d: double = 10;`).
 * **Единый оператор `as`:** заменяет `is` и C-каст `(Type)x`. В выражениях — явное приведение или выбор перегрузки по возвращаемому типу (`val as double`, `get as int`). В булевых контекстах (`if`, `while`, `when`, `lock flag: bool = x as T`) — безопасная проверка типа с умным сужением.
+* **Flow-sensitive null-сужение:** проверки `x != null` и `x == null` (включая цепочки `&&`, ветки `else` и early-return гарды `if x == null { return; }`) автоматически сужают тип `T?` до ненулевого `T!`.
 * **Запрет shadowing:** нельзя переобъявлять локальную переменную с тем же именем во вложенном блоке одного метода.
 
 #### Пример кода
@@ -252,6 +257,64 @@ class CastDemo {
 
 ---
 
+### Глава 1.4. Каскадный оператор (`..`), завершитель потокового вызова, diamond `<>` и target-typed `new`
+
+#### Описание
+* **Каскадный оператор (`..`):** позволяет выполнять цепочку вызовов методов и присваиваний полей на одном объекте без создания временной переменной; результатом каскада всегда является сам исходный объект.
+* **Завершитель потокового вызова (`..`):** одиночный `..` после аргументов потокового вызова `<-` (когда за `..` **не** следует идентификатор, `bit` или `sbit`) закрывает список аргументов без оборачивания вызова в круглые скобки `(...)`. Это позволяет продолжить линейное выражение операторами вроде `<`, `==`, `+` и т.д.
+* **Diamond-оператор (`<>`):** если дженерик-аргументы однозначно выводятся из ожидаемого типа (переменной, поля, `return`, параметра метода — включая подтипы контрактов вроде `List<T>` ← `ArrayList<>` или `Map<K, V>` ← `HashMap<>`), указывать параметры типа повторно не нужно.
+* **Target-typed `new`:** если конкретный создаваемый тип полностью известен компилятору из контекста, имя типа после `new` можно опустить, сразу передав аргументы конструктора через `<-` или блок инициализации `{ ... }`.
+
+#### Пример кода
+```kinet
+*no-gc
+class Config {
+    field host: string = "localhost";
+    field port: int = 8080;
+
+    constructor {}
+    constructor { -arg h: string; -arg p: int; host = h; port = p; }
+}
+
+class ErgonomicsDemo {
+    makeConfig (Config) {
+        // Target-typed new в return
+        return new <- "127.0.0.1", 9090;
+    }
+
+    isDarkRgb (bool) {
+        -arg rgb: int;
+        // Одиночный `..` завершает потоковый вызов перед `<`
+        return ColorMath.luminance <- rgb .. < 128.0;
+    }
+
+    run {
+        // Diamond <> с выводом через контракт-подтип + каскад ..
+        list: List<int> = new ArrayList<>
+            ..add <- 10
+            ..add <- 20
+            ..add <- 30;
+
+        map: Map<string, int> = new HashMap<>
+            ..put <- "a", 1
+            ..put <- "b", 2;
+
+        // Target-typed new с аргументами конструктора и с блоком полей
+        cfg1: Config = new <- "example.com", 443;
+        cfg2: Config = new { host = "0.0.0.0", port = 8000 };
+
+        Console.log <- "$[list.size] $[map.size] $[cfg1.host] $[cfg2.port]";
+    }
+}
+```
+
+#### Ограничения и нюансы
+* Применение `..` как каскада к nullable-типу (`T?`) запрещено — сначала сузьте тип через `!= null` или `!`.
+* **Приоритет завершителя `..`:** `FlowCall` (20) имеет более низкий приоритет, чем логические `&&` / `||` (30). Поэтому справа от `&&` или `||` потоковый вызов по-прежнему нужно оборачивать в скобки: `flag && (check <- x) == true`.
+* Если контекст не задаёт конкретный ожидаемый тип (например, `x = new;` без аннотации типа или на `any`/`contract`/`abstract`), компилятор выдаст ошибку вывода типа.
+
+---
+
 ## Глава 2. Точка входа
 
 ### Описание
@@ -281,7 +344,20 @@ CLI (`kn run app.kn`) автоматически ищет метод `::main` и
 ## Глава 3. Пропсы (`props.kn`) и режим `*no-gc`
 
 ### Описание
-Файл `props.kn` задаёт конфигурацию проекта на самом Kinet: метаданные пакета (`name`, `version`, `kinetVersion`, `kind`), зависимости (`depends`, `plugins`, `repositories`), ресурсы и нативные библиотеки (`resources`, `nativeLibs`), параметры компиляции и рантайма (`targetMode`, `entry`, `output`, `optLevel`, `gcThreshold`, `maxStructuresPerFile`, `checkInfiniteLoops`, `noGcLint`, `strictWarnings` / `warningsAsErrors`, `strictUnknownMarks`).
+Файл `props.kn` задаёт конфигурацию проекта на самом Kinet: метаданные пакета (`name`, `version`, `kinetVersion`, `kind`), зависимости по областям видимости (`depends`, `shade`, `compileOnly`, `runtimeOnly`, `testDepends`, `plugins`, `repositories`), ресурсы и нативные библиотеки (`resources`, `nativeLibs`), параметры кросс-компиляции (`target`, `targets`, `sysroot`), а также параметры компиляции и рантайма (`targetMode`, `entry`, `output`, `optLevel`, `gcThreshold`, `maxStructuresPerFile`, `checkInfiniteLoops`, `noGcLint`, `strictWarnings` / `warningsAsErrors`, `strictUnknownMarks`).
+
+Для структурированного описания зависимостей в `stdlib/kinet/core/Props.kn` доступны типизированные фреймы и enum:
+* `ProjectKind`: `App`, `Library`, `Plugin`.
+* `DependencyScope`: `COMPILE`, `SHADE`, `COMPILE_ONLY`, `RUNTIME_ONLY`, `TEST`, `PLUGIN`.
+* `Dependency`: `path`, `url`, `ref`, `subpath`, `scope`, `transitive`, `optional`, `version`.
+* `Plugin`: `path`, `url`, `ref`, `version`, `enabled`.
+* `Repository`: `url`, `name`, `trusted`.
+* `NativeLib`: `path`, `os`, `arch`.
+
+### Выполнение Kinet-кода внутри `props.kn` (`PropsExecutor`)
+* Статические `props.kn` (только литералы, массивы, `TargetMode.*`, `new Dependency { ... }`) разбираются мгновенно из AST без запуска ВМ.
+* Если внутри `props { ... }` используется динамический код Kinet (`if`/`else`, циклы, `when`, вспомогательные поля/методы, интерполяция `"$[...]"` или `Platform.os`/`Platform.env`), `kinet::vm::executeProps` компилирует и исполняет блок `props` в реальной ВМ (поддерживаются оба стиля: `prop x { return ...; }` / `prop x => expr;` и `link -arg`), а вычисленные значения применяются к `ProjectProps` (включая `entry`, `optLevel`, `targetMode`, `depends` и др.).
+* В файле, содержащем объявление `props`, **запрещено** объявлять другие классы, фреймы, контракты и типы (ошибка компиляции). Вспомогательную логику пишите как поля и методы прямо внутри `props { ... }`.
 
 ### Пример кода
 ```kinet
@@ -349,6 +425,9 @@ class Rect {
 * **`enum`** — объектные перечисления с полями, методами, несколькими конструкторами и унификаторами `^"id"`. Автоматически имеют `lock`-поля `ordinal: int` и `name: string`.
 * **`frame`** — value-структура (аналог `struct` в C++). Не управляется GC (`safe` запрещён), поля по умолчанию `public`, допускает только `contract` (`parent` и `extend` запрещены).
 * **Условия и циклы:** `if / else-if / else / after`, `for x in collection`, `for-reverse x in collection`, диапазоны `1..10` (включительно) и `0..<10` (полуоткрытый) с `step`, C-цикл `for i: int = 0, i < 10, i++`, `while cond do { ... }`, `do { ... } while cond;`.
+* **Краткий синтаксис без лишних фигурных скобок (`=>`):**
+  * Для одиночной инструкции в `if` / `else-if` / `else`, `for` / `for-reverse` и `while cond do` можно писать `=> stmt;` (в `while` ключевое слово `do` перед `=>` обязательно).
+  * Для методов без аргументов с единственным возвращаемым выражением доступна запись `name (RetType) => expr;` (для `when` в теле метода рекомендуется сохранять блочную форму `{ return when ...; }`).
 * **Ветки `else` и `after` у циклов:** `else` выполняется, если цикл не сделал ни одной итерации (запрещён для `do-while`); `after` выполняется всегда (включая выход по `return` или `break`).
 * **Циклы как выражения:** `ran: bool = for i in 1..3 { }` (`true`, если $\ge 1$ итерация), `cnt: int = for i in 1..4 { }` (число итераций).
 * **Именованные выходы `loop^N`:** `loop^0.break;` / `loop^0.proceed;` обращаются к циклу по индексу вложенности от внешнего (`0`) к внутреннему.
@@ -389,7 +468,13 @@ class FlowDemo {
 
 ### Ограничения и нюансы
 * `new Color` для `enum` запрещён — варианты создаются один раз в `$module_init`.
-* `TypeChecker` выполняет статическую проверку на **очевидные бесконечные циклы** (если условие не зависит от вызовов, переменные условия не меняются в теле/шаге и нет `break`/`return` — ошибка компиляции).
+* **Полный статический анализатор бесконечных циклов (`checkInfiniteLoops`):**
+  * Отклоняет циклы с константно-истинным условием (`while true`, `do ... while true`, `for ; true;`) без достижимого выхода (`break`, `loop^k.break`, `loop^k.proceed` на внешний цикл, `return` или `.throw`), даже если в теле есть вызовы методов.
+  * Учитывает недостижимый код после безусловного `proceed`/`break`/`return`/`.throw`, фильтрует фиктивные мутации (`x = x`, `x += 0`, `x *= 1`), отслеживает монотонную дивергенцию (`for i: int = 0, i < 10, i--`), пропуск терминального значения при `!=` и `step 0` в `for .. in`.
+  * Для локальных незахваченных переменных проверяет инвариантность даже при наличии сторонних вызовов (если переменная не передаётся в вызов).
+  * Для намеренных бесконечных циклов (серверные циклы, event-loop) используйте метку `*allow-infinite` на цикле или методе.
+* Для разрешения неоднозначности между полем и одноимённым методом используйте `fun obj.member`.
+* Методы поддерживают собственные дженерики уровня метода (`sum<T> { ... }`).
 
 ---
 
@@ -777,13 +862,14 @@ class LambdaDemo {
     mapVal (int) { -arg v: int; -arg fn: IntMapper; return fn.apply <- v; }
 
     main {
-        Console.log <- mapVal <- 7, ([x] => x * 3);
+        Console.log <- mapVal <- 7, [x] => x * 3;
     }
 }
 ```
 
 ### Ограничения и нюансы
 * `lambda-contract` не может объявлять поля (ошибка компиляции).
+* Одноаргументные и expression-лямбды можно передавать напрямую как `[x] => expr` без внешних круглых скобок `(...)`.
 * Многометодная лямбда обязана явно именовать каждый метод: `(check: [x] => x > 0, run: [x] => { return x + 1; })`.
 * Захват изменяемых локальных переменных в лямбды работает напрямую без ручных обёрток: если локальная переменная модифицируется или разделяется между несколькими лямбдами и внешним скоупом, компилятор автоматически оборачивает её в общую мутабельную ячейку.
 
@@ -936,6 +1022,9 @@ u2: UserDTO = copy u1 { role = "viewer", active = false };
 ### Ограничения и нюансы
 * Если при `+` или `-` двух фреймов одноимённые поля имеют конфликтующие типы (`int` vs `string`) — **ошибка компиляции**.
 * Статические (`class-manage`) поля нельзя задавать в блоке `{ ... }`.
+* **Правила для `lock`-полей в `class` и `frame`:**
+  * Если тип объявляет **явный конструктор**, изменять `lock`-поля внутри блока `{ ... }` (как в `new T { ... }`, так и в `copy x { ... }`) **запрещено** — значения передаются только через аргументы конструктора.
+  * Если не-`*native`, не-`*mark` тип **не объявляет** явный конструктор, все нестатические `lock`-поля без значения по умолчанию **обязаны** быть инициализированы в `new T { ... }`.
 
 ---
 
@@ -1184,14 +1273,30 @@ class ArenaDemo {
 
 ---
 
-## Глава 29. Упакованные фреймы (`*packed`, `bit[N]`, `sbit[N]`)
+## Глава 29. Битовые типы (`bit[N]`, `sbit[N]`), `*packed` и `kinet.util.Bits`
 
 ### Описание
-Метка `*packed` (нативный `PackedProcessor`) отключает выравнивание и упаковывает целочисленные и битовые поля фрейма линейно бит-за-битом.
-* `bit[1]` — булевый флаг (`bool`).
+Типы `bit[N]` и `sbit[N]` работают как полноценные числа фиксированной ширины **и внутри `*packed frame`, и самостоятельно** (локальные переменные, параметры, поля обычных классов/фреймов):
+* `bit[1]` — 1-битный флаг (совместим с `bool` и `0`/`1`).
 * `bit[N]` ($1 \le N \le 64$) — беззнаковое $N$-битное целое ($0 \dots 2^N - 1$).
 * `sbit[N]` ($1 \le N \le 64$) — знаковое $N$-битное целое ($-2^{N-1} \dots 2^{N-1} - 1$).
 * Допускаются константные выражения ширины (`bit[8 << 1]`).
+* **Физическое хранение:** внутри `*packed frame` поля пакуются бит-за-битом без выравнивания (`sizeOf` = $\lceil \sum N_i / 8 \rceil$). В обычных классах/фреймах поле занимает 1 слот (8 байт), но при записи и арифметике значение всегда маскируется (и знаково расширяется для `sbit[N]`).
+* **Проверка диапазона и переполнение:**
+  * Константные литералы вне диапазона дают **ошибку компиляции** (например, `b: bit[1] = 2;` или `x[0] = 2;`).
+  * В рантайме (выражения/арифметика) действует **wrap-around** по ширине `N` (с сохранением ширины для одинаковых типов: `bit[4] + bit[4] -> bit[4]`, `sbit[4] + sbit[4] -> sbit[4]`; при смешивании с `int` результат расширяется до `int`).
+* **Доступ по индексу и `.len` (LSB-first):**
+  * `x.len` возвращает ширину `N`.
+  * `x[i]` читает `i`-й бит (`i = 0` — младший) и возвращает `bit[1]` без аллокации массива.
+  * `x[i] = v` устанавливает `i`-й бит (строго `0`, `1` или `bool`). Выход индекса за `[0, N - 1]` даёт ошибку компиляции для константных индексов и runtime-исключение для динамических.
+
+### Учебный и утилитный хелпер `kinet.util.Bits`
+Модуль [Bits.kn](stdlib/kinet/util/Bits.kn) предоставляет готовые инструменты для битовых операций и обучения АЛОВТ:
+* Битовые операции: `mask`, `getBit`, `testBit`, `setBit`, `clearBit`, `toggleBit`, `xor`, `notBits`, `popCount`, `leadingZeros`, `trailingZeros`, `rotl`, `rotr`.
+* Преобразование в массив битов: `minBitWidth`, `toBits` (LSB-first, минимальная длина), `toBitsWidth`, `fromBits`.
+* Системы счисления (2..36): `toBin`, `toBinGrouped`, `toBase`, `fromBase`, `explainToBase`, `explainFromBase`.
+* Знаковые представления: `signMagnitude` (прямой код), `onesComplement` (обратный код), `twosComplement` (дополнительный код), `explainSigned`.
+* Булева алгебра: `truthTable`, `buildSdnf` (СДНФ), `buildSknf` (СКНФ), `karnaughMap` (карты Карно 2–4 переменных).
 
 ### Пример кода
 ```kinet
@@ -1332,10 +1437,17 @@ class ApiServer {
   `./build/release/kn_tests` или `ctest --preset release`
 
 ### 2. Команды CLI `kn`
-* `kn run <files...> [flags]` (или сокращённо `kn <file.kn|file.kbc>`) — скомпилировать и выполнить программу.
+* `kn run <files...> [flags] [-- args...]` (или сокращённо `kn <file.kn|file.kbc|app.kar>`) — скомпилировать и выполнить программу.
 * `kn build <files...> [flags]` — собрать `.kbc` байткод, `.ll` (LLVM IR) или автономный нативный ELF-бинарник.
 * `kn check <files...> [--no-color]` — выполнить только лексический, синтаксический и семантический анализ.
-* `kn bind <header.hpp> [--lib lib.so] [--out-dir dir]` — сгенерировать C++ FFI-мост и `scoped`-обёртку на Kinet.
+* `kn init [dir] [--force|-f]` — создать шаблон нового проекта (`props.kn`, `src/main.kn`, `AGENTS.md`, `.gitignore`).
+* `kn clean [dir] [--all|-a]` — удалить артефакты сборки (`build/`, `.kinet/cache/`, а с `--all` весь `.kinet/`).
+* `kn install [dir|props.kn] [--update|-u] [--quiet|-q]` — загрузить и закэшировать удалённые зависимости из `props.kn` (включая транзитивные).
+* `kn doc [query]` — вывести список модулей стандартной библиотеки или найти документацию по имени/запросу.
+* `kn bind <header.hpp> [--out-dir dir] [--name lib] [--ns ns] [--std c++20] [--no-build]` — сгенерировать C++ FFI-мост и `scoped`-обёртку на Kinet.
+* `kn targets` / `kn target list | add <target> [--sysroot P] [--force|-f] | remove <target>` — просмотр и управление кросс-платформенными рантаймами.
+* `kn version` / `--version` / `-v` — показать версию CLI, доступные бэкенды и путь к `stdlib`.
+* `kn help` / `--help` / `-h` — показать краткую справку по командам и флагам.
 * `kn --explain <E-code>` — показать справку по коду ошибки.
 
 ### 3. Флаги режимов исполнения и отладки
@@ -1344,12 +1456,15 @@ class ApiServer {
 * `--aot` — компиляция в автономный нативный ELF-бинарник (LLVM IR `.ll` через `clang++` + `libkinet-rt.a` для числовых модулей или встроенный `.kbc` + `libkinet-rt.a` для полных программ).
 * `--emit-llvm` — выгрузить сгенерированный LLVM IR в `.ll` файл (используется с `kn build`).
 * `-o <path>` / `--out <path>` — задать путь выходного файла при `kn build`.
+* `--target <spec>` / `--sysroot <path>` — задать целевую платформу и sysroot при сборке.
+* `--update` / `-u` — принудительно обновить закэшированные зависимости.
 * `--entry Class::method` — указать точку входа (если отличается от `main`).
 * `--disasm` — вывести дизассемблированный байткод.
-* `--debug` — включить пошаговая трассировку ВМ и расширенный тайминг.
+* `--debug` — включить пошаговую трассировку ВМ и расширенный тайминг.
 * `-q` / `--quiet` — скрыть табличку с этапами компиляции/выполнения (`LEX / PARSE / SEMA / IR / VM`).
 * `--diag=compact|normal|learn` — режим форматирования диагностик.
 * `--no-color` — отключить ANSI-цвета в выводе.
+* `--` — передать все последующие аргументы напрямую в пользовательскую программу (`programArgs`).
 
 ### 4. Выбор режима по умолчанию в `props.kn`
 ```kinet
@@ -1363,7 +1478,7 @@ props ProjectProps {
 
 ---
 
-## Глава 34. Архивы `.kar`, `kinet-std.kar` и менеджер зависимостей
+## Глава 35. Архивы `.kar`, `kinet-std.kar` и менеджер зависимостей
 
 ### Описание
 Формат **`.kar` (Kinet Archive, магия `KAR1`)** объединяет исходники, скомпилированный байткод, ресурсы и нативные библиотеки в один переносимый файл:
@@ -1382,6 +1497,10 @@ props ProjectProps {
 3. **Доверенные GitHub-репозитории** (`ProGiple/*` + кэшируемый список из `KINET_TRUSTED_URL`, по умолчанию `https://raw.githubusercontent.com/ProGiple/kinet-registry/main/trusted.txt`): подтягиваются автоматически с кэшированием в `~/.kinet/repo/` без явного указания `prop repositories`.
 4. **Недоверенные репозитории**: загрузка с GitHub/Git запрещена, пока URL/организация явно не добавлены в `prop repositories` в `props.kn`.
 
+### Безопасность архивов `.kar` и загрузки зависимостей
+* `KarArchive` проверяет пути записей на Zip-Slip (`isSafeEntryPath`), валидирует размеры/счётчики перед выделением памяти и контролирует целостность чтения.
+* `PackageFetcher` запускает внешние процессы напрямую без оболочки (`fork`/`execvp` на POSIX, `CreateProcessA` на Windows), валидирует относительные пути и git-ссылки, а загрузку списка доверенных репозиториев `KINET_TRUSTED_URL` ограничивает протоколом `https://` с уникальным временным файлом на процесс.
+
 ### Команды упаковки и запуска
 * `kn pack [dir|props.kn] [-o out.kar] [--install]` — собрать `.kar` (с `--install` установить в `~/.kinet/repo/`).
 * `kn pack --stdlib [-o path]` — собрать иммутабельный `kinet-std.kar`.
@@ -1389,7 +1508,7 @@ props ProjectProps {
 
 ---
 
-## Глава 35. Событийная система (`kinet.util.Events`)
+## Глава 36. Событийная система (`kinet.util.Events`)
 
 ### Описание
 Модуль `kinet.util` (`Events.kn`) предоставляет потокобезопасную событийную шину `EventBus` и глобальный ленивый фасад `EventManager` с маршрутизацией за $O(1)$ по ключу класса события (`HashMap<string, EventBucket>`):
@@ -1402,7 +1521,91 @@ props ProjectProps {
 
 ---
 
-## Глава 36. История изменений (Changelog)
+## Глава 37. Кроссплатформенная разработка (`Platform`, `*target`, Linux/macOS/Windows/Android/iOS)
+
+### Описание
+Архитектура Kinet спроектирована так, чтобы один и тот же код без костылей собирался и исполнялся на **Linux**, **macOS**, **Windows**, **Android** и **iOS**:
+
+1. **Единый PAL (`kinet/core/Target.hpp`, `kinet/core/Platform.hpp`):**
+   * `TargetSpec` инкапсулирует целевую ОС (`Linux`, `MacOS`, `Windows`, `Android`, `IOS`), архитектуру (`X86_64`, `Arm64`, `X86`, `Arm32`, `Wasm32`), ABI/окружение, LLVM triple, LLVM datalayout, расширения библиотек (`.so`/`.dylib`/`.dll`), разделители путей и строк.
+   * `kinet::core::platform` предоставляет единые обёртки над динамической загрузкой библиотек (`openLibrary`/`findSymbol`/`closeLibrary`), исполняемой памятью JIT (`allocExecMem`/`freeExecMem` с `MAP_JIT` и `pthread_jit_write_protect_np` на macOS, `VirtualAlloc` на Windows и безопасным отключением на iOS), путями и переменными окружения.
+   * В `CMakeLists.txt` опции `-DKINET_BUILD_CLI=OFF -DKINET_BUILD_TESTS=OFF` позволяют кросс-компилировать `libkinet-rt` + `libkinet-vm` как чистую библиотеку для Android NDK и iOS Xcode.
+
+2. **Стандартный API `kinet.core.Platform`:**
+   * Перечисления `TargetOS` (`LINUX`, `MACOS`, `WINDOWS`, `ANDROID`, `IOS`) и `TargetArch` (`X86_64`, `ARM64`, `X86`, `ARM32`, `WASM32`).
+   * Класс `Platform` с `class-manage` свойствами: `os`, `arch`, `osName`, `archName`, `triple`, `pointerSize`, `pathSeparator`, `lineSeparator`, `isLinux`, `isMacOS`, `isWindows`, `isAndroid`, `isIOS`, `isDesktop`, `isMobile`, `isPosix`, `isApple`, `env <- "NAME"`.
+
+3. **Условная компиляция `*target`:**
+   * Метка `*target <- TargetOS.LINUX, TargetOS.MACOS` на `class`, `frame`, `contract`, `enum`, поле или методе исключает объявление на этапе семантического анализа для неподходящих ОС. Одноимённые реализации под разные платформы могут свободно сосуществовать в одном неймспейсе без конфликта имён.
+
+4. **Конфигурация и кросс-компиляция AOT:**
+   * В `props.kn`: `prop target { return "android-arm64"; }`, `prop targets { return ["linux-x64", "windows-x64", "android-arm64", "ios-arm64"]; }`, `prop sysroot { return "/opt/android-ndk/..."; }`.
+   * В CLI: `kn targets` выводит все встроенные таргеты; `kn build --aot --target <spec> [--sysroot <path>]` передаёт `--target=<triple>`, `--sysroot`, платформенные флаги линковщика и генерирует LLVM IR с нужными `target datalayout` и `target triple`.
+
+### Пример кода
+```kinet
+*no-gc
+*target <- TargetOS.LINUX, TargetOS.MACOS
+class NativeAudio {
+    play { Console.log <- "POSIX audio"; }
+}
+
+*no-gc
+*target <- TargetOS.WINDOWS
+class NativeAudio {
+    play { Console.log <- "WASAPI audio"; }
+}
+
+*no-gc
+*target <- TargetOS.ANDROID, TargetOS.IOS
+class NativeAudio {
+    play { Console.log <- "Mobile audio"; }
+}
+
+*no-gc
+class App {
+    main {
+        Console.log <- "$[Platform.osName]-$[Platform.archName] ($[Platform.triple])";
+        scoped audio: NativeAudio = new;
+        audio.play;
+    }
+}
+```
+
+---
+
+## Глава 38. Обзор модулей стандартной библиотеки (`stdlib`)
+
+### Описание
+Помимо модулей, подробно рассмотренных в отдельных главах (`Platform`, `Http`, `Events`, `Concurrency`, `Reflect`, `Marks`/`Processors`), стандартная библиотека включает следующие пакеты:
+
+* **`kinet.core.StringUtil`** — статические утилиты для строк (`isNullOrEmpty`, `isNullOrBlank`, `defaultIfEmpty`, `defaultIfBlank`, `reverse`, `padLeft`, `padRight`, `center`, `truncate`, `capitalize`, `uncapitalize`, `camelToSnake`, `snakeToCamel`, `countOccurrences`, `removePrefix`, `removeSuffix`, `join`, `substringBetween`, `isDigits`, `isAlpha`, `isAlphaNumeric`, `parseInt`, `parseLong`).
+* **`kinet.crypto`** — кодирование `Base64` (`encode`, `decode`, `encodeUrl`, `decodeUrl`) и криптография `Crypto` (`sha1`, `sha1Base64`, `sha256`, `sha512`, `hmacSha256`, `pbkdf2Sha256`, `bcryptHash`, `bcryptVerify`, `randomHex`, `constantTimeEquals`).
+* **`kinet.io.File`** — файловый ввод-вывод с `scoped`-ресурсами: `File`, `FileReader`, `FileWriter`, `PrintWriter`, `Scanner`, `IOException`.
+* **`kinet.net.Socket`** — фазовый TCP-сокет `scoped class TcpSocket` (`connect`, `isOpen`, `send`, `recv`, `close` с фазами `Open` / `Closed`) и `SocketException`.
+* **`kinet.db.Sql`** — унифицированный драйвер СУБД для **SQLite** (включая WAL), **MySQL** и **PostgreSQL**: `Database` (`openSqlite`, `openSqliteWal`, `openMysql`, `openPostgres`, `open`), `DbConfig`, фазовые `Connection`, `PreparedStatement`, `ResultSet`, `Transaction` (включая `savepoint`, `rollbackTo`, `releaseSavepoint`), `IsolationLevel`, `TxCallback`, `Transactions.inTransaction` и `SqlException`.
+* **`kinet.util.Collections`** — контракты `Collection<T>`, `List<T>`, `Set<T>`, `Queue<T>`, `Map<K, V>`, утилиты `Arrays`, `scoped`-реализации `ArrayList<T>`, `ArrayDeque<T>`, `HashSet<T>`, `HashMap<K, V>`, `Stack<T>`, итераторы `ListIterator`, `DequeIterator`, `SetIterator`, а также потокобезопасные `ConcurrentList<T>`, `ConcurrentSet<T>`, `ConcurrentMap<K, V>`, `ConcurrentQueue<T>`.
+* **`kinet.util.Stream`** — конвейерная обработка данных: `Stream<T>`, `ParallelStream<T>`, `LiveStream<T>`, `ParallelLiveStream<T>` и фабрика `Streams` (`of`, `liveOf`, `range`). Поддерживаются промежуточные (`map`, `filter`, `peek`, `limit`, `skip`, `distinct`, `mapTo<R>`) и терминальные (`toList`, `toSet`, `count`, `forEach`, `reduce`, `anyMatch`, `allMatch`, `noneMatch`, `findFirst`) операции.
+* **`kinet.util.Json`** — zero-dependency парсер и валидатор JSON (`JsonType`, `Json`: `escape`, `isValid`, `getString`, `getInt`, `getBool`) с защитой от глубокой рекурсии (`MAX_DEPTH = 128`) и строгой проверкой управляющих символов, ведущих нулей и разделителей.
+* **`kinet.util.Color`** — побитовая арифметика цвета `ColorMath` (`pack`, `packRgba`, `red`, `green`, `blue`, `alpha`, `fromHex`, `fromHsv` с нормализацией оттенка `% 360.0`, `mixAverage`, `lerp`, `brighten`, `darken`, `grayscale`, `invert`, безопасные `shiftLeft`/`shiftRight`, `luminance`, `isDark`, `toHex`, `toRgbaHex`, `toRgbText`, `toBin24`) и value-тип `*no-gc public frame Color` с `lock`-полями `r`, `g`, `b`, `a`.
+* **`kinet.util.Math`** — константы (`PI`, `E`, `TAU`, `LN2`, `LN10`, `SQRT2`, `DEG_TO_RAD`, `RAD_TO_DEG`) и перегруженные функции (`abs`, `min`, `max`, `clamp`, `sign`, `toRadians`, `toDegrees`, `lerp`, `isEven`, `isOdd`, `gcd`, `lcm`, `factorial`, `sqrt` и др.).
+* **`kinet.util.Time`** — работа со временем: `Time`, `Duration`, `Instant`, `Stopwatch`.
+
+---
+
+## Глава 39. История изменений (Changelog)
+
+### v1.6.0
+* **Исполняемые `props.kn` (`PropsExecutor`):** добавлено выполнение настоящего Kinet-кода внутри `props { ... }` в реальной ВМ (условия, циклы, вспомогательные поля/методы, `Platform.os`/`Platform.env`, интерполяция строк); добавлен `enum ProjectKind` в `stdlib/kinet/core/Props.kn`.
+* **Краткий синтаксис (`=>`, `..`, голые лямбды):** добавлен одиночный `..` как завершитель потокового вызова `<-` (без оборачивания в `(...)`), однострочные тела `=> stmt;` для `if`/`for`/`while ... do`, выражения-методы `name (Ret) => expr;` и лямбды `[x] => expr` без внешних скобок.
+* **Строгие правила `lock`-полей:** запрещена перезапись `lock`-полей в `{ ... }` при наличии явного конструктора (`new` и `copy`); при отсутствии конструктора нестатические `lock`-поля без инициализатора обязательны в `new T { ... }`.
+* **Укрепление безопасности и stdlib:** `Color` переведён в `*no-gc public frame Color`; добавлены проверки глубины и формата в `Json`, нормализация `% 360.0` в `ColorMath.fromHsv`, защита от Zip-Slip в `KarArchive`, отказ от `std::system()` в `PackageFetcher`, валидация `Content-Length`/`Transfer-Encoding` в `HttpEngine`, очистка буфера в `CryptoEngine.randomHex` и проверки границ параметров в SQL-драйверах.
+* **IR-исправление:** `includeCoreEnums_ = true` в `Compiler.cpp` — базовые перечисления (`TargetOS`, `TargetArch`, `DependencyScope`) всегда доступны при генерации IR.
+* **Документация:** добавлены правила `=>`, `..`, `lock`-полей, недостающие команды `kn`, дескрипторы `props.kn` (`stdlib/kinet/core/Props.kn`) и полный обзор модулей `stdlib`.
+* **Кроссплатформенная архитектура (Linux, macOS, Windows, Android, iOS):** добавлены `TargetSpec` и единый PAL (`Target.hpp`, `Platform.hpp`), стандартный модуль `stdlib/kinet/core/Platform.kn` (`TargetOS`, `TargetArch`, `Platform`), условная компиляция `*target`, свойства `target`/`targets`/`sysroot` в `props.kn`, команда `kn targets` и флаги `--target`/`--sysroot` в `kn build`/`kn run`, а также `target datalayout`/`target triple` в `LlvmAotEmitter`.
+* **Diamond `<>` и Target-Typed `new`:** добавлен вывод дженерик-аргументов через `new ArrayList<>` (включая вывод по контрактам-подтипам `List<T>`, `Map<K, V>`) и сокращённый `new <- args` / `new { ... }` при известном целевом типе.
+* **Полный анализатор бесконечных циклов:** добавлены проверка `while true` даже при наличии вызовов, анализ недостижимого кода после `proceed`/`break`/`return`/`.throw`, фильтрация фиктивных мутаций (`x = x`, `x += 0`, `x *= 1`), обнаружение монотонной дивергенции и `step 0`, инвариантность незахваченных локалов и метка `*allow-infinite`.
+* **Документация:** актуализирована спецификация (`..` каскады, `<>`, target-typed `new`, flow-sensitive null narrowing, кроссплатформенная разработка, исправлена нумерация глав).
 
 ### v1.5.0
 * **Событийная система (`stdlib/kinet/util/Events.kn`):** добавлены `Event`, `CancellableEvent`, `EventPriority`, `EventHandler`, `EventListener`, `EventSubscription`, `EventBus` ($O(1)$ диспетчеризация по классу события через `HashMap<string, EventBucket>`) и ленивый `EventManager` (`0 leaks` при `clear`).

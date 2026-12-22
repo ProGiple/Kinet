@@ -1,0 +1,172 @@
+namespace kinet.util;
+
+/// Helper class for random number generation and probability checks.
+/// Static `class-manage` methods use the VM's thread-local `mt19937_64` generator via `Math.random`.
+/// For reproducible sequences, construct `Random` with a seed (or `SeededRandom`) using SplitMix64.
+*no-gc
+public class Random {
+    field state: long = 0L;
+
+    constructor {
+        -arg seed: long = Time.nowNanos;
+
+        state = seed;
+    }
+
+    public setSeed {
+        -arg seed: long;
+
+        state = seed;
+    }
+
+    public getSeed (long) => state;
+
+    class-manage logicalShiftRight (long) {
+        -arg x: long;
+        -arg bits: int;
+
+        if bits <= 0 => return x;
+        if bits >= 64 => return 0L;
+        mask: long = 9223372036854775807L >> ((bits - 1) as long);
+        return (x >> (bits as long)) & mask;
+    }
+
+    // === Static thread-local RNG helpers (backed by Math.random) ===
+
+    /// Returns a double in `[0.0, 1.0)`.
+    public class-manage nextDouble (double) => Math.random;
+
+    /// Returns a double in `[min, max)`. Returns `min` if `max <= min`.
+    public class-manage nextDouble (double) {
+        -arg min: double;
+        -arg max: double;
+
+        if max <= min => return min;
+        return min + Math.random * (max - min);
+    }
+
+    /// Returns an int in `[0, bound)`. Returns `0` if `bound <= 0`.
+    public class-manage nextInt (int) {
+        -arg bound: int;
+
+        if bound <= 0 => return 0;
+        v: int = (Math.random * (bound as double)) as int;
+        if v >= bound => return bound - 1;
+        if v < 0 => return 0;
+        return v;
+    }
+
+    /// Returns an int in `[min, max)`. Returns `min` if `max <= min`.
+    public class-manage nextInt (int) {
+        -arg min: int;
+        -arg max: int;
+
+        if max <= min => return min;
+        span: long = (max as long) - (min as long);
+        offset: long = (Math.random * (span as double)) as long;
+        if offset >= span => offset = span - 1L;
+        if offset < 0L => offset = 0L;
+        return ((min as long) + offset) as int;
+    }
+
+    /// Returns a long in `[0, bound)`. Returns `0L` if `bound <= 0L`.
+    public class-manage nextLong (long) {
+        -arg bound: long;
+
+        if bound <= 0L => return 0L;
+        v: long = (Math.random * (bound as double)) as long;
+        if v >= bound => return bound - 1L;
+        if v < 0L => return 0L;
+        return v;
+    }
+
+    /// Returns a long in `[min, max)`. Returns `min` if `max <= min`.
+    public class-manage nextLong (long) {
+        -arg min: long;
+        -arg max: long;
+
+        if max <= min => return min;
+        span: long = max - min;
+        offset: long = (Math.random * (span as double)) as long;
+        if offset >= span => offset = span - 1L;
+        if offset < 0L => offset = 0L;
+        return min + offset;
+    }
+
+    /// Returns a uniformly distributed boolean.
+    public class-manage nextBool (bool) => Math.random < 0.5;
+
+    /// Returns `true` with the given probability in `[0.0, 1.0]`.
+    public class-manage chance (bool) {
+        -arg probability: double;
+
+        if probability <= 0.0 => return false;
+        if probability >= 1.0 => return true;
+        return Math.random < probability;
+    }
+
+    /// Returns a standard normally distributed double (mean 0.0, stdDev 1.0) via Box-Muller transform.
+    public class-manage nextGaussian (double) {
+        u1: double = Math.random;
+        if u1 < 0.000000000001 => u1 = 0.000000000001;
+        u2: double = Math.random;
+        return (Math.sqrt <- (-2.0 * (Math.log <- u1))) * (Math.cos <- (Math.TAU * u2));
+    }
+
+    /// Returns a normally distributed double with the given `mean` and `stdDev`.
+    public class-manage nextGaussian (double) {
+        -arg mean: double;
+        -arg stdDev: double;
+
+        return mean + stdDev * nextGaussian;
+    }
+
+    class-manage bitXor (long) {
+        -arg a: long;
+        -arg b: long;
+
+        return (a | b) - (a & b);
+    }
+
+    // === Instance seeded PRNG (SplitMix64) ===
+
+    /// Advances the internal SplitMix64 state and returns a pseudo-random 64-bit value.
+    public nextBits (long) {
+        // Signed two's-complement equivalents of SplitMix64 constants.
+        state = state + (-7046029254386353131L);
+        z: long = state;
+        z = (bitXor <- z, (logicalShiftRight <- z, 30)) * (-4658895280553007687L);
+        z = (bitXor <- z, (logicalShiftRight <- z, 27)) * (-7723592293110705685L);
+        return bitXor <- z, (logicalShiftRight <- z, 31);
+    }
+
+    /// Returns a seeded double in `[0.0, 1.0)`.
+    public nextDoubleSeeded (double) {
+        // Take top 53 bits for uniform IEEE-754 mantissa precision.
+        bits: long = logicalShiftRight <- nextBits, 11;
+        return (bits as double) / 9007199254740992.0;
+    }
+
+    /// Returns a seeded int in `[0, bound)`. Returns `0` if `bound <= 0`.
+    public nextIntSeeded (int) {
+        -arg bound: int;
+
+        if bound <= 0 => return 0;
+        pos: long = nextBits & 9223372036854775807L;
+        return (pos % (bound as long)) as int;
+    }
+
+    /// Returns a seeded int in `[min, max)`. Returns `min` if `max <= min`.
+    public nextIntSeeded (int) {
+        -arg min: int;
+        -arg max: int;
+
+        if max <= min => return min;
+        span: long = (max as long) - (min as long);
+        pos: long = nextBits & 9223372036854775807L;
+        return ((min as long) + (pos % span)) as int;
+    }
+
+    /// Returns a seeded boolean.
+    public nextBoolSeeded (bool) => (nextBits & 1L) == 1L;
+}

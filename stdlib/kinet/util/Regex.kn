@@ -1,0 +1,66 @@
+namespace kinet.util;
+
+/// Result of a single regular expression search containing bounds, full match text, and capture groups.
+*no-gc
+public class RegexMatch {
+    public field matched: bool = false;
+    public field value: string = "";
+    public field start: int = -1;
+    public field end: int = -1;
+    public field groups: string[] = new string[0];
+
+    constructor {
+        -arg isMatched: bool = false;
+        -arg val: string = "";
+        -arg startIdx: int = -1;
+        -arg endIdx: int = -1;
+        -arg grps: string[] = new string[0];
+        matched = isMatched;
+        value = val;
+        start = startIdx;
+        end = endIdx;
+        groups = grps;
+    }
+
+    public group (string) {
+        -arg index: int;
+        if index < 0 || index >= groups.len => return "";
+        return groups[index];
+    }
+}
+
+/// Regular expression engine backed by C++ `std::regex` (ECMAScript grammar).
+/// All functions safely return `false` / empty results when given an invalid pattern.
+*no-gc
+public class Regex {
+    *native public class-manage isValid (bool) { -arg pattern: string; return false; }
+    *native public class-manage matches (bool) { -arg pattern: string; -arg text: string; return false; }
+    *native public class-manage contains (bool) { -arg pattern: string; -arg text: string; return false; }
+    *native class-manage rawFind (string[]) { -arg pattern: string; -arg text: string; return new string[0]; }
+    *native public class-manage findAll (string[]) { -arg pattern: string; -arg text: string; return new string[0]; }
+    *native public class-manage replace (string) { -arg pattern: string; -arg text: string; -arg replacement: string; return ""; }
+    *native public class-manage replaceFirst (string) { -arg pattern: string; -arg text: string; -arg replacement: string; return ""; }
+    *native public class-manage split (string[]) { -arg pattern: string; -arg text: string; return new string[0]; }
+
+    class-manage parseInt (int) {
+        -arg s: string;
+        acc: int = 0;
+        for i in 0 ..< s.len {
+            c: int = s.charCodeAt <- i;
+            if c < 48 || c > 57 => break;
+            acc = acc * 10 + (c - 48);
+        }
+        return acc;
+    }
+
+    public class-manage find (RegexMatch) {
+        -arg pattern: string;
+        -arg text: string;
+        raw: string[] = rawFind <- pattern, text;
+        if raw.len < 3 => return new RegexMatch <- false, "", -1, -1, new string[0];
+        gCount: int = raw.len - 2;
+        grps: string[] = new string[gCount];
+        for i in 0 ..< gCount => grps[i] = raw[i + 2];
+        return new RegexMatch <- true, grps[0], (parseInt <- raw[0]), (parseInt <- raw[1]), grps;
+    }
+}

@@ -1,0 +1,33 @@
+namespace kinet.net;
+
+/// Checked exception thrown on TCP socket connection or I/O errors.
+*no-gc
+public class SocketException {
+    parent this public CheckedException;
+
+    constructor {
+        -arg msg: string = "SocketException";
+        construct CheckedException <- msg;
+    }
+}
+
+/// Cross-platform non-blocking TCP client socket backed by the Kinet VM socket PAL (`epoll`/`poll`/`WSAPoll`).
+*native
+*no-gc
+public scoped class TcpSocket {
+    contract this public Closeable;
+    phase Open, Closed;
+
+    public class-manage connect (TcpSocket~) {
+        -arg host: string;
+        -arg port: int;
+        -arg timeoutMs: int = 5000;
+        return new TcpSocket;
+    }
+
+    public isOpen (bool) => false;
+    public phase Open send (int~) { -arg data: string; return 0; }
+    public phase Open recv (string~) { -arg maxBytes: int = 4096; return ""; }
+    public phase Open close => phase = Closed;
+    destructor {}
+}

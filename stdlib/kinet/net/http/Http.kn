@@ -15,9 +15,9 @@ public class HttpException {
 /// Per-request HTTP context passed to route handlers, exposing method, path, body, headers, query/path params, and response writers.
 *no-gc
 public scoped class HttpContext {
-    public method (string) { return ""; }
-    public path (string) { return ""; }
-    public body (string) { return ""; }
+    public method (string) => "";
+    public path (string) => "";
+    public body (string) => "";
 
     public header (string) {
         -arg name: string;
@@ -71,8 +71,8 @@ public lambda-contract HttpHandler {
 /// Scoped HTTP response returned by `HttpClient` requests containing status code, body, and headers.
 *no-gc
 public scoped class HttpResponse {
-    public status (int) { return 0; }
-    public body (string) { return ""; }
+    public status (int) => 0;
+    public body (string) => "";
 
     public header (string) {
         -arg name: string;
@@ -124,7 +124,7 @@ public scoped class HttpServer {
         -arg host: string = "127.0.0.1";
     }
 
-    public port (int) { return 0; }
+    public port (int) => 0;
 
     public get {
         -arg pattern: string;

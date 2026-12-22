@@ -66,6 +66,7 @@ public:
             writeVecU16(out, cls.baseClassIndices);
             writeVecU16(out, cls.vtable);
             writeU16(out, cls.zeroArgCtorFuncIdx);
+            writeVecU16(out, cls.ctorFuncIndices);
         }
 
         writeU32(out, static_cast<uint32_t>(mod.phaseSpecs.size()));
@@ -162,6 +163,8 @@ public:
             writeU8(out, rf.access);
             writeU8(out, rf.memoryColor);
             writeU8(out, static_cast<uint8_t>((rf.isLock ? 1u : 0u) | (rf.isEmbody ? 2u : 0u) | (rf.isClassManage ? 4u : 0u) | (rf.isChain ? 8u : 0u) | (rf.hasInitializer ? 16u : 0u)));
+            writeU16(out, rf.slotOffset);
+            writeU8(out, rf.slotWidth);
             writeMarks(rf.marks);
         }
 
@@ -175,6 +178,8 @@ public:
             writeStr(out, rm.unifier);
             writeVecU32(rm.paramIndices);
             writeU8(out, static_cast<uint8_t>((rm.isLock ? 1u : 0u) | (rm.isEmbody ? 2u : 0u) | (rm.isClassManage ? 4u : 0u) | (rm.isNoGc ? 8u : 0u) | (rm.isAsync ? 16u : 0u) | (rm.isLazy ? 32u : 0u) | (rm.isConstructor ? 64u : 0u) | (rm.isDestructor ? 128u : 0u)));
+            writeU16(out, rm.funcIdx);
+            writeU16(out, rm.vtableSlot);
             writeMarks(rm.marks);
         }
 
@@ -224,6 +229,12 @@ public:
             writeU8(out, ef.retType);
             writeU32(out, static_cast<uint32_t>(ef.paramTypes.size()));
             for (const uint8_t pt : ef.paramTypes) writeU8(out, pt);
+        }
+
+        writeU32(out, static_cast<uint32_t>(mod.vtableKeyToSlot.size()));
+        for (const auto& [vkey, vslot] : mod.vtableKeyToSlot) {
+            writeStr(out, vkey);
+            writeU16(out, vslot);
         }
 
         return out;
@@ -331,7 +342,8 @@ public:
                 !readVecU16(data, pos, cls.refFieldOffsets) ||
                 !readVecU16(data, pos, cls.baseClassIndices) ||
                 !readVecU16(data, pos, cls.vtable) ||
-                !readU16(data, pos, cls.zeroArgCtorFuncIdx)) {
+                !readU16(data, pos, cls.zeroArgCtorFuncIdx) ||
+                !readVecU16(data, pos, cls.ctorFuncIndices)) {
                 return fail("Truncated class offset/vtable arrays");
             }
         }
@@ -498,7 +510,8 @@ public:
                 if (!readStr(data, pos, rf.name) || !readU32(data, pos, rf.ownerTypeIdx) ||
                     !readU32(data, pos, rf.typeIdx) || !readStr(data, pos, rf.typeName) ||
                     !readU8(data, pos, rf.access) || !readU8(data, pos, rf.memoryColor) ||
-                    !readU8(data, pos, flags) || !readMarks(rf.marks)) {
+                    !readU8(data, pos, flags) || !readU16(data, pos, rf.slotOffset) ||
+                    !readU8(data, pos, rf.slotWidth) || !readMarks(rf.marks)) {
                     return fail("Truncated reflectField entry");
                 }
                 rf.isLock = (flags & 1u) != 0;
@@ -517,7 +530,8 @@ public:
                 if (!readStr(data, pos, rm.name) || !readU32(data, pos, rm.ownerTypeIdx) ||
                     !readU32(data, pos, rm.returnTypeIdx) || !readStr(data, pos, rm.returnTypeName) ||
                     !readU8(data, pos, rm.access) || !readStr(data, pos, rm.unifier) ||
-                    !readVecU32(rm.paramIndices) || !readU8(data, pos, flags) || !readMarks(rm.marks)) {
+                    !readVecU32(rm.paramIndices) || !readU8(data, pos, flags) ||
+                    !readU16(data, pos, rm.funcIdx) || !readU16(data, pos, rm.vtableSlot) || !readMarks(rm.marks)) {
                     return fail("Truncated reflectMethod entry");
                 }
                 rm.isLock = (flags & 1u) != 0;
@@ -608,6 +622,20 @@ public:
                     if (!readU8(data, pos, ef.paramTypes[p])) {
                         return fail("Truncated externFunc param");
                     }
+                }
+            }
+        }
+
+        if (pos < data.size()) {
+            uint32_t nVtKeys = 0;
+            if (readU32(data, pos, nVtKeys) && checkCount(nVtKeys, 6)) {
+                for (uint32_t i = 0; i < nVtKeys; ++i) {
+                    std::string vkey;
+                    uint16_t vslot = 0;
+                    if (!readStr(data, pos, vkey) || !readU16(data, pos, vslot)) {
+                        return fail("Truncated vtableKeyToSlot entry");
+                    }
+                    mod.vtableKeyToSlot.emplace(std::move(vkey), vslot);
                 }
             }
         }

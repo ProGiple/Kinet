@@ -1,5 +1,7 @@
 #pragma once
 
+#include "kinet/core/Platform.hpp"
+
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -7,10 +9,6 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
-
-#ifndef _WIN32
-#include <dlfcn.h>
-#endif
 
 namespace kinet::vm::db {
 
@@ -82,11 +80,11 @@ struct SqliteApi {
     static const SqliteApi& instance() {
         static SqliteApi api = []() {
             SqliteApi a;
-#ifdef _WIN32
-            a.loadError = "SQLite dynamic loading is not supported on this platform build";
-#else
             const char* candidates[] = {
-#ifdef __APPLE__
+#ifdef _WIN32
+                "sqlite3.dll",
+                "libsqlite3-0.dll",
+#elif defined(__APPLE__)
                 "libsqlite3.dylib",
 #else
                 "libsqlite3.so.0",
@@ -94,15 +92,15 @@ struct SqliteApi {
 #endif
             };
             for (const char* name : candidates) {
-                a.lib = dlopen(name, RTLD_LAZY | RTLD_LOCAL);
+                a.lib = core::platform::openLibrary(name);
                 if (a.lib) break;
             }
             if (!a.lib) {
-                a.loadError = "Failed to load libsqlite3 (install sqlite3 runtime library)";
+                a.loadError = "Failed to load sqlite3 runtime library";
                 return a;
             }
             auto loadSym = [&](auto& dst, const char* sym) -> bool {
-                dst = reinterpret_cast<std::decay_t<decltype(dst)>>(dlsym(a.lib, sym));
+                dst = reinterpret_cast<std::decay_t<decltype(dst)>>(core::platform::findSymbol(a.lib, sym));
                 if (!dst) {
                     a.loadError = std::string("Missing SQLite symbol: ") + sym;
                     return false;
@@ -135,10 +133,9 @@ struct SqliteApi {
                 !loadSym(a.columnBytes, "sqlite3_column_bytes")) {
                 return a;
             }
-            a.close = reinterpret_cast<FnClose>(dlsym(a.lib, "sqlite3_close_v2"));
+            a.close = reinterpret_cast<FnClose>(core::platform::findSymbol(a.lib, "sqlite3_close_v2"));
             if (!a.close) loadSym(a.close, "sqlite3_close");
             a.loaded = (a.close != nullptr);
-#endif
             return a;
         }();
         return api;
@@ -209,6 +206,11 @@ struct SqliteTxState {
             return false;
         }
         const auto& api = SqliteApi::instance();
+        if (!api.loaded || !api.exec) {
+            errOut = "SQLite API is not loaded";
+            finished = true;
+            return false;
+        }
         char* errMsg = nullptr;
         const int rc = api.exec(db->handle, "COMMIT", nullptr, nullptr, &errMsg);
         finished = true;
@@ -217,6 +219,7 @@ struct SqliteTxState {
             if (errMsg) api.freeFn(errMsg);
             return false;
         }
+        if (errMsg) api.freeFn(errMsg);
         return true;
     }
 
@@ -225,6 +228,7 @@ struct SqliteTxState {
         finished = true;
         if (!db || db->closed || !db->handle) return true;
         const auto& api = SqliteApi::instance();
+        if (!api.loaded || !api.exec) return false;
         char* errMsg = nullptr;
         const int rc = api.exec(db->handle, "ROLLBACK", nullptr, nullptr, &errMsg);
         if (rc != kSqliteOk) {
@@ -232,6 +236,7 @@ struct SqliteTxState {
             if (errMsg) api.freeFn(errMsg);
             return false;
         }
+        if (errMsg) api.freeFn(errMsg);
         return true;
     }
 

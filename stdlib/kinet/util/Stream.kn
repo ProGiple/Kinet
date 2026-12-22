@@ -1,0 +1,976 @@
+namespace kinet.util;
+
+import kinet.core.Action;
+import kinet.core.BinaryOperator;
+import kinet.core.Consumer;
+import kinet.core.Function;
+import kinet.core.MutexLock;
+import kinet.core.Predicate;
+import kinet.core.Tasks;
+import kinet.core.TaskScope;
+import kinet.core.UnaryOperator;
+
+/// Lazy sequential stream pipeline over elements of type `T`.
+/// Operations (`map`, `filter`, `peek`, `skip`, `limit`, `distinct`) are recorded and executed
+/// in a single fused pass when a terminal operation (`toList`, `toSet`, `count`, `forEach`, `reduce`,
+/// `anyMatch`, `allMatch`, `noneMatch`, `findFirst`) is invoked.
+*no-gc
+// === Sequential Stream ===
+
+public scoped class Stream<T> {
+    // Op kinds: 1=MAP, 2=FILTER, 3=PEEK, 4=LIMIT, 5=SKIP, 6=DISTINCT
+    scoped public field buf: T[] = new T[8];
+    public field len: int = 0;
+
+    scoped public field opKinds: int[] = new int[8];
+    scoped public field opMaps: UnaryOperator<T>[] = new UnaryOperator<T>[8];
+    scoped public field opPreds: Predicate<T>[] = new Predicate<T>[8];
+    scoped public field opPeeks: Consumer<T>[] = new Consumer<T>[8];
+    scoped public field opInts: int[] = new int[8];
+    public field opCount: int = 0;
+
+    constructor {}
+
+    constructor {
+        -arg items: T[];
+
+        -arg count: int;
+        n: int = count;
+        if n < 0 => n = 0;
+        if n > items.len => n = items.len;
+        cap: int = n;
+        if cap < 8 => cap = 8;
+        buf = new T[cap];
+        for i in 0 ..< n => buf[i] = items[i];
+        len = n;
+    }
+
+    ensureOpCap {
+        if opCount < opKinds.len => return;
+        newCap: int = opKinds.len * 2;
+        if newCap < 8 => newCap = 8;
+        nk: int[] = new int[newCap];
+        nm: UnaryOperator<T>[] = new UnaryOperator<T>[newCap];
+        np: Predicate<T>[] = new Predicate<T>[newCap];
+        nc: Consumer<T>[] = new Consumer<T>[newCap];
+        ni: int[] = new int[newCap];
+        for i in 0 ..< opCount {
+            nk[i] = opKinds[i];
+            nm[i] = opMaps[i];
+            np[i] = opPreds[i];
+            nc[i] = opPeeks[i];
+            ni[i] = opInts[i];
+        }
+        opKinds = nk;
+        opMaps = nm;
+        opPreds = np;
+        opPeeks = nc;
+        opInts = ni;
+    }
+
+    /// Appends a lazy `UnaryOperator<T>` transformation to the stream pipeline.
+    public map {
+        -arg fn: UnaryOperator<T>;
+
+        ensureOpCap;
+        opKinds[opCount] = 1;
+        opMaps[opCount] = fn;
+        opCount = opCount + 1;
+    }
+
+    /// Appends a lazy `Predicate<T>` filter to the stream pipeline.
+    public filter {
+        -arg pred: Predicate<T>;
+
+        ensureOpCap;
+        opKinds[opCount] = 2;
+        opPreds[opCount] = pred;
+        opCount = opCount + 1;
+    }
+
+    /// Appends a lazy side-effecting `Consumer<T>` observer to the stream pipeline.
+    public peek {
+        -arg consumer: Consumer<T>;
+
+        ensureOpCap;
+        opKinds[opCount] = 3;
+        opPeeks[opCount] = consumer;
+        opCount = opCount + 1;
+    }
+
+    /// Limits the stream to at most `maxSize` elements.
+    public limit {
+        -arg maxSize: int;
+
+        ensureOpCap;
+        opKinds[opCount] = 4;
+        opInts[opCount] = maxSize;
+        opCount = opCount + 1;
+    }
+
+    /// Skips the first `n` elements of the stream.
+    public skip {
+        -arg n: int;
+
+        ensureOpCap;
+        opKinds[opCount] = 5;
+        opInts[opCount] = n;
+        opCount = opCount + 1;
+    }
+
+    /// Keeps only distinct elements (preserving first-seen order).
+    public distinct {
+        ensureOpCap;
+        opKinds[opCount] = 6;
+        opCount = opCount + 1;
+    }
+
+    /// Materializes the lazy pipeline and maps each element into a new `Stream<R>`.
+    public mapTo<R> (Stream<R>) {
+        -arg fn: Function<T, R>;
+
+        scoped res: ArrayList<T> = toList;
+        n: int = res.size;
+        cap: int = n;
+        if cap < 8 => cap = 8;
+        out: R[] = new R[cap];
+        for i in 0 ..< n => out[i] = fn.apply <- res.get <- i;
+        return new Stream<R> <- out, n;
+    }
+
+    /// Evaluates the lazy pipeline and collects results into a new `ArrayList<T>`.
+    public toList (ArrayList<T>) {
+        scoped out: ArrayList<T> = new ArrayList<T>;
+        if len <= 0 => return out;
+
+        seenCount: int[] = new int[opCount + 1];
+        skippedCount: int[] = new int[opCount + 1];
+        distinctSets: HashSet<T>[] = new HashSet<T>[opCount + 1];
+        for k in 0 ..< opCount => if opKinds[k] == 6 => distinctSets[k] = new HashSet<T>;
+
+        for i in 0 ..< len {
+            cur: T = buf[i];
+            keep: bool = true;
+            for k in 0 ..< opCount {
+                kind: int = opKinds[k];
+                if kind == 1 => cur = opMaps[k].apply <- cur; else {
+                    if kind == 2 {
+                        if !(opPreds[k].test <- cur) {
+                            keep = false;
+                            break;
+                        }
+                    } else {
+                        if kind == 3 => opPeeks[k].accept <- cur; else {
+                            if kind == 5 {
+                                if skippedCount[k] < opInts[k] {
+                                    skippedCount[k] = skippedCount[k] + 1;
+                                    keep = false;
+                                    break;
+                                }
+                            } else {
+                                if kind == 4 {
+                                    if seenCount[k] >= opInts[k] {
+                                        keep = false;
+                                        break;
+                                    }
+                                    seenCount[k] = seenCount[k] + 1;
+                                } else {
+                                    if kind == 6 {
+                                        if !(distinctSets[k].add <- cur) {
+                                            keep = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if keep => out.add <- cur;
+        }
+        return out;
+    }
+
+    /// Evaluates the lazy pipeline and collects results into a new `HashSet<T>`.
+    public toSet (HashSet<T>) {
+        scoped list: ArrayList<T> = toList;
+        scoped set: HashSet<T> = new HashSet<T>;
+        for i in 0 ..< list.size => set.add <- list.get <- i;
+        return set;
+    }
+
+    /// Evaluates the lazy pipeline and returns the number of surviving elements.
+    public count (int) {
+        scoped list: ArrayList<T> = toList;
+        return list.size;
+    }
+
+    /// Evaluates the lazy pipeline and invokes `consumer` for each surviving element.
+    public forEach {
+        -arg consumer: Consumer<T>;
+
+        scoped list: ArrayList<T> = toList;
+        for i in 0 ..< list.size => consumer.accept <- list.get <- i;
+    }
+
+    /// Evaluates the lazy pipeline and folds surviving elements starting from `identity`.
+    public reduce (T) {
+        -arg identity: T;
+
+        -arg accumulator: BinaryOperator<T>;
+        scoped list: ArrayList<T> = toList;
+        acc: T = identity;
+        for i in 0 ..< list.size => acc = accumulator.apply <- acc, (list.get <- i);
+        return acc;
+    }
+
+    /// Returns `true` if at least one surviving element satisfies `pred`.
+    public anyMatch (bool) {
+        -arg pred: Predicate<T>;
+
+        scoped list: ArrayList<T> = toList;
+        for i in 0 ..< list.size => if pred.test <- list.get <- i => return true;
+        return false;
+    }
+
+    /// Returns `true` if every surviving element satisfies `pred`.
+    public allMatch (bool) {
+        -arg pred: Predicate<T>;
+
+        scoped list: ArrayList<T> = toList;
+        for i in 0 ..< list.size => if !(pred.test <- list.get <- i) => return false;
+        return true;
+    }
+
+    /// Returns `true` if no surviving element satisfies `pred`.
+    public noneMatch (bool) {
+        -arg pred: Predicate<T>;
+
+        return !(anyMatch <- pred);
+    }
+
+    /// Returns `(found, value)` for the first surviving element, or `(false, defaultValue)` if empty.
+    public findFirst (bool, T) {
+        -arg defaultValue: T;
+
+        scoped list: ArrayList<T> = toList;
+        if list.size == 0 => return (false, defaultValue);
+        return (true, list.get <- 0);
+    }
+
+    destructor {}
+}
+
+/// Lazy parallel stream pipeline over elements of type `T`.
+/// Executes element transformations across concurrent worker tasks using `Tasks.scope`.
+*no-gc
+// === Parallel Stream ===
+
+public scoped class ParallelStream<T> {
+    scoped field buf: T[] = new T[8];
+    field len: int = 0;
+    field workers: int = 4;
+
+    scoped field opKinds: int[] = new int[8];
+    scoped field opMaps: UnaryOperator<T>[] = new UnaryOperator<T>[8];
+    scoped field opPreds: Predicate<T>[] = new Predicate<T>[8];
+    scoped field opPeeks: Consumer<T>[] = new Consumer<T>[8];
+    scoped field opInts: int[] = new int[8];
+    field opCount: int = 0;
+
+    scoped field keepFlags: bool[] = new bool[0];
+
+    constructor {
+        -arg items: T[];
+
+        -arg count: int;
+        -arg workerCount: int = 4;
+
+        n: int = count;
+        if n < 0 => n = 0;
+        if n > items.len => n = items.len;
+        cap: int = n;
+        if cap < 8 => cap = 8;
+        buf = new T[cap];
+        for i in 0 ..< n => buf[i] = items[i];
+        len = n;
+        if workerCount > 0 => workers = workerCount;
+    }
+
+    ensureOpCap {
+        if opCount < opKinds.len => return;
+        newCap: int = opKinds.len * 2;
+        if newCap < 8 => newCap = 8;
+        nk: int[] = new int[newCap];
+        nm: UnaryOperator<T>[] = new UnaryOperator<T>[newCap];
+        np: Predicate<T>[] = new Predicate<T>[newCap];
+        nc: Consumer<T>[] = new Consumer<T>[newCap];
+        ni: int[] = new int[newCap];
+        for i in 0 ..< opCount {
+            nk[i] = opKinds[i];
+            nm[i] = opMaps[i];
+            np[i] = opPreds[i];
+            nc[i] = opPeeks[i];
+            ni[i] = opInts[i];
+        }
+        opKinds = nk;
+        opMaps = nm;
+        opPreds = np;
+        opPeeks = nc;
+        opInts = ni;
+    }
+
+    public map {
+        -arg fn: UnaryOperator<T>;
+
+        ensureOpCap;
+        opKinds[opCount] = 1;
+        opMaps[opCount] = fn;
+        opCount = opCount + 1;
+    }
+
+    public filter {
+        -arg pred: Predicate<T>;
+
+        ensureOpCap;
+        opKinds[opCount] = 2;
+        opPreds[opCount] = pred;
+        opCount = opCount + 1;
+    }
+
+    public peek {
+        -arg consumer: Consumer<T>;
+
+        ensureOpCap;
+        opKinds[opCount] = 3;
+        opPeeks[opCount] = consumer;
+        opCount = opCount + 1;
+    }
+
+    public limit {
+        -arg maxSize: int;
+
+        ensureOpCap;
+        opKinds[opCount] = 4;
+        opInts[opCount] = maxSize;
+        opCount = opCount + 1;
+    }
+
+    public skip {
+        -arg n: int;
+
+        ensureOpCap;
+        opKinds[opCount] = 5;
+        opInts[opCount] = n;
+        opCount = opCount + 1;
+    }
+
+    public distinct {
+        ensureOpCap;
+        opKinds[opCount] = 6;
+        opCount = opCount + 1;
+    }
+
+    spawnOneChunk {
+        link -arg scope: TaskScope;
+
+        -arg startIdx: int;
+        -arg endIdx: int;
+
+        scope.spawn <- [] => {
+            for i in startIdx ..< endIdx {
+                cur: T = buf[i];
+                keep: bool = true;
+                for k in 0 ..< opCount {
+                    kind: int = opKinds[k];
+                    if kind == 1 => cur = opMaps[k].apply <- cur; else {
+                        if kind == 2 {
+                            if !(opPreds[k].test <- cur) {
+                                keep = false;
+                                break;
+                            }
+                        } else => if kind == 3 => opPeeks[k].accept <- cur;
+                    }
+                }
+                buf[i] = cur;
+                keepFlags[i] = keep;
+            }
+        };
+    }
+
+    /// Runs map/filter stages in parallel across worker chunks when no order-sensitive stage prevents chunking.
+    public toList (ArrayList<T>) {
+        scoped out: ArrayList<T> = new ArrayList<T>;
+        if len <= 0 => return out;
+
+        canChunk: bool = true;
+        for k in 0 ..< opCount {
+            kind: int = opKinds[k];
+            if kind == 4 || kind == 5 || kind == 6 {
+                canChunk = false;
+                break;
+            }
+        }
+
+        if !canChunk || len < 16 || workers <= 1 {
+            scoped seq: Stream<T> = new Stream<T> <- (copy buf), len;
+            for k in 0 ..< opCount {
+                kind: int = opKinds[k];
+                if kind == 1 => seq.map <- opMaps[k];
+                if kind == 2 => seq.filter <- opPreds[k];
+                if kind == 3 => seq.peek <- opPeeks[k];
+                if kind == 4 => seq.limit <- opInts[k];
+                if kind == 5 => seq.skip <- opInts[k];
+                if kind == 6 => seq.distinct;
+            }
+            return seq.toList;
+        }
+
+        w: int = workers;
+        if w > len => w = len;
+        keepFlags = new bool[len];
+        chunkSize: int = (len / w) + ((len % w != 0) ? 1 : 0);
+
+        Tasks.scope <- [scope] => {
+            for wid in 0 ..< w {
+                startIdx: int = wid * chunkSize;
+                endIdx: int = startIdx + chunkSize;
+                if endIdx > len => endIdx = len;
+                if startIdx < endIdx => spawnOneChunk <- scope, startIdx, endIdx;
+            }
+        };
+
+        for i in 0 ..< len => if keepFlags[i] => out.add <- buf[i];
+        return out;
+    }
+
+    public toSet (HashSet<T>) {
+        scoped list: ArrayList<T> = toList;
+        scoped set: HashSet<T> = new HashSet<T>;
+        for i in 0 ..< list.size => set.add <- list.get <- i;
+        return set;
+    }
+
+    public count (int) {
+        scoped list: ArrayList<T> = toList;
+        return list.size;
+    }
+
+    public forEach {
+        -arg consumer: Consumer<T>;
+
+        scoped list: ArrayList<T> = toList;
+        for i in 0 ..< list.size => consumer.accept <- list.get <- i;
+    }
+
+    public reduce (T) {
+        -arg identity: T;
+
+        -arg accumulator: BinaryOperator<T>;
+        scoped list: ArrayList<T> = toList;
+        acc: T = identity;
+        for i in 0 ..< list.size => acc = accumulator.apply <- acc, (list.get <- i);
+        return acc;
+    }
+
+    public anyMatch (bool) {
+        -arg pred: Predicate<T>;
+
+        scoped list: ArrayList<T> = toList;
+        for i in 0 ..< list.size => if pred.test <- list.get <- i => return true;
+        return false;
+    }
+
+    public allMatch (bool) {
+        -arg pred: Predicate<T>;
+
+        scoped list: ArrayList<T> = toList;
+        for i in 0 ..< list.size => if !(pred.test <- list.get <- i) => return false;
+        return true;
+    }
+
+    public noneMatch (bool) {
+        -arg pred: Predicate<T>;
+
+        return !(anyMatch <- pred);
+    }
+
+    public findFirst (bool, T) {
+        -arg defaultValue: T;
+
+        scoped list: ArrayList<T> = toList;
+        if list.size == 0 => return (false, defaultValue);
+        return (true, list.get <- 0);
+    }
+
+    destructor {}
+}
+
+/// Eager stage-fusing sequential stream (`LiveStream<T>`).
+///
+/// Consecutive operations of the same kind (`map` + `map`, or `filter` + `filter`) are fused
+/// together, and as soon as the pipeline switches kind (e.g. `map` followed by `filter`, or
+/// `filter` followed by `map`), the accumulated fused stage executes **immediately** over the
+/// live buffer without waiting for a terminal operation.
+*no-gc
+// === Live (Fused) Stream ===
+
+public scoped class LiveStream<T> {
+    // Stage kinds: 0=NONE, 1=MAP, 2=FILTER
+    scoped field buf: T[] = new T[8];
+    field len: int = 0;
+    field pendingKind: int = 0;
+
+    scoped field pendingMaps: UnaryOperator<T>[] = new UnaryOperator<T>[8];
+    field pendingMapCount: int = 0;
+
+    scoped field pendingPreds: Predicate<T>[] = new Predicate<T>[8];
+    field pendingPredCount: int = 0;
+
+    constructor {}
+
+    constructor {
+        -arg items: T[];
+
+        -arg count: int;
+        n: int = count;
+        if n < 0 => n = 0;
+        if n > items.len => n = items.len;
+        cap: int = n;
+        if cap < 8 => cap = 8;
+        buf = new T[cap];
+        for i in 0 ..< n => buf[i] = items[i];
+        len = n;
+    }
+
+    ensureMapCap {
+        if pendingMapCount < pendingMaps.len => return;
+        newCap: int = pendingMaps.len * 2;
+        if newCap < 8 => newCap = 8;
+        nextArr: UnaryOperator<T>[] = new UnaryOperator<T>[newCap];
+        for i in 0 ..< pendingMapCount => nextArr[i] = pendingMaps[i];
+        pendingMaps = nextArr;
+    }
+
+    ensurePredCap {
+        if pendingPredCount < pendingPreds.len => return;
+        newCap: int = pendingPreds.len * 2;
+        if newCap < 8 => newCap = 8;
+        nextArr: Predicate<T>[] = new Predicate<T>[newCap];
+        for i in 0 ..< pendingPredCount => nextArr[i] = pendingPreds[i];
+        pendingPreds = nextArr;
+    }
+
+    flushMaps {
+        if pendingMapCount <= 0 {
+            pendingKind = 0;
+            return;
+        }
+        for i in 0 ..< len {
+            cur: T = buf[i];
+            for m in 0 ..< pendingMapCount => cur = pendingMaps[m].apply <- cur;
+            buf[i] = cur;
+        }
+        pendingMapCount = 0;
+        pendingKind = 0;
+    }
+
+    flushFilters {
+        if pendingPredCount <= 0 {
+            pendingKind = 0;
+            return;
+        }
+        writeIdx: int = 0;
+        for i in 0 ..< len {
+            cur: T = buf[i];
+            keep: bool = true;
+            for p in 0 ..< pendingPredCount {
+                if !(pendingPreds[p].test <- cur) {
+                    keep = false;
+                    break;
+                }
+            }
+            if keep {
+                buf[writeIdx] = cur;
+                writeIdx = writeIdx + 1;
+            }
+        }
+        len = writeIdx;
+        pendingPredCount = 0;
+        pendingKind = 0;
+    }
+
+    /// Immediately executes any pending stage (`MAP` or `FILTER`).
+    public flush {
+        if pendingKind == 1 => flushMaps; else => if pendingKind == 2 => flushFilters;
+    }
+
+    /// Fuses `fn` into the active `MAP` stage; if a `FILTER` stage was pending, executes it immediately first.
+    public map {
+        -arg fn: UnaryOperator<T>;
+
+        if pendingKind == 2 => flushFilters;
+        ensureMapCap;
+        pendingMaps[pendingMapCount] = fn;
+        pendingMapCount = pendingMapCount + 1;
+        pendingKind = 1;
+    }
+
+    /// Fuses `pred` into the active `FILTER` stage; if a `MAP` stage was pending, executes it immediately first.
+    public filter {
+        -arg pred: Predicate<T>;
+
+        if pendingKind == 1 => flushMaps;
+        ensurePredCap;
+        pendingPreds[pendingPredCount] = pred;
+        pendingPredCount = pendingPredCount + 1;
+        pendingKind = 2;
+    }
+
+    /// Flushes any pending stage and runs `consumer` immediately on each surviving element.
+    public peek {
+        -arg consumer: Consumer<T>;
+
+        flush;
+        for i in 0 ..< len => consumer.accept <- buf[i];
+    }
+
+    /// Flushes any pending stage and maps each element into a new `LiveStream<R>`.
+    public mapTo<R> (LiveStream<R>) {
+        -arg fn: Function<T, R>;
+
+        flush;
+        cap: int = len;
+        if cap < 8 => cap = 8;
+        out: R[] = new R[cap];
+        for i in 0 ..< len => out[i] = fn.apply <- buf[i];
+        return new LiveStream<R> <- out, len;
+    }
+
+    public toList (ArrayList<T>) {
+        flush;
+        scoped out: ArrayList<T> = new ArrayList<T> <- len;
+        for i in 0 ..< len => out.add <- buf[i];
+        return out;
+    }
+
+    public toSet (HashSet<T>) {
+        flush;
+        scoped set: HashSet<T> = new HashSet<T>;
+        for i in 0 ..< len => set.add <- buf[i];
+        return set;
+    }
+
+    public count (int) {
+        flush;
+        return len;
+    }
+
+    public forEach {
+        -arg consumer: Consumer<T>;
+
+        flush;
+        for i in 0 ..< len => consumer.accept <- buf[i];
+    }
+
+    public reduce (T) {
+        -arg identity: T;
+
+        -arg accumulator: BinaryOperator<T>;
+        flush;
+        acc: T = identity;
+        for i in 0 ..< len => acc = accumulator.apply <- acc, buf[i];
+        return acc;
+    }
+
+    public anyMatch (bool) {
+        -arg pred: Predicate<T>;
+
+        flush;
+        for i in 0 ..< len => if pred.test <- buf[i] => return true;
+        return false;
+    }
+
+    public allMatch (bool) {
+        -arg pred: Predicate<T>;
+
+        flush;
+        for i in 0 ..< len => if !(pred.test <- buf[i]) => return false;
+        return true;
+    }
+
+    public noneMatch (bool) {
+        -arg pred: Predicate<T>;
+
+        return !(anyMatch <- pred);
+    }
+
+    public findFirst (bool, T) {
+        -arg defaultValue: T;
+
+        flush;
+        if len == 0 => return (false, defaultValue);
+        return (true, buf[0]);
+    }
+
+    destructor {}
+}
+
+/// Parallel eager stage-fusing stream (`ParallelLiveStream<T>`).
+/// Executes each fused `MAP` or `FILTER` stage across worker chunks via `Tasks.scope`
+/// immediately when switching stage kind.
+*no-gc
+// === Parallel Live (Fused) Stream ===
+
+public scoped class ParallelLiveStream<T> {
+    // Stage kinds: 0=NONE, 1=MAP, 2=FILTER
+    scoped field buf: T[] = new T[8];
+    field len: int = 0;
+    field workers: int = 4;
+    field pendingKind: int = 0;
+
+    scoped field pendingMaps: UnaryOperator<T>[] = new UnaryOperator<T>[8];
+    field pendingMapCount: int = 0;
+
+    scoped field pendingPreds: Predicate<T>[] = new Predicate<T>[8];
+    field pendingPredCount: int = 0;
+
+    scoped field keepFlags: bool[] = new bool[0];
+
+    constructor {
+        -arg items: T[];
+
+        -arg count: int;
+        -arg workerCount: int = 4;
+
+        n: int = count;
+        if n < 0 => n = 0;
+        if n > items.len => n = items.len;
+        cap: int = n;
+        if cap < 8 => cap = 8;
+        buf = new T[cap];
+        for i in 0 ..< n => buf[i] = items[i];
+        len = n;
+        if workerCount > 0 => workers = workerCount;
+    }
+
+    ensureMapCap {
+        if pendingMapCount < pendingMaps.len => return;
+        newCap: int = pendingMaps.len * 2;
+        if newCap < 8 => newCap = 8;
+        nextArr: UnaryOperator<T>[] = new UnaryOperator<T>[newCap];
+        for i in 0 ..< pendingMapCount => nextArr[i] = pendingMaps[i];
+        pendingMaps = nextArr;
+    }
+
+    ensurePredCap {
+        if pendingPredCount < pendingPreds.len => return;
+        newCap: int = pendingPreds.len * 2;
+        if newCap < 8 => newCap = 8;
+        nextArr: Predicate<T>[] = new Predicate<T>[newCap];
+        for i in 0 ..< pendingPredCount => nextArr[i] = pendingPreds[i];
+        pendingPreds = nextArr;
+    }
+
+    spawnMapChunk {
+        link -arg scope: TaskScope;
+
+        -arg startIdx: int;
+        -arg endIdx: int;
+
+        -arg mCount: int;
+        scope.spawn <- [] => {
+            for i in startIdx ..< endIdx {
+                cur: T = buf[i];
+                for m in 0 ..< mCount => cur = pendingMaps[m].apply <- cur;
+                buf[i] = cur;
+            }
+        };
+    }
+
+    flushMaps {
+        if pendingMapCount <= 0 {
+            pendingKind = 0;
+            return;
+        }
+        if len < 16 || workers <= 1 {
+            for i in 0 ..< len {
+                cur: T = buf[i];
+                for m in 0 ..< pendingMapCount => cur = pendingMaps[m].apply <- cur;
+                buf[i] = cur;
+            }
+        } else {
+            w: int = workers;
+            if w > len => w = len;
+            chunkSize: int = (len / w) + ((len % w != 0) ? 1 : 0);
+            mCount: int = pendingMapCount;
+            Tasks.scope <- [scope] => {
+                for wid in 0 ..< w {
+                    startIdx: int = wid * chunkSize;
+                    endIdx: int = startIdx + chunkSize;
+                    if endIdx > len => endIdx = len;
+                    if startIdx < endIdx => spawnMapChunk <- scope, startIdx, endIdx, mCount;
+                }
+            };
+        }
+        pendingMapCount = 0;
+        pendingKind = 0;
+    }
+
+    spawnFilterChunk {
+        link -arg scope: TaskScope;
+
+        -arg startIdx: int;
+        -arg endIdx: int;
+
+        -arg pCount: int;
+        scope.spawn <- [] => {
+            for i in startIdx ..< endIdx {
+                cur: T = buf[i];
+                keep: bool = true;
+                for p in 0 ..< pCount {
+                    if !(pendingPreds[p].test <- cur) {
+                        keep = false;
+                        break;
+                    }
+                }
+                keepFlags[i] = keep;
+            }
+        };
+    }
+
+    flushFilters {
+        if pendingPredCount <= 0 {
+            pendingKind = 0;
+            return;
+        }
+        if len < 16 || workers <= 1 {
+            writeIdx: int = 0;
+            for i in 0 ..< len {
+                cur: T = buf[i];
+                keep: bool = true;
+                for p in 0 ..< pendingPredCount {
+                    if !(pendingPreds[p].test <- cur) {
+                        keep = false;
+                        break;
+                    }
+                }
+                if keep {
+                    buf[writeIdx] = cur;
+                    writeIdx = writeIdx + 1;
+                }
+            }
+            len = writeIdx;
+        } else {
+            w: int = workers;
+            if w > len => w = len;
+            keepFlags = new bool[len];
+            chunkSize: int = (len / w) + ((len % w != 0) ? 1 : 0);
+            pCount: int = pendingPredCount;
+            Tasks.scope <- [scope] => {
+                for wid in 0 ..< w {
+                    startIdx: int = wid * chunkSize;
+                    endIdx: int = startIdx + chunkSize;
+                    if endIdx > len => endIdx = len;
+                    if startIdx < endIdx => spawnFilterChunk <- scope, startIdx, endIdx, pCount;
+                }
+            };
+            writeIdx: int = 0;
+            for i in 0 ..< len {
+                if keepFlags[i] {
+                    buf[writeIdx] = buf[i];
+                    writeIdx = writeIdx + 1;
+                }
+            }
+            len = writeIdx;
+        }
+        pendingPredCount = 0;
+        pendingKind = 0;
+    }
+
+    /// Immediately executes any pending stage (`MAP` or `FILTER`).
+    public flush {
+        if pendingKind == 1 => flushMaps; else => if pendingKind == 2 => flushFilters;
+    }
+
+    public map {
+        -arg fn: UnaryOperator<T>;
+
+        if pendingKind == 2 => flushFilters;
+        ensureMapCap;
+        pendingMaps[pendingMapCount] = fn;
+        pendingMapCount = pendingMapCount + 1;
+        pendingKind = 1;
+    }
+
+    public filter {
+        -arg pred: Predicate<T>;
+
+        if pendingKind == 1 => flushMaps;
+        ensurePredCap;
+        pendingPreds[pendingPredCount] = pred;
+        pendingPredCount = pendingPredCount + 1;
+        pendingKind = 2;
+    }
+
+    public toList (ArrayList<T>) {
+        flush;
+        scoped out: ArrayList<T> = new ArrayList<T> <- len;
+        for i in 0 ..< len => out.add <- buf[i];
+        return out;
+    }
+
+    public count (int) {
+        flush;
+        return len;
+    }
+
+    public forEach {
+        -arg consumer: Consumer<T>;
+
+        flush;
+        for i in 0 ..< len => consumer.accept <- buf[i];
+    }
+
+    public reduce (T) {
+        -arg identity: T;
+
+        -arg accumulator: BinaryOperator<T>;
+        flush;
+        acc: T = identity;
+        for i in 0 ..< len => acc = accumulator.apply <- acc, buf[i];
+        return acc;
+    }
+
+    destructor {}
+}
+
+/// Static factory helpers for constructing streams from arrays or integer ranges.
+*no-gc
+// === Stream Factories ===
+
+public class Streams {
+    public class-manage of<T> (Stream<T>) {
+        -arg items: T[];
+
+        return new Stream<T> <- items, items.len;
+    }
+
+    public class-manage liveOf<T> (LiveStream<T>) {
+        -arg items: T[];
+
+        return new LiveStream<T> <- items, items.len;
+    }
+
+    public class-manage range (Stream<int>) {
+        -arg startInclusive: int;
+
+        -arg endExclusive: int;
+        n: int = endExclusive - startInclusive;
+        if n < 0 => n = 0;
+        arr: int[] = new int[n];
+        for i in 0 ..< n => arr[i] = startInclusive + i;
+        return new Stream<int> <- arr, n;
+    }
+}

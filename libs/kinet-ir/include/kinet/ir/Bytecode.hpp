@@ -116,6 +116,7 @@ enum class OpCode : uint8_t {
     SetGlobal,
     HostCall,
     IsInstance,
+    IsInstanceWide,
     CallVirtual,
     CloneObj,
 
@@ -257,6 +258,10 @@ enum class HostFuncId : uint16_t {
     StmtIsLoop = 90,
     StmtIsFullSplit = 91,
     StmtSetFullSplit = 92,
+    MethodIsAllowInfinite = 93,
+    MethodSetAllowInfinite = 94,
+    StmtIsAllowInfinite = 95,
+    StmtSetAllowInfinite = 96,
 
     ProjectClassCount = 130,
     ProjectGetClasses = 131,
@@ -351,6 +356,8 @@ enum class HostFuncId : uint16_t {
     FieldSelect = 255,
     FieldSelectZero = 256,
     FieldRegister = 257,
+    FieldSet = 258,
+    FieldSetZero = 259,
 
     MethodSetAccess = 260,
     MethodSetUnifier = 261,
@@ -363,6 +370,8 @@ enum class HostFuncId : uint16_t {
 
     ParamSelect = 270,
     ParamSelectZero = 271,
+    ParamSet = 272,
+    ParamSetZero = 273,
 
     ArgBuilderCreate = 280,
     ArgBuilderOfClass = 281,
@@ -386,6 +395,8 @@ enum class HostFuncId : uint16_t {
     ArgMemoryColor = 299,
     ArgSelect = 300,
     ArgSelectZero = 301,
+    ArgSet = 302,
+    ArgSetZero = 303,
 
     MethodBuilderSetName = 310,
     MethodBuilderSetAccess = 311,
@@ -514,6 +525,15 @@ enum class HostFuncId : uint16_t {
     ClassFieldsWithMark = 501,
     ClassMethodsWithMark = 502,
     ClassNewInstance = 503,
+    FieldGetValue = 504,
+    FieldSetValue = 505,
+    MethodNewInstance = 506,
+    MethodInvoke = 507,
+    FieldGetString = 508,
+    FieldSetString = 509,
+    MethodInvokeStr = 517,
+    TypesForName = 518,
+    ClassOfValue = 519,
 
     RawPtrAlloc = 510,
     RawPtrFree = 511,
@@ -688,6 +708,36 @@ enum class HostFuncId : uint16_t {
     DbStmtBindNull = 715,
     DbStmtClearBindings = 716,
     DbStmtExecuteUpdate = 717,
+
+    PlatformQuery = 750,
+    PlatformEnv = 751,
+
+    DbOpenPostgres = 741,
+    DbTxSavepoint = 742,
+    DbTxRollbackTo = 743,
+    DbTxReleaseSavepoint = 744,
+    DbOpenSqliteWal = 745,
+
+    CryptoSha1 = 760,
+    CryptoSha1Base64 = 761,
+    CryptoSha256 = 762,
+    CryptoSha512 = 763,
+    CryptoHmacSha256 = 764,
+    CryptoPbkdf2Sha256 = 765,
+    CryptoBcryptHash = 766,
+    CryptoBcryptVerify = 767,
+    CryptoRandomHex = 768,
+    CryptoConstTimeEq = 769,
+    Base64Encode = 770,
+    Base64Decode = 771,
+    Base64UrlEncode = 772,
+    Base64UrlDecode = 773,
+
+    TcpConnect = 780,
+    TcpSend = 781,
+    TcpRecv = 782,
+    TcpIsOpen = 783,
+    TcpClose = 784,
     DbStmtExecuteQuery = 718,
     DbStmtReset = 719,
     DbStmtClose = 720,
@@ -713,7 +763,42 @@ enum class HostFuncId : uint16_t {
     DbTxRollback = 738,
     DbTxClose = 739,
     DbOpenMysql = 740,
+    ClassNewPrototype = 686,
     ValueHashCode = 675,
+    ObjectDefaultToString = 800,
+    StringCompare = 801,
+    TimeEpochToParts = 802,
+    TimePartsToEpoch = 803,
+    TimeLocalOffsetSec = 804,
+    ProcessExec = 805,
+    ProcessRun = 806,
+    ProcessEnvGet = 807,
+    ProcessEnvSet = 808,
+    ProcessCwd = 809,
+    ProcessSetCwd = 810,
+    ProcessPid = 811,
+    ProcessExit = 812,
+    RegexIsValid = 813,
+    RegexMatches = 814,
+    RegexContains = 815,
+    RegexFind = 816,
+    RegexFindAll = 817,
+    RegexReplace = 818,
+    RegexSplit = 819,
+    KarNew = 820,
+    KarOpen = 821,
+    KarAddText = 822,
+    KarAddFile = 823,
+    KarHasEntry = 824,
+    KarReadText = 825,
+    KarRemoveEntry = 826,
+    KarEntries = 827,
+    KarSave = 828,
+    KarExtract = 829,
+    KarClose = 830,
+    ArchiveRun = 831,
+    PluginLoadKar = 832,
+    PluginListKars = 833,
     MutexNew = 680,
     MutexAcquire = 681,
     MutexRelease = 682,
@@ -812,6 +897,7 @@ struct ClassMetadata {
     std::vector<uint16_t> baseClassIndices{};
     std::vector<uint16_t> vtable{};
     uint16_t zeroArgCtorFuncIdx = 0xFFFFu;
+    std::vector<uint16_t> ctorFuncIndices{};
 };
 
 struct ExceptionHandler {
@@ -906,6 +992,8 @@ struct ReflectFieldEntry {
     bool isClassManage = false;
     bool isChain = false;
     bool hasInitializer = false;
+    uint16_t slotOffset = 0;
+    uint8_t slotWidth = 1;
     std::vector<ReflectMarkEntry> marks{};
 };
 
@@ -925,6 +1013,8 @@ struct ReflectMethodEntry {
     bool isLazy = false;
     bool isConstructor = false;
     bool isDestructor = false;
+    uint16_t funcIdx = 0xFFFFu;
+    uint16_t vtableSlot = 0xFFFFu;
     std::vector<ReflectMarkEntry> marks{};
 };
 
@@ -1142,6 +1232,7 @@ inline std::string_view opName(OpCode op) noexcept {
         case OpCode::SetGlobal:    return "SET_GLOBAL";
         case OpCode::HostCall:     return "HOST_CALL";
         case OpCode::IsInstance:   return "IS_INSTANCE";
+        case OpCode::IsInstanceWide: return "IS_INSTANCE_WIDE";
         case OpCode::CallVirtual:  return "CALL_VIRTUAL";
         case OpCode::CloneObj:        return "CLONE_OBJ";
         case OpCode::ArenaEnter:      return "ARENA_ENTER";

@@ -16,7 +16,7 @@ public:
     using TypeSubstMap = std::unordered_map<std::string_view, TypeRef>;
 
     static TypeRef cloneTypeRef(const TypeRef& src, const TypeSubstMap& subst) {
-        if (!src.isTuple && !src.isUnion && src.bitWidth == 0) {
+        if (!src.isTuple && !src.isUnion && !src.isIntersection && src.bitWidth == 0) {
             if (auto it = subst.find(src.name); it != subst.end()) {
                 TypeRef res = cloneTypeRef(it->second, {});
                 res.span = src.span;
@@ -116,6 +116,7 @@ public:
             } else if constexpr (std::is_same_v<T, NewExpr>) {
                 NewExpr ne{cloneTypeRef(node.type, subst), node.unifier,
                     node.arraySize ? cloneExpr(node.arraySize.get(), subst) : nullptr};
+                ne.isInferredType = node.isInferredType;
                 ne.fieldInits.reserve(node.fieldInits.size());
                 for (const auto& a : node.fieldInits) ne.fieldInits.push_back(cloneCallArg(a, subst));
                 return makeExpr(sp, std::move(ne));

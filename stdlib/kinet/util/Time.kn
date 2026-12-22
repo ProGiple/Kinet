@@ -4,55 +4,146 @@ namespace kinet.util;
 /// `nowMillis` reads wall-clock Unix epoch milliseconds, while `nowNanos` reads a monotonic steady clock for accurate elapsed timing.
 *no-gc
 public class Time {
-    *native public class-manage nowMillis (long) { return 0L; }
-    *native public class-manage nowNanos (long) { return 0L; }
+    *native public class-manage nowMillis (long) => 0L;
+    *native public class-manage nowNanos (long) => 0L;
     *native public class-manage sleepMillis { -arg ms: long; }
+    *native public class-manage epochToParts (int[]) {
+        -arg epochMillis: long;
+        -arg utc: bool = false;
+        return new int[9];
+    }
+    *native public class-manage partsToEpoch (long) {
+        -arg year: int;
+        -arg month: int;
+        -arg day: int;
+        -arg hour: int;
+        -arg minute: int;
+        -arg second: int;
+        -arg millis: int;
+        -arg utc: bool = false;
+        return 0L;
+    }
+    *native public class-manage localOffsetSeconds (int) => 0;
 }
 
-/// Immutable time span stored in milliseconds with factory constructors and arithmetic helpers.
-/// Provides conversions to seconds/minutes and `plus`/`minus` operations without GC overhead.
+/// Immutable time span stored in milliseconds with factory constructors, operators, and human-readable formatting.
 *no-gc
 public class Duration {
     field millis: long;
 
     constructor {
         -arg ms: long = 0L;
+
         millis = ms;
     }
 
+    // === Factories ===
+
     public class-manage ofMillis (Duration) {
         -arg ms: long;
+
         return new Duration <- ms;
     }
 
     public class-manage ofSeconds (Duration) {
         -arg s: long;
+
         return new Duration <- s * 1000L;
     }
 
     public class-manage ofMinutes (Duration) {
         -arg m: long;
+
         return new Duration <- m * 60000L;
     }
 
     public class-manage ofHours (Duration) {
         -arg h: long;
+
         return new Duration <- h * 3600000L;
     }
 
-    public toMillis (long) { return millis; }
-    public toSeconds (long) { return millis / 1000L; }
-    public toMinutes (long) { return millis / 60000L; }
+    public class-manage ofDays (Duration) {
+        -arg d: long;
+
+        return new Duration <- d * 86400000L;
+    }
+
+    // === Conversions & Arithmetic ===
+
+    public toMillis (long) => millis;
+    public toSeconds (long) => millis / 1000L;
+    public toMinutes (long) => millis / 60000L;
+    public toHours (long) => millis / 3600000L;
+    public toDays (long) => millis / 86400000L;
 
     public plus (Duration) {
         -arg other: Duration;
+
         return new Duration <- millis + other.millis;
     }
 
     public minus (Duration) {
         -arg other: Duration;
+
         return new Duration <- millis - other.millis;
     }
+
+    public operator+ (this) {
+        -arg other: this;
+        return new Duration <- millis + other.millis;
+    }
+
+    public operator- (this) {
+        -arg other: this;
+        return new Duration <- millis - other.millis;
+    }
+
+    public operator== (bool) {
+        -arg other: this;
+        return millis == other.millis;
+    }
+
+    public operator< (bool) {
+        -arg other: this;
+        return millis < other.millis;
+    }
+
+    public operator> (bool) {
+        -arg other: this;
+        return millis > other.millis;
+    }
+
+    public format (string) {
+        rem: long = millis;
+        neg: bool = false;
+        if rem < 0L {
+            neg = true;
+            rem = 0L - rem;
+        }
+        days: long = rem / 86400000L;
+        rem = rem % 86400000L;
+        hours: long = rem / 3600000L;
+        rem = rem % 3600000L;
+        mins: long = rem / 60000L;
+        rem = rem % 60000L;
+        secs: long = rem / 1000L;
+        ms: long = rem % 1000L;
+
+        out: string = "";
+        if neg => out += "-";
+        if days > 0L => out += "$[days]d ";
+        if hours > 0L => out += "$[hours]h ";
+        if mins > 0L => out += "$[mins]m ";
+        if secs > 0L || (days == 0L && hours == 0L && mins == 0L && ms == 0L) => out += "$[secs]s";
+        if ms > 0L {
+            if secs > 0L => out += " ";
+            out += "$[ms]ms";
+        }
+        return out.trim;
+    }
+
+    public toString (string) => format;
 }
 
 /// Point-in-time timestamp represented as milliseconds since the Unix epoch.
@@ -63,33 +154,197 @@ public class Instant {
 
     constructor {
         -arg ms: long = 0L;
+
         epochMillis = ms;
     }
 
-    public class-manage now (Instant) {
-        return new Instant <- Time.nowMillis;
-    }
+    public class-manage now (Instant) => new Instant <- Time.nowMillis;
 
-    public toEpochMillis (long) { return epochMillis; }
-
-    public elapsedMillis (long) {
-        return Time.nowMillis - epochMillis;
-    }
+    public toEpochMillis (long) => epochMillis;
+    public elapsedMillis (long) => Time.nowMillis - epochMillis;
 
     public plusMillis (Instant) {
         -arg ms: long;
+
         return new Instant <- epochMillis + ms;
     }
 
     public isBefore (bool) {
         -arg other: Instant;
+
         return epochMillis < other.epochMillis;
     }
 
     public isAfter (bool) {
         -arg other: Instant;
+
         return epochMillis > other.epochMillis;
     }
+}
+
+/// Calendar date and time with UTC/local conversion, ISO-8601 formatting/parsing, arithmetic, and comparisons.
+*no-gc
+public class DateTime {
+    public field year: int = 1970;
+    public field month: int = 1;
+    public field day: int = 1;
+    public field hour: int = 0;
+    public field minute: int = 0;
+    public field second: int = 0;
+    public field millis: int = 0;
+    public field dayOfWeek: int = 0;
+    public field dayOfYear: int = 1;
+    public field utc: bool = true;
+    field epochMs: long = 0L;
+
+    constructor {
+        -arg ms: long = 0L;
+        -arg isUtc: bool = true;
+
+        epochMs = ms;
+        utc = isUtc;
+        parts: int[] = Time.epochToParts <- ms, isUtc;
+        year = parts[0];
+        month = parts[1];
+        day = parts[2];
+        hour = parts[3];
+        minute = parts[4];
+        second = parts[5];
+        millis = parts[6];
+        dayOfWeek = parts[7];
+        dayOfYear = parts[8];
+    }
+
+    public class-manage now (DateTime) => new DateTime <- Time.nowMillis, false;
+    public class-manage nowUtc (DateTime) => new DateTime <- Time.nowMillis, true;
+
+    public class-manage fromEpochMillis (DateTime) {
+        -arg ms: long;
+        -arg isUtc: bool = true;
+        return new DateTime <- ms, isUtc;
+    }
+
+    public class-manage of (DateTime) {
+        -arg y: int;
+        -arg mo: int;
+        -arg d: int;
+        -arg h: int = 0;
+        -arg mi: int = 0;
+        -arg s: int = 0;
+        -arg ms: int = 0;
+        -arg isUtc: bool = true;
+
+        ep: long = Time.partsToEpoch <- y, mo, d, h, mi, s, ms, isUtc;
+        return new DateTime <- ep, isUtc;
+    }
+
+    class-manage parseDigits (int) {
+        -arg s: string;
+        -arg start: int;
+        -arg len: int;
+        acc: int = 0;
+        for i in 0 ..< len {
+            code: int = s.charCodeAt <- (start + i);
+            if code < 48 || code > 57 => return -1;
+            acc = acc * 10 + (code - 48);
+        }
+        return acc;
+    }
+
+    /// Parses ISO-8601 date (`YYYY-MM-DD`) or date-time (`YYYY-MM-DDTHH:mm:ss[.SSS][Z]`). Returns `null` on invalid input.
+    public class-manage parseIso (DateTime?) {
+        -arg text: string;
+        t: string = text.trim;
+        if t.len < 10 => return null;
+        y: int = parseDigits <- t, 0, 4;
+        mo: int = parseDigits <- t, 5, 2;
+        d: int = parseDigits <- t, 8, 2;
+        if y < 0 || mo < 1 || mo > 12 || d < 1 || d > 31 => return null;
+        h: int = 0;
+        mi: int = 0;
+        s: int = 0;
+        ms: int = 0;
+        if t.len >= 19 {
+            h = parseDigits <- t, 11, 2;
+            mi = parseDigits <- t, 14, 2;
+            s = parseDigits <- t, 17, 2;
+            if h < 0 || mi < 0 || s < 0 => return null;
+        }
+        if t.len >= 23 && (t.charCodeAt <- 19) == 46 {
+            parsedMs: int = parseDigits <- t, 20, 3;
+            if parsedMs >= 0 => ms = parsedMs;
+        }
+        return DateTime.of <- y, mo, d, h, mi, s, ms, true;
+    }
+
+    class-manage pad2 (string) {
+        -arg v: int;
+        if v < 10 => return "0$[v]";
+        return v.toString;
+    }
+
+    class-manage pad3 (string) {
+        -arg v: int;
+        if v < 10 => return "00$[v]";
+        if v < 100 => return "0$[v]";
+        return v.toString;
+    }
+
+    class-manage pad4 (string) {
+        -arg v: int;
+        if v < 10 => return "000$[v]";
+        if v < 100 => return "00$[v]";
+        if v < 1000 => return "0$[v]";
+        return v.toString;
+    }
+
+    /// Formats the date-time replacing tokens `YYYY`, `MM`, `DD`, `HH`, `mm`, `ss`, `SSS`.
+    public format (string) {
+        -arg pattern: string;
+        ys: string = pad4 <- year;
+        mos: string = pad2 <- month;
+        ds: string = pad2 <- day;
+        hs: string = pad2 <- hour;
+        mis: string = pad2 <- minute;
+        ss: string = pad2 <- second;
+        mss: string = pad3 <- millis;
+        s1: string = pattern.replace <- "YYYY", ys;
+        s2: string = s1.replace <- "MM", mos;
+        s3: string = s2.replace <- "DD", ds;
+        s4: string = s3.replace <- "HH", hs;
+        s5: string = s4.replace <- "mm", mis;
+        s6: string = s5.replace <- "ss", ss;
+        return s6.replace <- "SSS", mss;
+    }
+
+    public toDateString (string) => "$[pad4 <- year]-$[pad2 <- month]-$[pad2 <- day]";
+    public toTimeString (string) => "$[pad2 <- hour]:$[pad2 <- minute]:$[pad2 <- second]";
+    public toIsoString (string) {
+        suffix: string = utc ? "Z" : "";
+        return "$[toDateString]T$[toTimeString].$[pad3 <- millis]$[suffix]";
+    }
+
+    public toEpochMillis (long) => epochMs;
+
+    public plusMillis (DateTime) { -arg ms: long; return new DateTime <- (epochMs + ms), utc; }
+    public plusSeconds (DateTime) { -arg s: long; return new DateTime <- (epochMs + s * 1000L), utc; }
+    public plusMinutes (DateTime) { -arg m: long; return new DateTime <- (epochMs + m * 60000L), utc; }
+    public plusHours (DateTime) { -arg h: long; return new DateTime <- (epochMs + h * 3600000L), utc; }
+    public plusDays (DateTime) { -arg d: long; return new DateTime <- (epochMs + d * 86400000L), utc; }
+
+    public diff (Duration) {
+        -arg other: DateTime;
+        return new Duration <- (epochMs - other.epochMs);
+    }
+
+    public isBefore (bool) { -arg other: DateTime; return epochMs < other.epochMs; }
+    public isAfter (bool) { -arg other: DateTime; return epochMs > other.epochMs; }
+
+    public operator== (bool) { -arg other: this; return epochMs == other.epochMs; }
+    public operator< (bool) { -arg other: this; return epochMs < other.epochMs; }
+    public operator> (bool) { -arg other: this; return epochMs > other.epochMs; }
+
+    public toString (string) => toIsoString;
 }
 
 /// High-resolution monotonic stopwatch for benchmarking and latency measurement.
@@ -101,17 +356,17 @@ public class Stopwatch {
     field running: bool = false;
 
     public start {
-        if !running {
-            startNanos = Time.nowNanos;
-            running = true;
-        }
+        if running => return;
+
+        startNanos = Time.nowNanos;
+        running = true;
     }
 
     public stop {
-        if running {
-            accumulatedNanos = accumulatedNanos + (Time.nowNanos - startNanos);
-            running = false;
-        }
+        if !running => return;
+
+        accumulatedNanos = accumulatedNanos + (Time.nowNanos - startNanos);
+        running = false;
     }
 
     public reset {
@@ -120,16 +375,12 @@ public class Stopwatch {
         running = false;
     }
 
-    public isRunning (bool) { return running; }
+    public isRunning (bool) => running;
 
     public elapsedNanos (long) {
-        if running {
-            return accumulatedNanos + (Time.nowNanos - startNanos);
-        }
+        if running => return accumulatedNanos + (Time.nowNanos - startNanos);
         return accumulatedNanos;
     }
 
-    public elapsedMillis (long) {
-        return elapsedNanos / 1000000L;
-    }
+    public elapsedMillis (long) => elapsedNanos / 1000000L;
 }

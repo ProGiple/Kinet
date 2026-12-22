@@ -20,6 +20,8 @@
 
 namespace kinet::sema {
 
+struct MarkDefinition;
+
 struct SemaDiagnostic {
     std::string message;
     core::Span span;
@@ -72,6 +74,7 @@ struct MethodSig {
     std::string externLib{};
     bool isAsyncThreadApplicate = false;
     bool isAutoProviding = false;
+    bool isAllowInfinite = false;
     bool inferReturnType = false;
     bool replaceOriginalBody = false;
     uint32_t requiredPhaseMask = 0xFFFFFFFFu;
@@ -237,10 +240,22 @@ struct SemaContext {
     std::unordered_set<const frontend::VarDeclStmt*> capturedBoxedVars;
     std::unordered_map<const frontend::Expr*, bool> implicitVarDecls;
     std::unordered_map<const frontend::Expr*, const MethodSig*> resolvedCalls;
+    std::unordered_map<const frontend::Mark*, const MarkDefinition*> resolvedMarks;
+    std::unordered_map<const frontend::TypeRef*, TypeID> resolvedTypePatterns;
     std::unordered_map<const frontend::ForInStmt*, ForInIteratorPlan> resolvedIterators;
     std::unordered_map<const frontend::EnumEntryDecl*, const MethodSig*> resolvedEnumEntries;
     std::unordered_map<const frontend::ConstructStmt*, const MethodSig*> resolvedConstructs;
+    struct MethodRefTarget {
+        TypeID targetContractType = kErrorType;
+        const MethodSig* contractMethod = nullptr;
+        const MethodSig* targetMethod = nullptr;
+        TypeID ownerClassType = kErrorType;
+        bool isImplicitThis = false;
+        bool isStatic = false;
+    };
+
     std::unordered_map<const frontend::LambdaExpr*, TypeID> lambdaTargets;
+    std::unordered_map<const frontend::Expr*, MethodRefTarget> methodRefTargets;
     std::unordered_map<const frontend::MemberExpr*, TypeID> qualifiedBaseMember;
     std::unordered_map<const frontend::TupleUnpackStmt*, std::vector<TypeID>> tupleUnpackTypes;
     std::unordered_map<const frontend::Expr*, int64_t> constIntValues;
@@ -249,11 +264,15 @@ struct SemaContext {
     std::unordered_map<std::string, std::vector<const MethodSig*>> extensionMethods;
     std::unordered_set<const frontend::Expr*> arenaEscapeMoves;
     std::unordered_set<const frontend::Stmt*> fullSplitStmts;
+    std::unordered_set<const frontend::Stmt*> allowInfiniteStmts;
+    std::unordered_set<const void*> excludedDecls;
     std::unordered_map<const frontend::Expr*, TypeID> builtinTypeTargets;
+    std::unordered_map<const frontend::Expr*, TypeID> builtinValueTargets;
     std::unordered_map<const frontend::Expr*, bool> varargCallSites;
     std::unordered_map<std::string, ExternFuncSig> externFuncs;
     std::unordered_map<const frontend::Expr*, const ExternFuncSig*> resolvedExternCalls;
     bool userUsesReflection = false;
+    bool userUsesPlatform = false;
     std::deque<std::string> ownedStrings;
     std::vector<std::unique_ptr<frontend::ClassDecl>> ownedClassDecls;
     std::vector<std::unique_ptr<frontend::MethodDecl>> ownedMethodDecls;

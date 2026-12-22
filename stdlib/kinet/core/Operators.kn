@@ -1,0 +1,185 @@
+namespace kinet.core;
+
+// === Arithmetic Operator Templates ===
+
+/// Structural template for types supporting binary addition (`+`).
+*no-gc
+public template Addable {
+    embody operator+ (this) {
+        -arg other: this;
+    }
+}
+
+/// Structural template for types supporting binary subtraction (`-`).
+*no-gc
+public template Subtractable {
+    embody operator- (this) {
+        -arg other: this;
+    }
+}
+
+/// Structural template for types supporting binary multiplication (`*`).
+*no-gc
+public template Multipliable {
+    embody operator* (this) {
+        -arg other: this;
+    }
+}
+
+/// Structural template for types supporting binary division (`/`).
+*no-gc
+public template Divisible {
+    embody operator/ (this) {
+        -arg other: this;
+    }
+}
+
+/// Structural template for types supporting remainder/modulo (`%`).
+*no-gc
+public template Moduloable {
+    embody operator% (this) {
+        -arg other: this;
+    }
+}
+
+/// Structural template for types supporting exponentiation (`**`).
+*no-gc
+public template Powerable {
+    embody operator** (this) {
+        -arg other: this;
+    }
+}
+
+/// Structural template for types supporting unary negation (`-x`).
+*no-gc
+public template Negatable {
+    embody operator- (this);
+}
+
+/// Composed template requiring basic arithmetic operators (`+`, `-`, `*`, `/`).
+*no-gc
+public template Arithmetic {
+    extend this public Addable, Subtractable, Multipliable, Divisible;
+}
+
+// === Equality & Ordering Operator Templates ===
+
+/// Structural template for types supporting equality comparison (`==`).
+*no-gc
+public template Equatable {
+    embody operator== (bool) {
+        -arg other: this;
+    }
+}
+
+/// Structural template for types supporting inequality comparison (`!=`).
+*no-gc
+public template NotEquatable {
+    embody operator!= (bool) {
+        -arg other: this;
+    }
+}
+
+/// Structural template for types supporting strict less-than comparison (`<`).
+*no-gc
+public template LessComparable {
+    embody operator< (bool) {
+        -arg other: this;
+    }
+}
+
+/// Structural template for types supporting less-than-or-equal comparison (`<=`).
+*no-gc
+public template LessOrEqualComparable {
+    embody operator<= (bool) {
+        -arg other: this;
+    }
+}
+
+/// Structural template for types supporting strict greater-than comparison (`>`).
+*no-gc
+public template GreaterComparable {
+    embody operator> (bool) {
+        -arg other: this;
+    }
+}
+
+/// Structural template for types supporting greater-than-or-equal comparison (`>=`).
+*no-gc
+public template GreaterOrEqualComparable {
+    embody operator>= (bool) {
+        -arg other: this;
+    }
+}
+
+/// Composed template requiring equality and strict ordering (`==`, `<`, `>`).
+*no-gc
+public template Comparable {
+    extend this public Equatable, LessComparable, GreaterComparable;
+}
+
+/// Composed template requiring the full set of equality and ordering operators (`==`, `!=`, `<`, `<=`, `>`, `>=`).
+*no-gc
+public template Ordered {
+    extend this public Equatable, NotEquatable, LessComparable, LessOrEqualComparable, GreaterComparable, GreaterOrEqualComparable;
+}
+
+// === Bitwise & Logical Operator Templates ===
+
+/// Structural template for types supporting bitwise AND (`&`).
+*no-gc
+public template BitAndable {
+    embody operator& (this) {
+        -arg other: this;
+    }
+}
+
+/// Structural template for types supporting bitwise OR (`|`).
+*no-gc
+public template BitOrable {
+    embody operator| (this) {
+        -arg other: this;
+    }
+}
+
+/// Structural template for types supporting bit shifts (`<<`, `>>`).
+*no-gc
+public template Shiftable {
+    embody operator<< (this) {
+        -arg bits: int;
+    }
+    embody operator>> (this) {
+        -arg bits: int;
+    }
+}
+
+/// Structural template for types supporting unary logical/bitwise NOT (`!x`).
+*no-gc
+public template Invertible {
+    embody operator! (this);
+}
+
+// === Indexing Operator Template ===
+
+/// Structural template for types supporting subscript lookup (`x[key]`).
+*no-gc
+public template Indexable<K, V> {
+    embody operator[] (V) {
+        -arg key: K;
+    }
+}
+
+/// Structural template for types supporting subscript assignment (`x[key] = value`).
+*no-gc
+public template IndexAssignable<K, V> {
+    embody operator[]= {
+        -arg key: K;
+        -arg value: V;
+    }
+}
+
+/// Composed template requiring both subscript lookup (`x[key]`) and assignment (`x[key] = value`).
+*no-gc
+public template MutableIndexable<K, V> {
+    extend this public Indexable<K, V>, IndexAssignable<K, V>;
+}

@@ -52,6 +52,7 @@ inline constexpr TypeID kUntypedIntType   = 16;
 inline constexpr TypeID kUntypedFloatType = 17;
 inline constexpr TypeID kLoopResultType   = 18;
 inline constexpr TypeID kEmptyArrayType   = 19;
+inline constexpr TypeID kSelfType         = 20;
 
 enum class TypeKind : uint8_t {
     Error,
@@ -78,7 +79,8 @@ enum class TypeKind : uint8_t {
     Shared,
     Incoming,
     RawPointer,
-    GenericParam
+    GenericParam,
+    Self
 };
 
 enum class MemoryColor : uint8_t {
@@ -125,6 +127,7 @@ public:
         registerBuiltin(kUntypedFloatType, TypeKind::Primitive, "<untyped float>");
         registerBuiltin(kLoopResultType,   TypeKind::Primitive, "<loop result>");
         registerBuiltin(kEmptyArrayType,   TypeKind::Array,     "[]");
+        registerBuiltin(kSelfType,         TypeKind::Self,      "this");
     }
 
     TypeID registerNominal(std::string_view displayName,
@@ -351,7 +354,11 @@ public:
     }
 
     bool isValueType(TypeID id) const noexcept {
-        const TypeKind k = get(id).kind;
+        const TypeInfo& ti = get(id);
+        if (ti.kind == TypeKind::NonNull || ti.kind == TypeKind::Exact) {
+            return isValueType(ti.inner);
+        }
+        const TypeKind k = ti.kind;
         return k == TypeKind::Primitive || k == TypeKind::BitInt ||
                k == TypeKind::Frame || k == TypeKind::Tuple ||
                k == TypeKind::Enum || k == TypeKind::Exceptional ||
@@ -452,6 +459,14 @@ public:
             return isAssignable(target, s.inner);
         }
 
+        if (t.kind == TypeKind::Intersection) {
+            for (const TypeID elem : t.elements) {
+                if (!isAssignable(elem, source)) {
+                    return false;
+                }
+            }
+            return true;
+        }
         if (s.kind == TypeKind::Intersection) {
             for (const TypeID elem : s.elements) {
                 if (isAssignable(target, elem)) {
@@ -537,7 +552,11 @@ public:
         if ((f.kind == TypeKind::Class || f.kind == TypeKind::Contract || f.kind == TypeKind::Template ||
              f.kind == TypeKind::Intersection || f.kind == TypeKind::Mark) &&
             (t.kind == TypeKind::Class || t.kind == TypeKind::Contract || t.kind == TypeKind::Template ||
-             t.kind == TypeKind::Exact || t.kind == TypeKind::Mark)) {
+             t.kind == TypeKind::Intersection || t.kind == TypeKind::Exact || t.kind == TypeKind::Mark)) {
+            return true;
+        }
+        if ((f.kind == TypeKind::Template || f.kind == TypeKind::Intersection) &&
+            (isNumeric(to) || to == kBoolType || to == kStringType)) {
             return true;
         }
 

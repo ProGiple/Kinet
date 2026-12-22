@@ -29,8 +29,8 @@ public scoped class ResultSet {
     contract this public Closeable;
     phase Open, Closed;
 
-    public phase Open next (bool) { return false; }
-    public phase Open columnCount (int) { return 0; }
+    public phase Open next (bool) => false;
+    public phase Open columnCount (int) => 0;
     public phase Open columnName (string) { -arg index: int; return ""; }
 
     public phase Open isNull (bool) { -arg index: int; return true; }
@@ -51,7 +51,7 @@ public scoped class ResultSet {
     public phase Open getString (string) { -arg index: int; return ""; }
     public phase Open getString (string) { -arg column: string; return ""; }
 
-    public phase Open close { phase = Closed; }
+    public phase Open close => phase = Closed;
     destructor {}
 }
 
@@ -71,11 +71,11 @@ public scoped class PreparedStatement {
     public phase Ready bindNull { -arg index: int; }
     public phase Ready clearBindings {}
 
-    public phase Ready executeUpdate (int~) { return 0; }
-    public phase Ready executeQuery (ResultSet~) { return new ResultSet; }
+    public phase Ready executeUpdate (int~) => 0;
+    public phase Ready executeQuery (ResultSet~) => new ResultSet;
     public phase Ready reset {}
 
-    public phase Ready close { phase = Closed; }
+    public phase Ready close => phase = Closed;
     destructor {}
 }
 
@@ -89,7 +89,10 @@ public scoped class Transaction {
 
     public phase Active commit (bool~) { phase = Finished; return true; }
     public phase Active rollback (bool~) { phase = Finished; return true; }
-    public phase Active close { phase = Finished; }
+    public phase Active savepoint (bool~) { -arg name: string; return true; }
+    public phase Active rollbackTo (bool~) { -arg name: string; return true; }
+    public phase Active releaseSavepoint (bool~) { -arg name: string; return true; }
+    public phase Active close => phase = Finished;
     destructor {}
 }
 
@@ -101,15 +104,15 @@ public scoped class Connection {
     contract this public Closeable;
     phase Open, Closed;
 
-    public isOpen (bool) { return false; }
+    public isOpen (bool) => false;
     public phase Open execute (int~) { -arg sql: string; return 0; }
     public phase Open query (ResultSet~) { -arg sql: string; return new ResultSet; }
     public phase Open prepare (PreparedStatement~) { -arg sql: string; return new PreparedStatement; }
-    public phase Open beginTransaction (Transaction~) { return new Transaction; }
-    public phase Open lastInsertId (long) { return 0L; }
-    public phase Open changes (int) { return 0; }
+    public phase Open beginTransaction (Transaction~) => new Transaction;
+    public phase Open lastInsertId (long) => 0L;
+    public phase Open changes (int) => 0;
 
-    public phase Open close { phase = Closed; }
+    public phase Open close => phase = Closed;
     destructor {}
 }
 
@@ -119,6 +122,13 @@ public class Database {
     /// Opens a SQLite database at `path` (use `":memory:"` for an in-memory database).
     public class-manage openSqlite (Connection~) {
         -arg path: string = ":memory:";
+        return new Connection;
+    }
+
+    /// Opens a SQLite database with Write-Ahead Logging (WAL) and `PRAGMA synchronous=NORMAL` enabled.
+    public class-manage openSqliteWal (Connection~) {
+        -arg path: string;
+        -arg busyTimeoutMs: int = 5000;
         return new Connection;
     }
 
@@ -138,9 +148,64 @@ public class Database {
         return new Connection;
     }
 
-    /// Opens a database using a connection URL (`"sqlite://app.db"`, `"mysql://user:pass@host:3306/db"`, or `":memory:"`).
+    /// Opens a PostgreSQL connection using explicit host, port, user, password, and database name.
+    public class-manage openPostgres (Connection~) {
+        -arg host: string = "127.0.0.1";
+        -arg port: int = 5432;
+        -arg user: string = "postgres";
+        -arg password: string = "";
+        -arg database: string = "postgres";
+        return new Connection;
+    }
+
+    /// Opens a PostgreSQL connection using a stack-allocated `DbConfig` frame.
+    public class-manage openPostgres (Connection~) {
+        -arg config: DbConfig;
+        return new Connection;
+    }
+
+    /// Opens a database using a connection URL (`"sqlite://app.db"`, `"mysql://user:pass@host:3306/db"`, `"postgres://user:pass@host:5432/db"`, or `":memory:"`).
     public class-manage open (Connection~) {
         -arg url: string;
         return new Connection;
+    }
+}
+
+/// Transaction isolation level constants for declarative transaction management.
+public enum IsolationLevel {
+    READ_UNCOMMITTED;
+    READ_COMMITTED;
+    REPEATABLE_READ;
+    SERIALIZABLE;
+}
+
+/// Callback contract executed inside `Transactions.inTransaction`.
+public lambda-contract TxCallback {
+    embody run (bool) {
+        -arg tx: Transaction;
+    }
+}
+
+/// Declarative transaction helper providing automatic commit/rollback around a `TxCallback`.
+*no-gc
+public class Transactions {
+    public class-manage inTransaction (bool~) {
+        -arg conn: Connection;
+        -arg body: TxCallback;
+
+        when conn {
+            as @Open {
+                scoped tx: Transaction = conn.beginTransaction;
+                ok: bool = body.run <- tx;
+
+                if ok => return tx.commit;
+
+                tx.rollback;
+                return false;
+            }
+            as @Closed => false;
+        };
+
+        return false;
     }
 }

@@ -49,6 +49,10 @@ done
 
 BIN_DIR="$KINET_HOME/bin"
 STDLIB_DIR="$KINET_HOME/stdlib"
+if [[ -z "$KINET_HOME" || "$KINET_HOME" == "/" ]]; then
+  echo "[kinet] Error: unsafe KINET_HOME='$KINET_HOME'" >&2
+  exit 1
+fi
 mkdir -p "$BIN_DIR"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"

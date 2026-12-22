@@ -1,5 +1,7 @@
 #pragma once
 
+#include "kinet/core/Target.hpp"
+#include "kinet/core/KarArchive.hpp"
 #include "kinet/ir/Bytecode.hpp"
 #include "kinet/vm/Heap.hpp"
 #include "kinet/vm/StringFrame.hpp"
@@ -27,6 +29,7 @@ struct VmConfig {
     std::istream* stdinStream = nullptr;
     std::vector<std::string> programArgs{};
     size_t initialGcThreshold = 64;
+    core::TargetSpec target = core::TargetSpec::host();
     std::function<void(VmHeap&, const ir::BytecodeModule&, uint64_t* regs)> initRegs{};
 };
 
@@ -84,6 +87,7 @@ public:
 private:
     struct CallFrame {
         const ir::FunctionChunk* fn = nullptr;
+        uint16_t fnIdx = 0;
         uint32_t base = 0;
         size_t ip = 0;
         size_t arenaBaseDepth = 0;
@@ -116,7 +120,7 @@ private:
                          const VmConfig& config);
 
     template <bool DebugTrace>
-    bool runLoop(const ir::BytecodeModule& module,
+    bool runLoop(ir::BytecodeModule& module,
                  ExecContext& ctx,
                  const VmConfig* config,
                  std::vector<std::string>* outOutput);
@@ -131,20 +135,33 @@ private:
     const std::vector<ir::ReflectMarkEntry>* resolveTargetMarks(const ir::BytecodeModule& module, uint64_t handle) const noexcept;
     uint64_t materializeMarkObject(const ir::BytecodeModule& module, const ir::ReflectMarkEntry& rme);
     void setupBootstrapFrame(const ir::BytecodeModule& module, ExecContext& ctx, size_t bootIdx);
-    bool handleRuntimeHostCall(const ir::BytecodeModule& module,
+    bool linkDynamicModule(ir::BytecodeModule& host,
+                           const ir::BytecodeModule& plugin,
+                           std::vector<std::string>& outLoadedClasses,
+                           std::string& outError);
+    bool handleRuntimeHostCall(ir::BytecodeModule& module,
                                ExecContext& ctx,
                                uint16_t hostId,
                                uint64_t* baseRegs,
                                std::string& outError,
                                ObjectHeader** outException = nullptr);
 
+    struct PrototypeEntry {
+        ObjectHeader* handlerObj = nullptr;
+        uint32_t targetTypeIdx = 0; // 1-based reflectTypes index
+        uint16_t invokeFnIdx = 0xFFFFu;
+    };
+
     ExecContext mainCtx_{};
     std::vector<uint64_t> globals_;
     VmHeap heap_;
     HostCallHandler hostHandler_{};
     std::vector<ir::ReflectTypeEntry> dynReflectTypes_{};
+    std::unordered_map<ObjectHeader*, PrototypeEntry> prototypeHandlers_{};
     std::unique_ptr<ConcurrencyRuntime> rt_{};
     std::unordered_map<std::string, void*> dlHandles_{};
+    std::unordered_map<int64_t, core::KarArchive> karHandles_{};
+    int64_t nextKarHandle_ = 1;
     std::vector<std::string>* activeOutput_ = nullptr;
     const VmConfig* activeConfig_ = nullptr;
     std::istream* activeInput_ = nullptr;

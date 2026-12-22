@@ -76,6 +76,8 @@ private:
     bool isParamStart() const noexcept;
     bool isNullSafeMemberAtCurrent() const noexcept;
     bool isLambdaAtParen() const noexcept;
+    bool isBareLambdaAtBracket() const noexcept;
+    ExprPtr parseBareLambdaExpr();
     bool isTupleUnpackStart() const noexcept;
 
     void parseNamespace(Program& program);
@@ -115,6 +117,7 @@ private:
     static bool isWordToken(const Token& tok) noexcept;
     std::string_view parseHyphenatedWord(bool allowKeywords = false);
     StmtPtr parseBlock();
+    StmtPtr parseBlockOrArrow();
     StmtPtr parseStatement(std::vector<Mark> leadingMarks = {});
     StmtPtr parseVarDecl(bool expectSemicolon = true);
     StmtPtr parseIfStmt();

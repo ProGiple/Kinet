@@ -211,12 +211,14 @@ public:
             }
             cpp << ");\n}\n\n";
             cpp << "void " << cls.name << "_delete(void* self) {\n"
+                << "    if (!self) return;\n"
                 << "    delete static_cast<" << cls.name << "*>(self);\n}\n\n";
 
             for (const auto& m : cls.methods) {
                 cpp << m.retCType << " " << cls.name << "_" << m.name << "(void* self";
                 for (const auto& p : m.params) cpp << ", " << p.cType << " " << p.name;
-                cpp << ") {\n    ";
+                cpp << ") {\n"
+                    << "    if (!self) return" << (m.retKnType != "none" ? " {}" : "") << ";\n    ";
                 if (m.retKnType != "none") cpp << "return ";
                 cpp << "static_cast<" << cls.name << "*>(self)->" << m.name << "(";
                 for (size_t p = 0; p < m.params.size(); ++p) {

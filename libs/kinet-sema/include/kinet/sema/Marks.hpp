@@ -142,6 +142,7 @@ struct MarkDefinition {
     std::string className{};
     std::string namespaceName{};
     std::string kebabName{};
+    std::string fqn{};
     MarkTarget allowedTargets = MarkTarget::Any;
     bool allowMultiple = false;
     bool isRuntime = false;
@@ -161,27 +162,34 @@ struct FinishProcessorContext {
 class MarkRegistry {
 public:
     bool registerDefinition(MarkDefinition def) {
-        if (auto it = byKebab_.find(def.kebabName); it != byKebab_.end()) {
-            if (it->second.namespaceName == def.namespaceName) {
-                return false;
-            }
-            if (auto pit = processors_.find(def.kebabName); pit != processors_.end() && !def.onCompile) {
-                def.onCompile = pit->second;
-            }
-            if (auto bit = batchProcessors_.find(def.kebabName); bit != batchProcessors_.end() && !def.onCompileBatch) {
-                def.onCompileBatch = bit->second;
-            }
-            it->second = std::move(def);
-            return true;
+        def.fqn = def.namespaceName.empty()
+            ? def.kebabName
+            : (def.namespaceName + "." + def.kebabName);
+        if (byFqn_.contains(def.fqn)) {
+            return false;
         }
-        if (auto pit = processors_.find(def.kebabName); pit != processors_.end() && !def.onCompile) {
+        if (auto pit = processors_.find(def.fqn); pit != processors_.end() && !def.onCompile) {
             def.onCompile = pit->second;
+        } else if (auto pit2 = processors_.find(def.kebabName); pit2 != processors_.end() && !def.onCompile) {
+            def.onCompile = pit2->second;
         }
-        if (auto bit = batchProcessors_.find(def.kebabName); bit != batchProcessors_.end() && !def.onCompileBatch) {
+        if (auto bit = batchProcessors_.find(def.fqn); bit != batchProcessors_.end() && !def.onCompileBatch) {
             def.onCompileBatch = bit->second;
+        } else if (auto bit2 = batchProcessors_.find(def.kebabName); bit2 != batchProcessors_.end() && !def.onCompileBatch) {
+            def.onCompileBatch = bit2->second;
         }
-        std::string key = def.kebabName;
-        byKebab_.emplace(std::move(key), std::move(def));
+
+        const std::string fqnKey = def.fqn;
+        const std::string kebabKey = def.kebabName;
+        auto& cands = byKebabMulti_[kebabKey];
+        cands.push_back(fqnKey);
+        byFqn_.emplace(fqnKey, std::move(def));
+
+        // Keep byKebab_ populated for single-definition or core marks for legacy find() callers.
+        const auto& stored = byFqn_.at(fqnKey);
+        if (cands.size() == 1 || stored.namespaceName == "kinet.core") {
+            byKebabToFqn_[kebabKey] = fqnKey;
+        }
         return true;
     }
 
@@ -189,6 +197,16 @@ public:
                       std::function<void(MarkProcessorContext&)> callback) {
         const std::string key = pascalToKebab(kebabOrPascalName);
         processors_[key] = callback;
+        if (auto fit = byFqn_.find(key); fit != byFqn_.end()) {
+            fit->second.onCompile = callback;
+        }
+        if (auto cit = byKebabMulti_.find(key); cit != byKebabMulti_.end()) {
+            for (const auto& fqn : cit->second) {
+                if (auto fit = byFqn_.find(fqn); fit != byFqn_.end()) {
+                    fit->second.onCompile = callback;
+                }
+            }
+        }
         if (MarkDefinition* def = findMutable(key)) {
             def->onCompile = std::move(callback);
         }
@@ -198,21 +216,52 @@ public:
                            std::function<void(MarkProcessorContext&)> callback) {
         const std::string key = pascalToKebab(kebabOrPascalName);
         batchProcessors_[key] = callback;
+        if (auto fit = byFqn_.find(key); fit != byFqn_.end()) {
+            fit->second.onCompileBatch = callback;
+        }
+        if (auto cit = byKebabMulti_.find(key); cit != byKebabMulti_.end()) {
+            for (const auto& fqn : cit->second) {
+                if (auto fit = byFqn_.find(fqn); fit != byFqn_.end()) {
+                    fit->second.onCompileBatch = callback;
+                }
+            }
+        }
         if (MarkDefinition* def = findMutable(key)) {
             def->onCompileBatch = std::move(callback);
         }
     }
 
-    const MarkDefinition* find(std::string_view kebabName) const noexcept {
-        if (auto it = byKebab_.find(kebabName); it != byKebab_.end()) {
+    const MarkDefinition* find(std::string_view kebabOrFqn) const noexcept {
+        if (kebabOrFqn.find('.') != std::string_view::npos) {
+            return findByFqn(kebabOrFqn);
+        }
+        if (auto it = byKebabToFqn_.find(kebabOrFqn); it != byKebabToFqn_.end()) {
+            return findByFqn(it->second);
+        }
+        return nullptr;
+    }
+
+    const MarkDefinition* findByFqn(std::string_view fqn) const noexcept {
+        if (auto it = byFqn_.find(fqn); it != byFqn_.end()) {
             return &it->second;
         }
         return nullptr;
     }
 
-    MarkDefinition* findMutable(std::string_view kebabName) noexcept {
-        if (auto it = byKebab_.find(kebabName); it != byKebab_.end()) {
+    const std::vector<std::string>* findCandidates(std::string_view kebabName) const noexcept {
+        if (auto it = byKebabMulti_.find(kebabName); it != byKebabMulti_.end()) {
             return &it->second;
+        }
+        return nullptr;
+    }
+
+    MarkDefinition* findMutable(std::string_view kebabOrFqn) noexcept {
+        if (kebabOrFqn.find('.') != std::string_view::npos) {
+            if (auto it = byFqn_.find(kebabOrFqn); it != byFqn_.end()) return &it->second;
+            return nullptr;
+        }
+        if (auto it = byKebabToFqn_.find(kebabOrFqn); it != byKebabToFqn_.end()) {
+            if (auto fit = byFqn_.find(it->second); fit != byFqn_.end()) return &fit->second;
         }
         return nullptr;
     }
@@ -234,7 +283,9 @@ public:
     }
 
 private:
-    std::unordered_map<std::string, MarkDefinition, TransparentStringHash, std::equal_to<>> byKebab_;
+    std::unordered_map<std::string, std::string, TransparentStringHash, std::equal_to<>> byKebabToFqn_;
+    std::unordered_map<std::string, MarkDefinition, TransparentStringHash, std::equal_to<>> byFqn_;
+    std::unordered_map<std::string, std::vector<std::string>, TransparentStringHash, std::equal_to<>> byKebabMulti_;
     std::unordered_map<std::string, std::function<void(MarkProcessorContext&)>, TransparentStringHash, std::equal_to<>> processors_;
     std::unordered_map<std::string, std::function<void(MarkProcessorContext&)>, TransparentStringHash, std::equal_to<>> batchProcessors_;
     std::vector<std::function<void(FinishProcessorContext&)>> finishProcessors_;

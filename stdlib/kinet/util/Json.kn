@@ -15,167 +15,237 @@ public enum JsonType {
 /// Validates syntax with a recursive-descent scanner (`isValid`) and extracts top-level string/int/bool fields without heap-allocating a DOM tree.
 *no-gc
 public class Json {
+    // === String Escaping ===
+
     public class-manage escape (string) {
         -arg s: string;
+
         n: int = s.len;
-        if n == 0 { return ""; }
+        if n == 0 => return "";
+
         scoped parts = new string[n * 2];
         count: int = 0;
         last: int = 0;
+
         for i in 0 ..< n {
-            ch: string = s.charAt <- i;
+            code: int = s.charCodeAt <- i;
             esc: string = "";
-            if ch == "\"" { esc = "\\\""; }
-            else-if ch == "\\" { esc = "\\\\"; }
-            else-if ch == "\n" { esc = "\\n"; }
-            else-if ch == "\r" { esc = "\\r"; }
-            else-if ch == "\t" { esc = "\\t"; }
+
+            if code == 34 => esc = "\\\"";
+            else-if code == 92 => esc = "\\\\";
+            else-if code == 8 => esc = "\\b";
+            else-if code == 12 => esc = "\\f";
+            else-if code == 10 => esc = "\\n";
+            else-if code == 13 => esc = "\\r";
+            else-if code == 9 => esc = "\\t";
+            else-if code < 32 {
+                hex: string = "0123456789abcdef";
+                hi: int = (code >> 4) & 15;
+                lo: int = code & 15;
+                esc = "\\u00" + (hex.charAt <- hi) + (hex.charAt <- lo);
+            }
+
             if esc.len > 0 {
                 if i > last {
                     parts[count] = s.substring <- last, i;
                     count += 1;
                 }
+
                 parts[count] = esc;
                 count += 1;
                 last = i + 1;
             }
         }
-        if count == 0 { return s; }
+
+        if count == 0 => return s;
+
         if last < n {
             parts[count] = s.substring <- last, n;
             count += 1;
         }
+
+        // Pairwise reduction keeps concatenation O(n log n) instead of O(n^2)
         while count > 1 do {
             outIdx: int = 0;
             i: int = 0;
+
             while i + 1 < count do {
                 parts[outIdx] = parts[i] + parts[i + 1];
                 outIdx += 1;
                 i += 2;
             }
+
             if i < count {
                 parts[outIdx] = parts[i];
                 outIdx += 1;
             }
+
             count = outIdx;
         }
+
         return parts[0];
     }
 
+    // === Scanner Helpers ===
+
     class-manage isWhitespace (bool) {
         -arg code: int;
+
         return code == 32 || code == 9 || code == 10 || code == 13;
     }
 
     class-manage isDigit (bool) {
         -arg code: int;
+
         return code >= 48 && code <= 57;
     }
 
     class-manage skipWhitespace (int) {
         -arg raw: string;
         -arg pos: int;
+
         n: int = raw.len;
         p: int = pos;
-        while p < n && (Json.isWhitespace <- (raw.charCodeAt <- p)) do {
-            p = p + 1;
-        }
+
+        while p < n && (Json.isWhitespace <- raw.charCodeAt <- p) do => p = p + 1;
+
         return p;
     }
 
     class-manage skipString (int) {
         -arg raw: string;
         -arg pos: int;
+
         n: int = raw.len;
-        if pos >= n || (raw.charCodeAt <- pos) != 34 { return -1; }
+        if pos >= n || (raw.charCodeAt <- pos) != 34 => return -1;
+
         p: int = pos + 1;
+
         while p < n do {
             c: int = raw.charCodeAt <- p;
-            if c == 92 {
-                p = p + 2;
-            } else {
-                if c == 34 {
-                    return p + 1;
-                } else {
-                    p = p + 1;
-                }
-            }
+
+            if c < 32 => return -1;
+            if c == 92 => p = p + 2;
+            else-if c == 34 => return p + 1;
+            else => p = p + 1;
         }
+
         return -1;
     }
 
     class-manage skipNumber (int) {
         -arg raw: string;
         -arg pos: int;
+
         n: int = raw.len;
         p: int = pos;
-        if p < n && (raw.charCodeAt <- p) == 45 { p = p + 1; }
-        if p >= n || !(Json.isDigit <- (raw.charCodeAt <- p)) { return -1; }
-        while p < n && (Json.isDigit <- (raw.charCodeAt <- p)) do { p = p + 1; }
+
+        if p < n && (raw.charCodeAt <- p) == 45 => p = p + 1;
+        if p >= n || !(Json.isDigit <- raw.charCodeAt <- p) => return -1;
+
+        if raw.charCodeAt <- p .. == 48 {
+            p = p + 1;
+            if p < n && (Json.isDigit <- raw.charCodeAt <- p) => return -1;
+        } else {
+            while p < n && (Json.isDigit <- raw.charCodeAt <- p) do => p = p + 1;
+        }
+
         if p < n && (raw.charCodeAt <- p) == 46 {
             p = p + 1;
-            if p >= n || !(Json.isDigit <- (raw.charCodeAt <- p)) { return -1; }
-            while p < n && (Json.isDigit <- (raw.charCodeAt <- p)) do { p = p + 1; }
+            if p >= n || !(Json.isDigit <- raw.charCodeAt <- p) => return -1;
+
+            while p < n && (Json.isDigit <- raw.charCodeAt <- p) do => p = p + 1;
         }
-        if p < n && ((raw.charCodeAt <- p) == 101 || (raw.charCodeAt <- p) == 69) {
+
+        if p < n && (raw.charCodeAt <- p .. == 101 || (raw.charCodeAt <- p) == 69) {
             p = p + 1;
-            if p < n && ((raw.charCodeAt <- p) == 43 || (raw.charCodeAt <- p) == 45) { p = p + 1; }
-            if p >= n || !(Json.isDigit <- (raw.charCodeAt <- p)) { return -1; }
-            while p < n && (Json.isDigit <- (raw.charCodeAt <- p)) do { p = p + 1; }
+            if p < n && (raw.charCodeAt <- p .. == 43 || (raw.charCodeAt <- p) == 45) => p = p + 1;
+            if p >= n || !(Json.isDigit <- raw.charCodeAt <- p) => return -1;
+
+            while p < n && (Json.isDigit <- raw.charCodeAt <- p) do => p = p + 1;
         }
+
         return p;
     }
 
     class-manage skipValue (int) {
         -arg raw: string;
         -arg pos: int;
+
+        return Json.skipValueDepth <- raw, pos, 0;
+    }
+
+    class-manage skipValueDepth (int) {
+        -arg raw: string;
+        -arg pos: int;
+        -arg depth: int;
+
+        if depth > 128 => return -1;
+
         p: int = Json.skipWhitespace <- raw, pos;
         n: int = raw.len;
-        if p >= n { return -1; }
+        if p >= n => return -1;
+
         c: int = raw.charCodeAt <- p;
-        if c == 34 { return Json.skipString <- raw, p; }
-        if c == 45 || (Json.isDigit <- c) { return Json.skipNumber <- raw, p; }
-        if p + 4 <= n && (raw.substring <- p, p + 4) == "true" { return p + 4; }
-        if p + 5 <= n && (raw.substring <- p, p + 5) == "false" { return p + 5; }
-        if p + 4 <= n && (raw.substring <- p, p + 4) == "null" { return p + 4; }
+
+        if c == 34 => return Json.skipString <- raw, p;
+        if c == 45 || (Json.isDigit <- c) => return Json.skipNumber <- raw, p;
+        if p + 4 <= n && (raw.substring <- p, p + 4) == "true" => return p + 4;
+        if p + 5 <= n && (raw.substring <- p, p + 5) == "false" => return p + 5;
+        if p + 4 <= n && (raw.substring <- p, p + 4) == "null" => return p + 4;
+
         if c == 91 {
             p = Json.skipWhitespace <- raw, p + 1;
-            if p < n && (raw.charCodeAt <- p) == 93 { return p + 1; }
+            if p < n && (raw.charCodeAt <- p) == 93 => return p + 1;
+
             while true do {
-                p = Json.skipValue <- raw, p;
-                if p < 0 { return -1; }
+                p = Json.skipValueDepth <- raw, p, depth + 1;
+                if p < 0 => return -1;
+
                 p = Json.skipWhitespace <- raw, p;
-                if p >= n { return -1; }
-                if (raw.charCodeAt <- p) == 93 { return p + 1; }
-                if (raw.charCodeAt <- p) != 44 { return -1; }
+                if p >= n => return -1;
+                if raw.charCodeAt <- p .. == 93 => return p + 1;
+                if raw.charCodeAt <- p .. != 44 => return -1;
+
                 p = p + 1;
             }
         }
+
         if c == 123 {
             p = Json.skipWhitespace <- raw, p + 1;
-            if p < n && (raw.charCodeAt <- p) == 125 { return p + 1; }
+            if p < n && (raw.charCodeAt <- p) == 125 => return p + 1;
+
             while true do {
                 p = Json.skipWhitespace <- raw, p;
                 p = Json.skipString <- raw, p;
-                if p < 0 { return -1; }
+                if p < 0 => return -1;
+
                 p = Json.skipWhitespace <- raw, p;
-                if p >= n || (raw.charCodeAt <- p) != 58 { return -1; }
-                p = Json.skipValue <- raw, p + 1;
-                if p < 0 { return -1; }
+                if p >= n || (raw.charCodeAt <- p) != 58 => return -1;
+
+                p = Json.skipValueDepth <- raw, p + 1, depth + 1;
+                if p < 0 => return -1;
+
                 p = Json.skipWhitespace <- raw, p;
-                if p >= n { return -1; }
-                if (raw.charCodeAt <- p) == 125 { return p + 1; }
-                if (raw.charCodeAt <- p) != 44 { return -1; }
+                if p >= n => return -1;
+                if raw.charCodeAt <- p .. == 125 => return p + 1;
+                if raw.charCodeAt <- p .. != 44 => return -1;
+
                 p = p + 1;
             }
         }
+
         return -1;
     }
 
+    // === Validation & Field Extraction ===
+
     public class-manage isValid (bool) {
         -arg raw: string;
+
         endPos: int = Json.skipValue <- raw, 0;
-        if endPos < 0 { return false; }
+        if endPos < 0 => return false;
+
         tail: int = Json.skipWhitespace <- raw, endPos;
         return tail == raw.len;
     }
@@ -183,67 +253,141 @@ public class Json {
     class-manage findFieldStart (int) {
         -arg raw: string;
         -arg key: string;
+
         n: int = raw.len;
         p: int = Json.skipWhitespace <- raw, 0;
-        if p >= n || (raw.charCodeAt <- p) != 123 { return -1; }
+        if p >= n || (raw.charCodeAt <- p) != 123 => return -1;
+
         p = Json.skipWhitespace <- raw, p + 1;
-        if p < n && (raw.charCodeAt <- p) == 125 { return -1; }
+        if p < n && (raw.charCodeAt <- p) == 125 => return -1;
+
         while p < n do {
             p = Json.skipWhitespace <- raw, p;
-            if p >= n || (raw.charCodeAt <- p) != 34 { return -1; }
+            if p >= n || (raw.charCodeAt <- p) != 34 => return -1;
+
             kEnd: int = Json.skipString <- raw, p;
-            if kEnd < 0 { return -1; }
+            if kEnd < 0 => return -1;
+
             kName: string = raw.substring <- p + 1, kEnd - 1;
             p = Json.skipWhitespace <- raw, kEnd;
-            if p >= n || (raw.charCodeAt <- p) != 58 { return -1; }
+            if p >= n || (raw.charCodeAt <- p) != 58 => return -1;
+
             vStart: int = Json.skipWhitespace <- raw, p + 1;
-            if kName == key { return vStart; }
+            if kName == key => return vStart;
+
             vEnd: int = Json.skipValue <- raw, vStart;
-            if vEnd < 0 { return -1; }
+            if vEnd < 0 => return -1;
+
             p = Json.skipWhitespace <- raw, vEnd;
-            if p >= n || (raw.charCodeAt <- p) != 44 { return -1; }
+            if p >= n || (raw.charCodeAt <- p) != 44 => return -1;
+
             p = p + 1;
         }
+
         return -1;
     }
 
     public class-manage getString (string) {
         -arg raw: string;
         -arg key: string;
+
         vs: int = Json.findFieldStart <- raw, key;
-        if vs < 0 || (raw.charCodeAt <- vs) != 34 { return ""; }
+        if vs < 0 || (raw.charCodeAt <- vs) != 34 => return "";
+
         ve: int = Json.skipString <- raw, vs;
-        if ve < 0 { return ""; }
-        return raw.substring <- vs + 1, ve - 1;
+        if ve < 0 => return "";
+
+        slice: string = raw.substring <- vs + 1, ve - 1;
+        n: int = slice.len;
+        if n == 0 || (slice.indexOf <- "\\") < 0 => return slice;
+
+        scoped parts = new string[n];
+        count: int = 0;
+        last: int = 0;
+        i: int = 0;
+        while i < n do {
+            if (slice.charCodeAt <- i) == 92 && i + 1 < n {
+                if i > last {
+                    parts[count] = slice.substring <- last, i;
+                    count += 1;
+                }
+                nx: int = slice.charCodeAt <- i + 1;
+                rep: string = slice.substring <- i + 1, i + 2;
+                if nx == 34 => rep = "\"";
+                else-if nx == 92 => rep = "\\";
+                else-if nx == 47 => rep = "/";
+                else-if nx == 98 => rep = "\b";
+                else-if nx == 102 => rep = "\f";
+                else-if nx == 110 => rep = "\n";
+                else-if nx == 114 => rep = "\r";
+                else-if nx == 116 => rep = "\t";
+                parts[count] = rep;
+                count += 1;
+                i += 2;
+                last = i;
+            } else {
+                i += 1;
+            }
+        }
+        if count == 0 => return slice;
+        if last < n {
+            parts[count] = slice.substring <- last, n;
+            count += 1;
+        }
+        while count > 1 do {
+            outIdx: int = 0;
+            j: int = 0;
+            while j + 1 < count do {
+                parts[outIdx] = parts[j] + parts[j + 1];
+                outIdx += 1;
+                j += 2;
+            }
+            if j < count {
+                parts[outIdx] = parts[j];
+                outIdx += 1;
+            }
+            count = outIdx;
+        }
+        return parts[0];
     }
 
     public class-manage getInt (int) {
         -arg raw: string;
         -arg key: string;
+
         vs: int = Json.findFieldStart <- raw, key;
-        if vs < 0 { return 0; }
+        if vs < 0 => return 0;
+
         n: int = raw.len;
         p: int = vs;
         neg: bool = false;
+
         if p < n && (raw.charCodeAt <- p) == 45 {
             neg = true;
             p = p + 1;
         }
+
         acc: int = 0;
-        while p < n && (Json.isDigit <- (raw.charCodeAt <- p)) do {
+
+        while p < n && (Json.isDigit <- raw.charCodeAt <- p) do {
             acc = acc * 10 + ((raw.charCodeAt <- p) - 48);
             p = p + 1;
         }
-        if neg { return -acc; }
+
+        if neg => return -acc;
         return acc;
     }
 
     public class-manage getBool (bool) {
         -arg raw: string;
         -arg key: string;
+
         vs: int = Json.findFieldStart <- raw, key;
-        if vs < 0 { return false; }
-        if vs + 4 <= raw.len && (raw.substring <- vs, vs + 4) == "true" { return true; }
-        return false;
+        if vs < 0 || vs + 4 > raw.len => return false;
+        if raw.substring <- vs, vs + 4 .. != "true" => return false;
+
+        if vs + 4 == raw.len => return true;
+        next: int = raw.charCodeAt <- vs + 4;
+        return Json.isWhitespace <- next .. || next == 44 || next == 125 || next == 93;
     }
 }

@@ -11,6 +11,17 @@
 #include <string_view>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 namespace kinet::core {
 
 struct PackageSpec {
@@ -46,14 +57,107 @@ inline std::string toLowerAscii(std::string_view s) {
     return out;
 }
 
-inline std::string shellQuoteArg(std::string_view arg) {
-    std::string out = "'";
-    for (const char ch : arg) {
-        if (ch == '\'') out += "'\\''";
-        else out.push_back(ch);
+inline bool isSafeRelativePath(std::string_view p) {
+    if (p.empty() || p.front() == '/' || p.front() == '\\') return false;
+    if (p.find('\0') != std::string_view::npos || p.find('\\') != std::string_view::npos) return false;
+    if (p.size() >= 2 && std::isalpha(static_cast<unsigned char>(p[0])) && p[1] == ':') return false;
+    size_t s = 0;
+    while (s <= p.size()) {
+        const size_t sl = p.find('/', s);
+        const std::string_view seg = (sl == std::string_view::npos) ? p.substr(s) : p.substr(s, sl - s);
+        if (seg == "..") return false;
+        if (sl == std::string_view::npos) break;
+        s = sl + 1;
     }
-    out.push_back('\'');
-    return out;
+    return true;
+}
+
+inline bool isSafeGitRef(std::string_view ref) {
+    if (ref.empty() || ref.front() == '-') return false;
+    for (unsigned char c : ref) {
+        if (c <= 0x20 || c == 0x7F || c == '\\') return false;
+    }
+    return ref.find("..") == std::string_view::npos;
+}
+
+inline bool isPathWithinBase(const std::filesystem::path& base, const std::filesystem::path& target) {
+    std::error_code ec;
+    const std::filesystem::path cBase = std::filesystem::weakly_canonical(base, ec);
+    if (ec) return false;
+    const std::filesystem::path cTarget = std::filesystem::weakly_canonical(target, ec);
+    if (ec) return false;
+    auto bIt = cBase.begin();
+    auto tIt = cTarget.begin();
+    for (; bIt != cBase.end(); ++bIt, ++tIt) {
+        if (tIt == cTarget.end() || *tIt != *bIt) return false;
+    }
+    return true;
+}
+
+inline bool runProcessNoShell(const std::vector<std::string>& args) {
+    if (args.empty()) return false;
+#ifdef _WIN32
+    auto quoteWinArg = [](std::string_view arg) -> std::string {
+        std::string out = "\"";
+        size_t bs = 0;
+        for (char c : arg) {
+            if (c == '\\') {
+                ++bs;
+            } else if (c == '"') {
+                out.append(bs * 2 + 1, '\\');
+                out.push_back('"');
+                bs = 0;
+            } else {
+                out.append(bs, '\\');
+                bs = 0;
+                out.push_back(c);
+            }
+        }
+        out.append(bs * 2, '\\');
+        out.push_back('"');
+        return out;
+    };
+    std::string cmdLine;
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (i > 0) cmdLine.push_back(' ');
+        cmdLine += quoteWinArg(args[i]);
+    }
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessA(nullptr, cmdLine.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        return false;
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exitCode = 1;
+    GetExitCodeProcess(pi.hProcess, &exitCode);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return exitCode == 0;
+#else
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 1);
+    for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+    argv.push_back(nullptr);
+
+    const pid_t pid = fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+        const int devNull = ::open("/dev/null", O_WRONLY | O_CLOEXEC);
+        if (devNull >= 0) {
+            dup2(devNull, STDOUT_FILENO);
+            dup2(devNull, STDERR_FILENO);
+            ::close(devNull);
+        }
+        execvp(argv[0], argv.data());
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return false;
+    }
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+#endif
 }
 
 inline std::filesystem::path getKinetHomeDir() {
@@ -101,14 +205,22 @@ inline std::vector<std::string> loadTrustedPrefixes(bool forceRefresh = false) {
         const std::string url = (urlEnv && *urlEnv)
             ? std::string(urlEnv)
             : "https://raw.githubusercontent.com/ProGiple/kinet-registry/main/trusted.txt";
-        std::filesystem::create_directories(cacheFile.parent_path(), ec);
-        const std::filesystem::path tmpFile = cacheFile.string() + ".tmp";
-        const std::string cmd = "curl -fsSL --max-time 3 " + shellQuoteArg(url) +
-                                " -o " + shellQuoteArg(tmpFile.string()) + " >/dev/null 2>&1";
-        if (std::system(cmd.c_str()) == 0 && std::filesystem::exists(tmpFile, ec)) {
-            std::filesystem::rename(tmpFile, cacheFile, ec);
-        } else {
-            std::filesystem::remove(tmpFile, ec);
+        if (toLowerAscii(url).starts_with("https://")) {
+            std::filesystem::create_directories(cacheFile.parent_path(), ec);
+#ifdef _WIN32
+            const std::string tmpSuffix = ".tmp." + std::to_string(GetCurrentProcessId());
+#else
+            const std::string tmpSuffix = ".tmp." + std::to_string(::getpid());
+#endif
+            const std::filesystem::path tmpFile = cacheFile.string() + tmpSuffix;
+            const std::vector<std::string> curlArgs = {
+                "curl", "-fsSL", "--max-time", "3", "-o", tmpFile.string(), "--", url
+            };
+            if (runProcessNoShell(curlArgs) && std::filesystem::exists(tmpFile, ec)) {
+                std::filesystem::rename(tmpFile, cacheFile, ec);
+            } else {
+                std::filesystem::remove(tmpFile, ec);
+            }
         }
     }
 
@@ -184,20 +296,27 @@ inline std::string ensureGitSuffix(std::string url) {
 inline bool isExplicitlyAllowedByRepos(std::string_view urlOrOwnerRepo,
                                        const std::vector<std::string>& repositories) {
     const std::string lowTarget = toLowerAscii(urlOrOwnerRepo);
+    if (lowTarget.find("..") != std::string::npos || lowTarget.find('@') != std::string::npos) return false;
+    auto matchesPrefix = [](std::string_view target, std::string_view prefix) -> bool {
+        if (prefix.empty() || !target.starts_with(prefix)) return false;
+        return target.size() == prefix.size() || target[prefix.size()] == '/' || prefix.back() == '/';
+    };
     for (const auto& r : repositories) {
         const std::string norm = toLowerAscii(normalizeRepoBaseUrl(r));
         if (norm.empty()) continue;
-        if (lowTarget.starts_with(norm) || norm.find(lowTarget) != std::string::npos) {
+        if (matchesPrefix(lowTarget, norm)) {
             return true;
         }
-        // Host-level repository (e.g., "https://github.com" or "github") allows owner/repo specs.
+        // Host-level repository (e.g., "https://github.com" or "github") allows owner/repo specs on that host.
         if (norm == "https://github.com" || norm == "https://gitlab.com" || norm == "https://bitbucket.org") {
-            return true;
+            if (lowTarget.starts_with(norm + "/") || lowTarget.find("://") == std::string::npos) {
+                return true;
+            }
         }
         if (norm.starts_with("https://github.com/")) {
             const std::string org = norm.substr(19);
-            if (!org.empty() && (lowTarget.starts_with(org + "/") ||
-                                 lowTarget.starts_with("https://github.com/" + org + "/"))) {
+            if (!org.empty() && (matchesPrefix(lowTarget, org) ||
+                                 matchesPrefix(lowTarget, "https://github.com/" + org))) {
                 return true;
             }
         }
@@ -218,19 +337,19 @@ inline std::optional<std::filesystem::path> findInLocalRepo(std::string_view bas
     }
 
     // 1. Maven-style .m2 path: ~/.kinet/repo/<name>/<version>/<name>-<version>.kar (or dir)
-    if (!ref.empty() && !pkgName.empty()) {
+    if (!ref.empty() && !pkgName.empty() && isSafeRelativePath(pkgName) && isSafeRelativePath(ref)) {
         const std::filesystem::path karFile = repoDir / pkgName / ref / (pkgName + "-" + std::string(ref) + ".kar");
-        if (std::filesystem::is_regular_file(karFile, ec)) return karFile;
+        if (isPathWithinBase(repoDir, karFile) && std::filesystem::is_regular_file(karFile, ec)) return karFile;
         const std::filesystem::path verDir = repoDir / pkgName / ref;
-        if (std::filesystem::is_directory(verDir, ec)) return verDir;
+        if (isPathWithinBase(repoDir, verDir) && std::filesystem::is_directory(verDir, ec)) return verDir;
     }
 
     // 2. CacheKey path: ~/.kinet/repo/<cacheKey>.kar or ~/.kinet/repo/<cacheKey>
-    if (!cacheKey.empty()) {
+    if (!cacheKey.empty() && isSafeRelativePath(cacheKey)) {
         const std::filesystem::path keyKar = repoDir / (std::string(cacheKey) + ".kar");
-        if (std::filesystem::is_regular_file(keyKar, ec)) return keyKar;
+        if (isPathWithinBase(repoDir, keyKar) && std::filesystem::is_regular_file(keyKar, ec)) return keyKar;
         const std::filesystem::path keyDir = repoDir / cacheKey;
-        if (std::filesystem::is_directory(keyDir, ec)) return keyDir;
+        if (isPathWithinBase(repoDir, keyDir) && std::filesystem::is_directory(keyDir, ec)) return keyDir;
     }
     return std::nullopt;
 }
@@ -298,9 +417,8 @@ inline PackageSpec parsePackageSpec(std::string_view raw,
         }
     }
 
-    // 3. Direct Git/HTTPS/SSH URL: https://..., http://..., ssh://..., git@...
-    if (base.starts_with("https://") || base.starts_with("http://") ||
-        base.starts_with("ssh://") || base.starts_with("git@")) {
+    // 3. Direct Git/HTTPS/SSH URL: https://..., ssh://..., git@...
+    if (base.starts_with("https://") || base.starts_with("ssh://") || base.starts_with("git@")) {
         spec.ref = ref;
         spec.cacheKey = sanitizeCacheKey(base + (ref.empty() ? "" : "_" + ref));
         if (auto cached = findInLocalRepo(base, ref, spec.cacheKey)) {
@@ -366,10 +484,14 @@ inline PackageSpec parsePackageSpec(std::string_view raw,
         spec.resolvedLocal = *cached;
         return spec;
     }
-    if (!repositories.empty()) {
+    if (!repositories.empty() && isSafeRelativePath(base)) {
         for (const auto& repo : repositories) {
             const std::string norm = normalizeRepoBaseUrl(repo);
             if (norm.empty()) continue;
+            const std::string lowNorm = toLowerAscii(norm);
+            if (!lowNorm.starts_with("https://") && !lowNorm.starts_with("ssh://") && !lowNorm.starts_with("git@")) {
+                continue;
+            }
             spec.isRemote = true;
             spec.gitUrl = ensureGitSuffix(norm + "/" + base);
             spec.ref = ref;
@@ -410,13 +532,26 @@ inline bool fetchRemotePackage(const PackageSpec& spec,
                                std::filesystem::is_directory(pkgDir, ec);
 
     auto finishPath = [&]() -> bool {
+        if (!spec.subpath.empty() && !isSafeRelativePath(spec.subpath)) {
+            errorOut = "Unsafe package subpath: " + spec.subpath;
+            return false;
+        }
         resolvedPathOut = spec.subpath.empty() ? pkgDir : (pkgDir / spec.subpath);
+        if (!isPathWithinBase(pkgDir, resolvedPathOut)) {
+            errorOut = "Package subpath escapes package directory: " + spec.subpath;
+            return false;
+        }
         if (!std::filesystem::exists(resolvedPathOut, ec)) {
             errorOut = "Package path not found after fetch: " + resolvedPathOut.string();
             return false;
         }
         return true;
     };
+
+    if (!spec.ref.empty() && !isSafeGitRef(spec.ref)) {
+        errorOut = "Invalid git ref in package spec: " + spec.ref;
+        return false;
+    }
 
     if (alreadyExists && !forceUpdate) {
         return finishPath();
@@ -429,9 +564,7 @@ inline bool fetchRemotePackage(const PackageSpec& spec,
                       << " -> " << pkgDir.string() << "\n";
         }
         if (spec.ref.empty() && std::filesystem::exists(pkgDir / ".git", ec)) {
-            const std::string pullCmd =
-                "git -C " + shellQuoteArg(pkgDir.string()) + " pull --ff-only >/dev/null 2>&1";
-            if (std::system(pullCmd.c_str()) == 0) {
+            if (runProcessNoShell({"git", "-C", pkgDir.string(), "pull", "--ff-only"})) {
                 return finishPath();
             }
         }
@@ -452,23 +585,14 @@ inline bool fetchRemotePackage(const PackageSpec& spec,
 
     bool cloned = false;
     if (spec.ref.empty()) {
-        const std::string cmd =
-            "git clone --depth 1 " + shellQuoteArg(spec.gitUrl) + " " + shellQuoteArg(pkgDir.string()) +
-            " >/dev/null 2>&1";
-        cloned = (std::system(cmd.c_str()) == 0);
+        cloned = runProcessNoShell({"git", "-c", "protocol.file.allow=never", "clone", "--depth", "1", "--", spec.gitUrl, pkgDir.string()});
     } else {
-        const std::string branchCmd =
-            "git clone --depth 1 --branch " + shellQuoteArg(spec.ref) + " " +
-            shellQuoteArg(spec.gitUrl) + " " + shellQuoteArg(pkgDir.string()) +
-            " >/dev/null 2>&1";
-        cloned = (std::system(branchCmd.c_str()) == 0);
+        cloned = runProcessNoShell({"git", "-c", "protocol.file.allow=never", "clone", "--depth", "1", "--branch", spec.ref, "--", spec.gitUrl, pkgDir.string()});
         if (!cloned) {
             std::filesystem::remove_all(pkgDir, ec);
-            const std::string fullCmd =
-                "git clone " + shellQuoteArg(spec.gitUrl) + " " + shellQuoteArg(pkgDir.string()) +
-                " >/dev/null 2>&1 && git -C " + shellQuoteArg(pkgDir.string()) +
-                " checkout " + shellQuoteArg(spec.ref) + " >/dev/null 2>&1";
-            cloned = (std::system(fullCmd.c_str()) == 0);
+            if (runProcessNoShell({"git", "-c", "protocol.file.allow=never", "clone", "--", spec.gitUrl, pkgDir.string()})) {
+                cloned = runProcessNoShell({"git", "-C", pkgDir.string(), "checkout", "--", spec.ref});
+            }
         }
     }
 

@@ -13,10 +13,10 @@ public class Console {
         lock -arg value: any;
     }
 
-    public class-manage read (string) { return ""; }
-    public class-manage readLine (string) { return ""; }
-    public class-manage readInt (int) { return 0; }
-    public class-manage readLong (long) { return 0L; }
-    public class-manage readDouble (double) { return 0.0; }
-    public class-manage readBool (bool) { return false; }
+    public class-manage read (string) => "";
+    public class-manage readLine (string) => "";
+    public class-manage readInt (int) => 0;
+    public class-manage readLong (long) => 0L;
+    public class-manage readDouble (double) => 0.0;
+    public class-manage readBool (bool) => false;
 }
