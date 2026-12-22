@@ -22,17 +22,17 @@ struct MethodSig;
 struct ParamSig;
 struct LocalSymbol;
 
-inline std::string pascalToKebab(std::string_view pascal) {
+inline std::string pascalToKebab(std::string_view name) {
     std::string out;
-    out.reserve(pascal.size() + 4);
-    for (size_t i = 0; i < pascal.size(); ++i) {
-        const auto c = static_cast<unsigned char>(pascal[i]);
+    out.reserve(name.size() + 4);
+    for (size_t i = 0; i < name.size(); ++i) {
+        const auto c = static_cast<unsigned char>(name[i]);
         if (std::isupper(c) != 0) {
             if (i > 0) {
-                const auto prev = static_cast<unsigned char>(pascal[i - 1]);
+                const auto prev = static_cast<unsigned char>(name[i - 1]);
                 const bool prevLowerOrDigit = (std::islower(prev) != 0 || std::isdigit(prev) != 0);
-                const bool nextLower = (i + 1 < pascal.size() &&
-                                        std::islower(static_cast<unsigned char>(pascal[i + 1])) != 0);
+                const bool nextLower = (i + 1 < name.size() &&
+                                        std::islower(static_cast<unsigned char>(name[i + 1])) != 0);
                 if (prevLowerOrDigit || (std::isupper(prev) != 0 && nextLower)) {
                     out.push_back('-');
                 }

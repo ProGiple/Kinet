@@ -598,7 +598,13 @@ VirtualMachine::VirtualMachine()
 
 VirtualMachine::~VirtualMachine() {
     for (auto& [path, handle] : dlHandles_) {
-        if (handle) dlclose(handle);
+        if (handle) {
+#ifdef _WIN32
+            FreeLibrary(static_cast<HMODULE>(handle));
+#else
+            dlclose(handle);
+#endif
+        }
     }
 }
 
@@ -2636,10 +2642,10 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
         return (idx < globals_.size()) ? globals_[idx] : 0u;
     };
 
-    auto toKebab = [](std::string_view pascal) -> std::string {
+    auto toKebab = [](std::string_view name) -> std::string {
         std::string out;
-        for (size_t i = 0; i < pascal.size(); ++i) {
-            const unsigned char c = static_cast<unsigned char>(pascal[i]);
+        for (size_t i = 0; i < name.size(); ++i) {
+            const unsigned char c = static_cast<unsigned char>(name[i]);
             if (std::isupper(c)) {
                 if (i > 0) out.push_back('-');
                 out.push_back(static_cast<char>(std::tolower(c)));
