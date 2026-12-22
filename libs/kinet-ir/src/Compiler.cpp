@@ -7853,6 +7853,7 @@ bool Compiler::isThreadClassOrSubclass(const sema::ClassSymbol& cls) const noexc
 
 uint8_t Compiler::concurrencyElemKind(sema::TypeID elemType) const noexcept {
     if (elemType == sema::kStringType) return 1;
+    if (elemType == sema::kAnyType) return 0;
     if (isHeapRefType(elemType)) return 2;
     return 0;
 }
@@ -8843,6 +8844,7 @@ uint8_t Compiler::compileConcurrencyCall(sema::TypeID objType,
             }
         }
         emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::IncomingComplete)), span.line);
+        emitIntConst(dst, 0, span.line);
         regTop_ = savedTop;
         return dst;
     }
@@ -8856,6 +8858,7 @@ uint8_t Compiler::compileConcurrencyCall(sema::TypeID objType,
             }
         }
         emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::IncomingFail)), span.line);
+        emitIntConst(dst, 0, span.line);
         regTop_ = savedTop;
         return dst;
     }
