@@ -52,6 +52,55 @@ std::string stripRuntimeErrorPrefix(std::string_view msg) {
     return std::string(msg);
 }
 
+std::pair<std::string_view, std::string_view> resolveErrorUnit(
+    const VmResult& res,
+    const std::vector<LoadedUnit>& units,
+    const std::vector<LoadedUnit>& coreUnits,
+    std::string_view fallbackName,
+    std::string_view fallbackSrc) {
+    auto extractClassName = [](std::string_view text) -> std::string_view {
+        const size_t sep = text.find("::");
+        if (sep == std::string_view::npos) return {};
+        std::string_view prefix = text.substr(0, sep);
+        while (!prefix.empty() && (prefix.front() == ' ' || prefix.front() == '\t')) prefix.remove_prefix(1);
+        const size_t space = prefix.rfind(' ');
+        if (space != std::string_view::npos) prefix = prefix.substr(space + 1);
+        const size_t angle = prefix.find('<');
+        if (angle != std::string_view::npos) prefix = prefix.substr(0, angle);
+        if (prefix.empty() || prefix.starts_with("$Lambda")) return {};
+        return prefix;
+    };
+
+    std::vector<std::string_view> candidates;
+    constexpr std::string_view kPrefix = "Runtime error in ";
+    if (res.error.starts_with(kPrefix)) {
+        std::string_view cand = extractClassName(std::string_view(res.error).substr(kPrefix.size()));
+        if (!cand.empty()) candidates.push_back(cand);
+    }
+    for (const auto& frame : res.stackTrace) {
+        std::string_view cand = extractClassName(frame);
+        if (!cand.empty()) candidates.push_back(cand);
+    }
+
+    auto unitHasType = [](const LoadedUnit& u, std::string_view clsName) -> bool {
+        for (const auto& d : u.program.declarations) {
+            if (!d) continue;
+            if (const auto* c = std::get_if<ClassDecl>(&d->node); c && c->name == clsName) return true;
+        }
+        return false;
+    };
+
+    for (std::string_view clsName : candidates) {
+        for (const auto& u : units) {
+            if (unitHasType(u, clsName)) return {u.filename, u.source};
+        }
+        for (const auto& u : coreUnits) {
+            if (unitHasType(u, clsName)) return {u.filename, u.source};
+        }
+    }
+    return {fallbackName, fallbackSrc};
+}
+
 void renderVmError(const DiagnosticRenderer& renderer,
                    const VmResult& res,
                    std::string_view filename,
@@ -1037,7 +1086,8 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
     if (!quietMode) std::cout << renderer.renderPipelineBanner(entryName, phases, debugMode);
 
     if (!res.ok) {
-        renderVmError(renderer, res, primaryName, primarySrc);
+        const auto [errFile, errSrc] = resolveErrorUnit(res, units, coreUnits, primaryName, primarySrc);
+        renderVmError(renderer, res, errFile, errSrc);
         return EXIT_FAILURE;
     }
 
