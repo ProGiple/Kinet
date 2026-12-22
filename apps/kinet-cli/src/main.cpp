@@ -1220,20 +1220,46 @@ static void lspPublishDiagnostics(const std::string& uri,
             return p;
         };
         const std::string normFile = normalizeTail(filename);
+        std::unordered_set<std::string_view> editedDecls;
+        for (const auto& d : prog.declarations) {
+            if (d) {
+                if (const auto* cd = std::get_if<ClassDecl>(&d->node)) {
+                    if (!cd->name.empty()) editedDecls.insert(cd->name);
+                }
+            }
+        }
         std::vector<const Program*> allProgs;
         allProgs.reserve(coreUnits.size() + 1);
         for (const auto& cu : coreUnits) {
             const std::string normCore = normalizeTail(cu.filename);
             // Avoid duplicate declaration errors when editing a stdlib file directly
+            bool isSameFile = false;
             if (!normCore.empty() && !normFile.empty()) {
-                if (normCore == normFile) continue;
+                if (normCore == normFile ||
+                    (normFile.size() > normCore.size() && normFile.ends_with("/" + normCore)) ||
+                    (normCore.size() > normFile.size() && normCore.ends_with("/" + normFile))) {
+                    isSameFile = true;
+                }
                 const size_t stdPos = normFile.find("/stdlib/");
                 const size_t corePos = normCore.find("/stdlib/");
                 if (stdPos != std::string::npos && corePos != std::string::npos &&
                     normFile.substr(stdPos) == normCore.substr(corePos)) {
-                    continue;
+                    isSameFile = true;
                 }
             }
+            if (!isSameFile && !editedDecls.empty() && cu.program.namespacePath == prog.namespacePath) {
+                for (const auto& d : cu.program.declarations) {
+                    if (d) {
+                        if (const auto* cd = std::get_if<ClassDecl>(&d->node)) {
+                            if (editedDecls.contains(cd->name)) {
+                                isSameFile = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (isSameFile) continue;
             allProgs.push_back(&cu.program);
         }
         allProgs.push_back(&prog);
