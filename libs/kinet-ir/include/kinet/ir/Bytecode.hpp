@@ -540,6 +540,16 @@ enum class HostFuncId : uint16_t {
     ThreadPoolSize = 913,
     ThreadPoolFree = 914,
 
+    IncomingThenCompose = 915,
+    IncomingWaitTimeout = 916,
+    IncomingOrTimeout = 917,
+    IncomingCancel = 918,
+    IncomingIsCancelled = 919,
+    IncomingWhenComplete = 920,
+    IncomingHandle = 921,
+    IncomingThenCombine = 922,
+    IncomingRunAsync = 923,
+
     TypesClassesWithMark = 500,
     ClassFieldsWithMark = 501,
     ClassMethodsWithMark = 502,

@@ -8956,6 +8956,113 @@ class Main {
 }
 )kn", "Main::main", {"123", "5"});
 
+    // 307. Self-assignment of scoped Incoming (no UAF / NullPointerException)
+    t.expectVmOutput("307. Self-assignment of scoped Incoming", R"kn(
+namespace test;
+
+class Main {
+    main {
+        scoped res = startAsync;
+        res = res;
+        Console.log <- wait res;
+    }
+
+    async startAsync (int) {
+        return 5;
+    }
+}
+)kn", "Main::main", {"5"});
+
+    // 308. Multiline .then chaining without parens & cascade .. on Incoming
+    t.expectVmOutput("308. Multiline Incoming chaining and cascade", R"kn(
+namespace test;
+
+class Main {
+    main {
+        scoped res = startAsync
+            .then <- [i] => i * 2
+            .then <- [i] => i + 1;
+        Console.log <- wait res;
+
+        scoped p = new Incoming<int>;
+        p..thenAccept <- [v] => {
+            Console.log <- v;
+        }
+         ..complete <- 42;
+        Console.log <- p.wait;
+    }
+
+    async startAsync (int) {
+        return 5;
+    }
+}
+)kn", "Main::main", {"11", "42", "42"});
+
+    // 309. Incoming complete/fail return bool, cancel/isCancelled, waitTimeout/orTimeout
+    t.expectVmOutput("309. Incoming bool complete, cancel, timeouts", R"kn(
+namespace test;
+
+class Main {
+    main {
+        p: Incoming<int> = new Incoming<int>;
+        first: bool = p.complete <- 10;
+        second: bool = p.complete <- 20;
+        Console.log <- first;
+        Console.log <- second;
+        Console.log <- p.waitTimeout <- 500;
+
+        c: Incoming<int> = new Incoming<int>;
+        wasCancelled: bool = c.cancel;
+        Console.log <- wasCancelled;
+        Console.log <- c.isCancelled;
+        Console.log <- c.isFailed;
+
+        okTimeout: Incoming<int> = (Incoming.completed <- 77).orTimeout <- 500;
+        Console.log <- okTimeout.wait;
+    }
+}
+)kn", "Main::main", {"true", "false", "10", "true", "true", "true", "77"});
+
+    // 310. Incoming thenCompose, whenComplete, handle, thenCombine, runAsync with explicit ThreadPool
+    t.expectVmOutput("310. Incoming full CompletableFuture API with ThreadPool", R"kn(
+namespace test;
+
+class Main {
+    main {
+        pool: ThreadPool = new ThreadPool <- 2;
+
+        composed: Incoming<int> = (Incoming.completed <- 6)
+            .thenCompose <- [x] => (Incoming.completed <- x * 7), pool;
+        Console.log <- composed.wait;
+
+        wc: Incoming<int> = (Incoming.completed <- 9)
+            .whenComplete <- [v, err] => {
+                Console.log <- v;
+            }, pool;
+        Console.log <- wc.wait;
+
+        failedSrc: Incoming<int> = Incoming.failed <- "boom";
+        handled: Incoming<int> = failedSrc
+            .handle <- [v, err] => err.len > 0 ? -1 : v, pool;
+        Console.log <- handled.wait;
+
+        a: Incoming<int> = Incoming.completed <- 10;
+        b: Incoming<int> = Incoming.completed <- 32;
+        combined: Incoming<int> = a.thenCombine <- b, [x, y] => x + y, pool;
+        Console.log <- combined.wait;
+
+        flag: AtomicInt = new AtomicInt <- 0;
+        r: Incoming<none> = Incoming.runAsync <- [] => {
+            flag.add <- 1;
+        }, pool;
+        r.wait;
+        Console.log <- flag.get;
+
+        pool.shutdown;
+    }
+}
+)kn", "Main::main", {"42", "9", "9", "-1", "42", "1"});
+
     return t.summary();
 }
 

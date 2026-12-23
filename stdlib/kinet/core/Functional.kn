@@ -50,3 +50,19 @@ public lambda-contract Function<T, R> {
         -arg value: T;
     }
 }
+
+/// Two-argument mapping lambda contract transforming `(T, U)` into `R` (`[a, b] => ...`).
+public lambda-contract BiFunction<T, U, R> {
+    embody apply (R) {
+        -arg first: T;
+        -arg second: U;
+    }
+}
+
+/// Two-argument side-effecting consumer lambda contract accepting `(T, U)` (`[a, b] => { ... }`).
+public lambda-contract BiConsumer<T, U> {
+    embody accept {
+        -arg first: T;
+        -arg second: U;
+    }
+}

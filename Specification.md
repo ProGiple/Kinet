@@ -433,8 +433,9 @@ class Rect {
 * **Именованные выходы `loop^N`:** `loop^0.break;` / `loop^0.proceed;` обращаются к циклу по индексу вложенности от внешнего (`0`) к внутреннему.
 * **`async` / `wait` / `lazy`:** `async` оборачивает возврат в `Incoming<T>` (аналог `CompletableFuture<T>`), `lazy` — в кэшируемый `Lazy<T>` (сброс через `.suppress`).
   * `Incoming<T>` доступен и в **синхронном** коде: `new Incoming<T>`, `Incoming.completed <- value`, `Incoming.failed <- msg`.
-  * Методы экземпляра: `wait`, `isReady`, `isFailed`, `complete <- val`, `fail <- msg`, `then <- fn`, `thenAccept <- consumer`, `catchError <- handler`.
-  * Комбинаторы и запуск: `Incoming.allOf <- a, b, ...`, `Incoming.anyOf <- a, b, ...`, `Incoming.supplyAsync <- supplier` (или `supplier, pool`).
+  * Методы экземпляра: `wait`, `waitTimeout <- ms`, `orTimeout <- ms`, `isReady`, `isFailed`, `cancel`, `isCancelled`, `complete <- val` (`bool`), `fail <- msg` (`bool`), `then <- fn[, pool]`, `thenCompose <- fn[, pool]`, `thenAccept <- consumer[, pool]`, `catchError <- handler[, pool]`, `whenComplete <- biConsumer[, pool]`, `handle <- biFn[, pool]`, `thenCombine <- other, biFn[, pool]`.
+  * Поддерживаются многострочные цепочки `.then <- [i] => ...` без лишних скобок, а также каскад `..` для побочных эффектов (`res..thenAccept <- ... ..complete <- 42`).
+  * Комбинаторы и запуск: `Incoming.allOf <- a, b, ...`, `Incoming.anyOf <- a, b, ...`, `Incoming.supplyAsync <- supplier[, pool]`, `Incoming.runAsync <- action[, pool]`.
   * **`Executor` / `ThreadPool` / `*async-thread`:** `new ThreadPool <- N` реализует `Executor` (`submit`, `shutdown`, `size`). Голый `*async-thread` запускает метод в отдельном потоке ОС; `*async-thread <- pool` отправляет задачу в указанный `ThreadPool`.
 * **Null-безопасность:** `obj?member`, `a ?? b`, `a ?= b`, `nonNull! = expr;`.
 * **Методы расширения:** `string:toInt (int) { -arg head: string; ... }` и статические `class-manage string:fromInt (string) { ... }`.

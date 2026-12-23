@@ -1438,6 +1438,302 @@ static void lspPublishDiagnostics(const std::string& uri,
             appendDiag(diagLine, diagCol, diagLen, d.isWarning ? 2 : 1,
                        d.isWarning ? "W2001" : "E2001", d.message);
         }
+
+        // Build compiler-verified semantic symbol table for IDE highlighting, inlay hints & completion
+        auto colorToStr = [](MemoryColor c, bool isLock) -> const char* {
+            if (isLock) return "lock";
+            switch (c) {
+                case MemoryColor::Scoped:     return "scoped";
+                case MemoryColor::Manual:     return "manual";
+                case MemoryColor::BorrowLink: return "link";
+                case MemoryColor::Arena:      return "arena";
+                case MemoryColor::Value:      return "value";
+                default:                      return "safe";
+            }
+        };
+        auto findIdentPos = [&](const kinet::core::Span& sp, std::string_view name, int& outLine, int& outCol) -> bool {
+            if (name.empty()) return false;
+            outLine = std::max(0, static_cast<int>(sp.line) - 1);
+            outCol = std::max(0, static_cast<int>(sp.column) - 1);
+            if (sp.offset < text.size()) {
+                const size_t limit = std::min(text.size(), static_cast<size_t>(sp.offset) + 256);
+                size_t p = text.find(name, sp.offset);
+                while (p != std::string::npos && p < limit) {
+                    const bool leftOk = (p == 0) || !(std::isalnum(static_cast<unsigned char>(text[p - 1])) || text[p - 1] == '_');
+                    const size_t end = p + name.size();
+                    const bool rightOk = (end >= text.size()) || !(std::isalnum(static_cast<unsigned char>(text[end])) || text[end] == '_');
+                    if (leftOk && rightOk) {
+                        int ln = 0;
+                        int col = 0;
+                        for (size_t i = 0; i < p; ++i) {
+                            if (text[i] == '\n') { ++ln; col = 0; }
+                            else { ++col; }
+                        }
+                        outLine = ln;
+                        outCol = col;
+                        return true;
+                    }
+                    p = text.find(name, p + 1);
+                }
+            }
+            return sp.line > 0;
+        };
+
+        std::string semJson;
+        auto appendSem = [&](int l, int c, int n, std::string_view name, std::string_view typeName,
+                             std::string_view color, std::string_view kind, bool isExplicit) {
+            if (l < 0 || c < 0 || n <= 0) return;
+            if (!semJson.empty()) semJson += ",";
+            semJson += "{\"l\":" + std::to_string(l) +
+                       ",\"c\":" + std::to_string(c) +
+                       ",\"n\":" + std::to_string(n) +
+                       ",\"name\":\"" + lspJsonEscape(name) +
+                       "\",\"type\":\"" + lspJsonEscape(typeName) +
+                       "\",\"color\":\"" + lspJsonEscape(color) +
+                       "\",\"kind\":\"" + lspJsonEscape(kind) +
+                       "\",\"explicit\":" + (isExplicit ? "true" : "false") + "}";
+        };
+
+        struct SemVar { std::string typeName; std::string color; };
+        std::vector<std::unordered_map<std::string, SemVar>> scopes;
+        auto pushScope = [&]() { scopes.emplace_back(); };
+        auto popScope = [&]() { if (!scopes.empty()) scopes.pop_back(); };
+        auto lookupVar = [&](std::string_view nm) -> const SemVar* {
+            for (auto it = scopes.rbegin(); it != scopes.rend(); ++it) {
+                auto f = it->find(std::string(nm));
+                if (f != it->end()) return &f->second;
+            }
+            return nullptr;
+        };
+
+        struct LspOverloadedTag {};
+        auto visitOverloaded = []<class... Ts>(Ts&&... ts) {
+            struct O : Ts... { using Ts::operator()...; };
+            return O{std::forward<Ts>(ts)...};
+        };
+        (void)LspOverloadedTag{};
+        std::function<void(const kinet::frontend::Expr*)> walkExpr;
+        std::function<void(const kinet::frontend::Stmt*)> walkStmt;
+        std::function<void(const kinet::frontend::Decl*)> walkDecl;
+
+        walkExpr = [&](const kinet::frontend::Expr* e) {
+            if (!e) return;
+            std::visit(visitOverloaded(
+                [&](const kinet::frontend::IdentExpr& id) {
+                    if (const SemVar* sv = lookupVar(id.name)) {
+                        appendSem(std::max(0, static_cast<int>(e->span.line) - 1),
+                                  std::max(0, static_cast<int>(e->span.column) - 1),
+                                  static_cast<int>(id.name.size()),
+                                  id.name, sv->typeName, sv->color, "varRef", false);
+                    }
+                },
+                [&](const kinet::frontend::MemberExpr& m) { walkExpr(m.object.get()); },
+                [&](const kinet::frontend::BinaryExpr& b) { walkExpr(b.left.get()); walkExpr(b.right.get()); },
+                [&](const kinet::frontend::UnaryExpr& u) { walkExpr(u.operand.get()); },
+                [&](const kinet::frontend::CallExpr& c) {
+                    walkExpr(c.callee.get());
+                    for (const auto& a : c.args) walkExpr(a.value.get());
+                },
+                [&](const kinet::frontend::CascadeExpr& cas) {
+                    walkExpr(cas.target.get());
+                    walkExpr(cas.assignRhs.get());
+                    for (const auto& a : cas.args) walkExpr(a.value.get());
+                },
+                [&](const kinet::frontend::IndexExpr& idx) { walkExpr(idx.object.get()); walkExpr(idx.index.get()); },
+                [&](const kinet::frontend::GroupingExpr& g) { walkExpr(g.inner.get()); },
+                [&](const kinet::frontend::TernaryExpr& t) {
+                    walkExpr(t.condition.get()); walkExpr(t.thenExpr.get()); walkExpr(t.elseExpr.get());
+                },
+                [&](const kinet::frontend::NewExpr& nw) {
+                    for (const auto& fi : nw.fieldInits) walkExpr(fi.value.get());
+                },
+                [&](const kinet::frontend::LambdaExpr& lam) {
+                    for (const auto& lm : lam.methods) {
+                        pushScope();
+                        walkExpr(lm.exprBody.get());
+                        walkStmt(lm.body.get());
+                        popScope();
+                    }
+                },
+                [&](const kinet::frontend::CastExpr& ce) { walkExpr(ce.expr.get()); },
+                [&](const kinet::frontend::ExceptionalWrapExpr& ew) { walkExpr(ew.inner.get()); },
+                [&](const kinet::frontend::FunExpr& fe) { walkExpr(fe.target.get()); },
+                [&](const kinet::frontend::UnifierExpr& ue) { walkExpr(ue.target.get()); },
+                [&](const kinet::frontend::ArrayLiteralExpr& al) { for (const auto& el : al.elements) walkExpr(el.get()); },
+                [&](const kinet::frontend::TupleExpr& tp) { for (const auto& el : tp.elements) walkExpr(el.get()); },
+                [&](const kinet::frontend::WhenExpr& wh) {
+                    walkExpr(wh.subject.get());
+                    for (const auto& br : wh.branches) {
+                        for (const auto& pt : br.patterns) walkExpr(pt.get());
+                        walkStmt(br.body.get());
+                    }
+                },
+                [&](const kinet::frontend::LoopExpr& lp) { walkStmt(lp.loop.get()); },
+                [&](const auto&) {}
+            ), e->node);
+        };
+
+        walkStmt = [&](const kinet::frontend::Stmt* s) {
+            if (!s) return;
+            std::visit(visitOverloaded(
+                [&](const kinet::frontend::BlockStmt& b) {
+                    pushScope();
+                    for (const auto& st : b.statements) walkStmt(st.get());
+                    popScope();
+                },
+                [&](const kinet::frontend::VarDeclStmt& v) {
+                    walkExpr(v.initializer.get());
+                    if (auto it = sema.resolvedVars.find(&v); it != sema.resolvedVars.end()) {
+                        const auto& rv = it->second;
+                        const std::string tName = (rv.type != kErrorType) ? sema.types.get(rv.type).name : "";
+                        const std::string cName = colorToStr(rv.color, rv.isLock);
+                        int ln = 0, col = 0;
+                        if (findIdentPos(s->span, v.name, ln, col)) {
+                            appendSem(ln, col, static_cast<int>(v.name.size()), v.name, tName, cName, "varDecl", rv.explicitType);
+                        }
+                        if (!scopes.empty()) scopes.back()[std::string(v.name)] = SemVar{tName, cName};
+                    }
+                },
+                [&](const kinet::frontend::ExprStmt& es) { walkExpr(es.expr.get()); },
+                [&](const kinet::frontend::ReturnStmt& rs) { for (const auto& v : rs.values) walkExpr(v.get()); },
+                [&](const kinet::frontend::IfStmt& iff) {
+                    for (const auto& br : iff.branches) {
+                        walkExpr(br.condition.get());
+                        walkStmt(br.body.get());
+                    }
+                    walkStmt(iff.elseBranch.get());
+                    walkStmt(iff.afterBranch.get());
+                },
+                [&](const kinet::frontend::WhileStmt& w) {
+                    walkExpr(w.condition.get());
+                    walkStmt(w.body.get());
+                    walkStmt(w.elseBranch.get());
+                    walkStmt(w.afterBranch.get());
+                },
+                [&](const kinet::frontend::DoWhileStmt& dw) {
+                    walkStmt(dw.body.get());
+                    walkExpr(dw.condition.get());
+                    walkStmt(dw.afterBranch.get());
+                },
+                [&](const kinet::frontend::ForCStmt& f) {
+                    pushScope();
+                    walkStmt(f.init.get());
+                    walkExpr(f.condition.get());
+                    walkExpr(f.step.get());
+                    walkStmt(f.body.get());
+                    walkStmt(f.elseBranch.get());
+                    walkStmt(f.afterBranch.get());
+                    popScope();
+                },
+                [&](const kinet::frontend::ForInStmt& fi) {
+                    walkExpr(fi.startOrIterable.get());
+                    walkExpr(fi.rangeEnd.get());
+                    walkExpr(fi.step.get());
+                    pushScope();
+                    walkStmt(fi.body.get());
+                    walkStmt(fi.elseBranch.get());
+                    walkStmt(fi.afterBranch.get());
+                    popScope();
+                },
+                [&](const kinet::frontend::TryStmt& tr) {
+                    walkStmt(tr.body.get());
+                    for (const auto& ct : tr.catches) {
+                        pushScope();
+                        walkExpr(ct.condition.get());
+                        walkStmt(ct.body.get());
+                        popScope();
+                    }
+                    walkStmt(tr.elseBranch.get());
+                    walkStmt(tr.afterBranch.get());
+                },
+                [&](const kinet::frontend::WhenStmt& ws) {
+                    walkExpr(ws.subject.get());
+                    for (const auto& br : ws.branches) {
+                        for (const auto& pt : br.patterns) walkExpr(pt.get());
+                        walkStmt(br.body.get());
+                    }
+                },
+                [&](const kinet::frontend::DeferStmt& df) { walkStmt(df.body.get()); },
+                [&](const kinet::frontend::ArenaStmt& ar) { walkStmt(ar.body.get()); },
+                [&](const kinet::frontend::ConstructStmt& cs) { for (const auto& a : cs.args) walkExpr(a.value.get()); },
+                [&](const auto&) {}
+            ), s->node);
+        };
+
+        walkDecl = [&](const kinet::frontend::Decl* d) {
+            if (!d) return;
+            std::visit(visitOverloaded(
+                [&](const kinet::frontend::ClassDecl& cls) {
+                    pushScope();
+                    for (const auto& f : cls.fields) {
+                        walkExpr(f.initializer.get());
+                        if (auto it = sema.resolvedFields.find(&f); it != sema.resolvedFields.end()) {
+                            const auto& rv = it->second;
+                            const std::string tName = (rv.type != kErrorType) ? sema.types.get(rv.type).name : "";
+                            const std::string cName = colorToStr(rv.color, rv.isLock);
+                            int ln = 0, col = 0;
+                            if (findIdentPos(d->span, f.name, ln, col)) {
+                                appendSem(ln, col, static_cast<int>(f.name.size()), f.name, tName, cName, "fieldDecl", rv.explicitType);
+                            }
+                            if (!scopes.empty()) scopes.back()[std::string(f.name)] = SemVar{tName, cName};
+                        }
+                    }
+                    for (const auto& m : cls.methods) {
+                        pushScope();
+                        for (const auto& p : m.params) {
+                            if (auto it = sema.resolvedParams.find(&p); it != sema.resolvedParams.end()) {
+                                const auto& rv = it->second;
+                                const std::string tName = (rv.type != kErrorType) ? sema.types.get(rv.type).name : "";
+                                const std::string cName = colorToStr(rv.color, rv.isLock);
+                                int ln = 0, col = 0;
+                                if (findIdentPos(p.span, p.name, ln, col)) {
+                                    appendSem(ln, col, static_cast<int>(p.name.size()), p.name, tName, cName, "paramDecl", rv.explicitType);
+                                }
+                                if (!scopes.empty()) scopes.back()[std::string(p.name)] = SemVar{tName, cName};
+                            }
+                        }
+                        walkStmt(m.body.get());
+                        popScope();
+                    }
+                    popScope();
+                },
+                [&](const kinet::frontend::FieldDecl& f) {
+                    walkExpr(f.initializer.get());
+                    if (auto it = sema.resolvedFields.find(&f); it != sema.resolvedFields.end()) {
+                        const auto& rv = it->second;
+                        const std::string tName = (rv.type != kErrorType) ? sema.types.get(rv.type).name : "";
+                        const std::string cName = colorToStr(rv.color, rv.isLock);
+                        int ln = 0, col = 0;
+                        if (findIdentPos(d->span, f.name, ln, col)) {
+                            appendSem(ln, col, static_cast<int>(f.name.size()), f.name, tName, cName, "fieldDecl", rv.explicitType);
+                        }
+                        if (!scopes.empty()) scopes.back()[std::string(f.name)] = SemVar{tName, cName};
+                    }
+                },
+                [&](const kinet::frontend::MethodDecl& m) {
+                    pushScope();
+                    for (const auto& p : m.params) {
+                        if (auto it = sema.resolvedParams.find(&p); it != sema.resolvedParams.end()) {
+                            const auto& rv = it->second;
+                            const std::string tName = (rv.type != kErrorType) ? sema.types.get(rv.type).name : "";
+                            const std::string cName = colorToStr(rv.color, rv.isLock);
+                            int ln = 0, col = 0;
+                            if (findIdentPos(p.span, p.name, ln, col)) {
+                                appendSem(ln, col, static_cast<int>(p.name.size()), p.name, tName, cName, "paramDecl", rv.explicitType);
+                            }
+                            if (!scopes.empty()) scopes.back()[std::string(p.name)] = SemVar{tName, cName};
+                        }
+                    }
+                    walkStmt(m.body.get());
+                    popScope();
+                }
+            ), d->node);
+        };
+
+        for (const auto& decl : prog.declarations) walkDecl(decl.get());
+        const std::string semNotif = "{\"jsonrpc\":\"2.0\",\"method\":\"kinet/semanticInfo\",\"params\":{\"uri\":\"" +
+                                     lspJsonEscape(uri) + "\",\"symbols\":[" + semJson + "]}}";
+        lspSendMessage(semNotif);
     }
 
     const std::string notif = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"" +

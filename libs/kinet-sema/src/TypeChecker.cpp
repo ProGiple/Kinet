@@ -1607,6 +1607,12 @@ void TypeChecker::collectClassMembers(const frontend::ClassDecl& cls,
         if (!fColor && fieldClsColor) {
             fColor = *fieldClsColor;
         }
+        ctx_.resolvedFields[&f] = SemaContext::ResolvedVarInfo{
+            .type = fieldType,
+            .color = fColor.value_or(MemoryColor::Safe),
+            .explicitType = f.type.has_value(),
+            .isLock = f.isLock
+        };
         sym.fields.emplace(f.name, FieldSig{
             .decl = &f,
             .name = f.name,
@@ -1733,6 +1739,17 @@ void TypeChecker::collectClassMembers(const frontend::ClassDecl& cls,
                     mode = (sig.isNoGc || effectiveClassColor(pType) == MemoryColor::Scoped) ? ParamMode::BorrowLink : ParamMode::Safe;
                 }
 
+                MemoryColor pColor = MemoryColor::Safe;
+                if (mode == ParamMode::MoveScoped) pColor = MemoryColor::Scoped;
+                else if (mode == ParamMode::Manual) pColor = MemoryColor::Manual;
+                else if (mode == ParamMode::BorrowLink) pColor = MemoryColor::BorrowLink;
+                else if (mode == ParamMode::Value) pColor = MemoryColor::Value;
+                ctx_.resolvedParams[&p] = SemaContext::ResolvedVarInfo{
+                    .type = pType,
+                    .color = pColor,
+                    .explicitType = true,
+                    .isLock = p.isLock
+                };
                 sig.params.push_back(ParamSig{
                     .name = p.name,
                     .type = pType,
@@ -3815,6 +3832,12 @@ void TypeChecker::checkVarDecl(const frontend::VarDeclStmt& decl,
     const TypeInfo& vInfo = ctx_.types.get(varType);
     if (vInfo.kind == TypeKind::Phased) initPhase = vInfo.phaseMask;
     else if (const ClassSymbol* vCls = findClassByType(varType); vCls && !vCls->phases.empty()) initPhase = 1u;
+    ctx_.resolvedVars[&decl] = SemaContext::ResolvedVarInfo{
+        .type = varType,
+        .color = color,
+        .explicitType = decl.type.has_value(),
+        .isLock = decl.isLock
+    };
     LocalSymbol* localSym = declareLocal(LocalSymbol{
         .name = decl.name,
         .type = varType,
@@ -5712,7 +5735,7 @@ TypeID TypeChecker::checkCallExpr(const frontend::CallExpr& expr, core::Span spa
     } else if (const auto* mem = std::get_if<frontend::MemberExpr>(&target->node)) {
         if (const auto* objId = std::get_if<frontend::IdentExpr>(&mem->object->node); objId && objId->name == "Incoming") {
             const std::string_view sm = mem->member;
-            if (sm == "completed" || sm == "failed" || sm == "supplyAsync" || sm == "allOf" || sm == "anyOf") {
+            if (sm == "completed" || sm == "failed" || sm == "supplyAsync" || sm == "runAsync" || sm == "allOf" || sm == "anyOf") {
                 std::vector<TypeID> sArgTypes;
                 sArgTypes.reserve(expr.args.size());
                 for (size_t i = 0; i < expr.args.size(); ++i) {
@@ -5729,6 +5752,11 @@ TypeID TypeChecker::checkCallExpr(const frontend::CallExpr& expr, core::Span spa
                             if (const ClassSymbol* supSym = findClassByType(*supTid)) {
                                 expParam = instantiateGenericClass(supSym, {retT}, {}, span);
                             }
+                        }
+                    }
+                    if (i == 0 && sm == "runAsync") {
+                        if (auto actTid = ctx_.types.lookupByFqn("kinet.core.Action")) {
+                            expParam = *actTid;
                         }
                     }
                     sArgTypes.push_back(checkExpr(*expr.args[i].value, expParam));
@@ -5773,6 +5801,12 @@ TypeID TypeChecker::checkCallExpr(const frontend::CallExpr& expr, core::Span spa
                     }
                     return ctx_.types.getOrCreateIncoming(retInner);
                 }
+                if (sm == "runAsync") {
+                    if (expr.args.empty() || expr.args.size() > 2) {
+                        reportError("'Incoming.runAsync' expects 1 or 2 arguments (action[, pool])", span);
+                    }
+                    return ctx_.types.getOrCreateIncoming(kNoneType);
+                }
                 if (sm == "allOf") {
                     return ctx_.types.getOrCreateIncoming(kNoneType);
                 }
@@ -5809,6 +5843,14 @@ TypeID TypeChecker::checkCallExpr(const frontend::CallExpr& expr, core::Span spa
                         hintFirstParam = instantiateGenericClass(fnSym, {actInfo.inner, outInner}, {}, span);
                     }
                 }
+            } else if (actInfo.kind == TypeKind::Incoming && mem->member == "thenCompose") {
+                TypeID outInc = ctx_.types.getOrCreateIncoming(
+                    ctx_.types.get(expectedType).kind == TypeKind::Incoming ? ctx_.types.get(expectedType).inner : kAnyType);
+                if (auto fnTid = ctx_.types.lookupByFqn("kinet.core.Function")) {
+                    if (const ClassSymbol* fnSym = findClassByType(*fnTid)) {
+                        hintFirstParam = instantiateGenericClass(fnSym, {actInfo.inner, outInc}, {}, span);
+                    }
+                }
             } else if (actInfo.kind == TypeKind::Incoming && mem->member == "thenAccept") {
                 if (auto cTid = ctx_.types.lookupByFqn("kinet.core.Consumer")) {
                     if (const ClassSymbol* cSym = findClassByType(*cTid)) {
@@ -5820,6 +5862,47 @@ TypeID TypeChecker::checkCallExpr(const frontend::CallExpr& expr, core::Span spa
                     if (const ClassSymbol* fnSym = findClassByType(*fnTid)) {
                         hintFirstParam = instantiateGenericClass(fnSym, {kStringType, actInfo.inner}, {}, span);
                     }
+                }
+            } else if (actInfo.kind == TypeKind::Incoming && mem->member == "whenComplete") {
+                if (auto bcTid = ctx_.types.lookupByFqn("kinet.core.BiConsumer")) {
+                    if (const ClassSymbol* bcSym = findClassByType(*bcTid)) {
+                        hintFirstParam = instantiateGenericClass(bcSym, {actInfo.inner, kStringType}, {}, span);
+                    }
+                }
+            } else if (actInfo.kind == TypeKind::Incoming && mem->member == "handle") {
+                TypeID outInner = kAnyType;
+                if (ctx_.types.get(expectedType).kind == TypeKind::Incoming) {
+                    outInner = ctx_.types.get(expectedType).inner;
+                }
+                if (auto bfTid = ctx_.types.lookupByFqn("kinet.core.BiFunction")) {
+                    if (const ClassSymbol* bfSym = findClassByType(*bfTid)) {
+                        hintFirstParam = instantiateGenericClass(bfSym, {actInfo.inner, kStringType, outInner}, {}, span);
+                    }
+                }
+            } else if (actInfo.kind == TypeKind::Incoming && (mem->member == "waitTimeout" || mem->member == "orTimeout")) {
+                hintFirstParam = kLongType;
+            } else if (actInfo.kind == TypeKind::Incoming && mem->member == "thenCombine" && expr.args.size() >= 2) {
+                const TypeID otherT = checkExpr(*expr.args[0].value);
+                const TypeID otherInner = (ctx_.types.get(otherT).kind == TypeKind::Incoming) ? ctx_.types.get(otherT).inner : kAnyType;
+                TypeID outInner = kAnyType;
+                if (ctx_.types.get(expectedType).kind == TypeKind::Incoming) {
+                    outInner = ctx_.types.get(expectedType).inner;
+                }
+                std::vector<TypeID> argTypes;
+                argTypes.reserve(expr.args.size());
+                argTypes.push_back(otherT);
+                TypeID biFnHint = kErrorType;
+                if (auto bfTid = ctx_.types.lookupByFqn("kinet.core.BiFunction")) {
+                    if (const ClassSymbol* bfSym = findClassByType(*bfTid)) {
+                        biFnHint = instantiateGenericClass(bfSym, {actInfo.inner, otherInner, outInner}, {}, span);
+                    }
+                }
+                argTypes.push_back(checkExpr(*expr.args[1].value, biFnHint));
+                for (size_t i = 2; i < expr.args.size(); ++i) {
+                    argTypes.push_back(checkExpr(*expr.args[i].value));
+                }
+                if (auto r = checkConcurrencyMethod(actualOt, mem->member, expr.args, argTypes, span)) {
+                    return *r;
                 }
             } else {
                 hintMethod = pickHintMethod(collectMethodCandidates(ot, mem->member, unifier));
@@ -6118,7 +6201,51 @@ TypeID TypeChecker::checkCascadeExpr(const frontend::Expr& exprNode,
     }
 
     const MethodSig* hintMethod = nullptr;
-    {
+    TypeID hintFirstParam = kErrorType;
+    const TypeInfo& baseInfo = ctx_.types.get(baseType);
+    if (baseInfo.kind == TypeKind::Incoming) {
+        if (expr.member == "complete") {
+            hintFirstParam = baseInfo.inner;
+        } else if (expr.member == "then") {
+            if (auto fnTid = ctx_.types.lookupByFqn("kinet.core.Function")) {
+                if (const ClassSymbol* fnSym = findClassByType(*fnTid)) {
+                    hintFirstParam = instantiateGenericClass(fnSym, {baseInfo.inner, kAnyType}, {}, exprNode.span);
+                }
+            }
+        } else if (expr.member == "thenCompose") {
+            if (auto fnTid = ctx_.types.lookupByFqn("kinet.core.Function")) {
+                if (const ClassSymbol* fnSym = findClassByType(*fnTid)) {
+                    hintFirstParam = instantiateGenericClass(fnSym, {baseInfo.inner, ctx_.types.getOrCreateIncoming(kAnyType)}, {}, exprNode.span);
+                }
+            }
+        } else if (expr.member == "thenAccept") {
+            if (auto cTid = ctx_.types.lookupByFqn("kinet.core.Consumer")) {
+                if (const ClassSymbol* cSym = findClassByType(*cTid)) {
+                    hintFirstParam = instantiateGenericClass(cSym, {baseInfo.inner}, {}, exprNode.span);
+                }
+            }
+        } else if (expr.member == "catchError") {
+            if (auto fnTid = ctx_.types.lookupByFqn("kinet.core.Function")) {
+                if (const ClassSymbol* fnSym = findClassByType(*fnTid)) {
+                    hintFirstParam = instantiateGenericClass(fnSym, {kStringType, baseInfo.inner}, {}, exprNode.span);
+                }
+            }
+        } else if (expr.member == "whenComplete") {
+            if (auto bcTid = ctx_.types.lookupByFqn("kinet.core.BiConsumer")) {
+                if (const ClassSymbol* bcSym = findClassByType(*bcTid)) {
+                    hintFirstParam = instantiateGenericClass(bcSym, {baseInfo.inner, kStringType}, {}, exprNode.span);
+                }
+            }
+        } else if (expr.member == "handle") {
+            if (auto bfTid = ctx_.types.lookupByFqn("kinet.core.BiFunction")) {
+                if (const ClassSymbol* bfSym = findClassByType(*bfTid)) {
+                    hintFirstParam = instantiateGenericClass(bfSym, {baseInfo.inner, kStringType, kAnyType}, {}, exprNode.span);
+                }
+            }
+        } else if (expr.member == "waitTimeout" || expr.member == "orTimeout") {
+            hintFirstParam = kLongType;
+        }
+    } else {
         const auto cands = collectMethodCandidates(baseType, expr.member, std::nullopt);
         for (const MethodSig* c : cands) {
             if (c->params.size() == expr.args.size()) {
@@ -6132,10 +6259,20 @@ TypeID TypeChecker::checkCascadeExpr(const frontend::Expr& exprNode,
     argTypes.reserve(expr.args.size());
     for (size_t i = 0; i < expr.args.size(); ++i) {
         TypeID expParam = kErrorType;
-        if (hintMethod && i < hintMethod->params.size()) {
+        if (i == 0 && hintFirstParam != kErrorType) {
+            expParam = hintFirstParam;
+        } else if (hintMethod && i < hintMethod->params.size()) {
             expParam = hintMethod->params[i].type;
         }
         argTypes.push_back(checkExpr(*expr.args[i].value, expParam));
+    }
+
+    if (baseInfo.kind == TypeKind::Incoming) {
+        if (auto res = checkConcurrencyMethod(baseType, expr.member, expr.args, argTypes, exprNode.span)) {
+            return targetType;
+        }
+        reportError("Unknown method '" + std::string(expr.member) + "' on type '" + baseInfo.name + "'", exprNode.span);
+        return targetType;
     }
 
     (void)invokeMethodOnReceiver(&exprNode, baseType, expr.member, std::nullopt,
@@ -6944,9 +7081,30 @@ std::optional<TypeID> TypeChecker::checkConcurrencyMethod(TypeID objType,
         return std::nullopt;
     }
     if (info.kind == TypeKind::Incoming) {
+        auto checkOptionalPool = [&](size_t poolIdx, std::string_view mname) {
+            if (args.size() > poolIdx) {
+                const TypeID pT = argTypes[poolIdx];
+                bool ok = false;
+                if (const ClassSymbol* pCls = findClassByType(pT); pCls && pCls->decl) {
+                    if (pCls->decl->name == "ThreadPool" || pCls->decl->name == "Executor") ok = true;
+                }
+                if (!ok) {
+                    reportError("'Incoming." + std::string(mname) + "' optional executor argument must be 'ThreadPool' or 'Executor'",
+                                args[poolIdx].span);
+                }
+            }
+        };
         if (methodName == "wait") {
             if (!args.empty()) reportError("'Incoming.wait' takes no arguments", span);
             return info.inner;
+        }
+        if (methodName == "waitTimeout") {
+            if (args.size() != 1) reportError("'Incoming.waitTimeout' expects 1 timeout (ms) argument", span);
+            return info.inner;
+        }
+        if (methodName == "orTimeout") {
+            if (args.size() != 1) reportError("'Incoming.orTimeout' expects 1 timeout (ms) argument", span);
+            return objType;
         }
         if (methodName == "isReady") {
             if (!args.empty()) reportError("'Incoming.isReady' takes no arguments", span);
@@ -6954,6 +7112,14 @@ std::optional<TypeID> TypeChecker::checkConcurrencyMethod(TypeID objType,
         }
         if (methodName == "isFailed") {
             if (!args.empty()) reportError("'Incoming.isFailed' takes no arguments", span);
+            return kBoolType;
+        }
+        if (methodName == "cancel") {
+            if (!args.empty()) reportError("'Incoming.cancel' takes no arguments", span);
+            return kBoolType;
+        }
+        if (methodName == "isCancelled") {
+            if (!args.empty()) reportError("'Incoming.isCancelled' takes no arguments", span);
             return kBoolType;
         }
         if (methodName == "complete") {
@@ -6966,7 +7132,7 @@ std::optional<TypeID> TypeChecker::checkConcurrencyMethod(TypeID objType,
                             ctx_.types.get(info.inner).name + "', got '" +
                             ctx_.types.get(argTypes[0]).name + "'", args[0].span);
             }
-            return kNoneType;
+            return kBoolType;
         }
         if (methodName == "fail") {
             if (args.size() != 1) {
@@ -6975,32 +7141,110 @@ std::optional<TypeID> TypeChecker::checkConcurrencyMethod(TypeID objType,
                 reportError("'Incoming.fail' expects 'string', got '" +
                             ctx_.types.get(argTypes[0]).name + "'", args[0].span);
             }
-            return kNoneType;
+            return kBoolType;
         }
         if (methodName == "then") {
-            if (args.size() != 1) {
-                reportError("'Incoming.then' expects 1 Function<T, R> argument", span);
+            if (args.empty() || args.size() > 2) {
+                reportError("'Incoming.then' expects 1 or 2 arguments (fn[, pool])", span);
                 return ctx_.types.getOrCreateIncoming(kAnyType);
             }
+            checkOptionalPool(1, "then");
             TypeID retInner = kAnyType;
             if (const ClassSymbol* fCls = findClassByType(argTypes[0])) {
                 for (const auto& m : fCls->methods) {
                     if (m.name == "apply") { retInner = m.returnType; break; }
                 }
             }
+            if (retInner == kAnyType && args[0].value) {
+                if (const auto* lam = std::get_if<frontend::LambdaExpr>(&args[0].value->node);
+                    lam && !lam->methods.empty() && lam->methods[0].exprBody) {
+                    if (auto eit = ctx_.exprTypes.find(lam->methods[0].exprBody.get());
+                        eit != ctx_.exprTypes.end() && eit->second != kErrorType && eit->second != kNoneType) {
+                        retInner = ctx_.types.materialize(eit->second);
+                    }
+                }
+            }
+            return ctx_.types.getOrCreateIncoming(retInner);
+        }
+        if (methodName == "thenCompose") {
+            if (args.empty() || args.size() > 2) {
+                reportError("'Incoming.thenCompose' expects 1 or 2 arguments (fn[, pool])", span);
+                return ctx_.types.getOrCreateIncoming(kAnyType);
+            }
+            checkOptionalPool(1, "thenCompose");
+            TypeID retInner = kAnyType;
+            if (const ClassSymbol* fCls = findClassByType(argTypes[0])) {
+                for (const auto& m : fCls->methods) {
+                    if (m.name == "apply") {
+                        const TypeInfo& rInfo = ctx_.types.get(m.returnType);
+                        if (rInfo.kind == TypeKind::Incoming) retInner = rInfo.inner;
+                        else reportError("'Incoming.thenCompose' callback must return 'Incoming<U>'", args[0].span);
+                        break;
+                    }
+                }
+            }
             return ctx_.types.getOrCreateIncoming(retInner);
         }
         if (methodName == "thenAccept") {
-            if (args.size() != 1) {
-                reportError("'Incoming.thenAccept' expects 1 Consumer<T> argument", span);
+            if (args.empty() || args.size() > 2) {
+                reportError("'Incoming.thenAccept' expects 1 or 2 arguments (consumer[, pool])", span);
             }
+            checkOptionalPool(1, "thenAccept");
             return ctx_.types.getOrCreateIncoming(kNoneType);
         }
         if (methodName == "catchError") {
-            if (args.size() != 1) {
-                reportError("'Incoming.catchError' expects 1 Function<string, T> argument", span);
+            if (args.empty() || args.size() > 2) {
+                reportError("'Incoming.catchError' expects 1 or 2 arguments (handler[, pool])", span);
             }
+            checkOptionalPool(1, "catchError");
             return objType;
+        }
+        if (methodName == "whenComplete") {
+            if (args.empty() || args.size() > 2) {
+                reportError("'Incoming.whenComplete' expects 1 or 2 arguments (biConsumer[, pool])", span);
+            }
+            checkOptionalPool(1, "whenComplete");
+            return objType;
+        }
+        if (methodName == "handle") {
+            if (args.empty() || args.size() > 2) {
+                reportError("'Incoming.handle' expects 1 or 2 arguments (biFunction[, pool])", span);
+                return ctx_.types.getOrCreateIncoming(kAnyType);
+            }
+            checkOptionalPool(1, "handle");
+            TypeID retInner = kAnyType;
+            if (const ClassSymbol* fCls = findClassByType(argTypes[0])) {
+                for (const auto& m : fCls->methods) {
+                    if (m.name == "apply") { retInner = m.returnType; break; }
+                }
+            }
+            if (retInner == kAnyType && args[0].value) {
+                if (const auto* lam = std::get_if<frontend::LambdaExpr>(&args[0].value->node);
+                    lam && !lam->methods.empty() && lam->methods[0].exprBody) {
+                    if (auto eit = ctx_.exprTypes.find(lam->methods[0].exprBody.get());
+                        eit != ctx_.exprTypes.end() && eit->second != kErrorType && eit->second != kNoneType) {
+                        retInner = ctx_.types.materialize(eit->second);
+                    }
+                }
+            }
+            return ctx_.types.getOrCreateIncoming(retInner);
+        }
+        if (methodName == "thenCombine") {
+            if (args.size() < 2 || args.size() > 3) {
+                reportError("'Incoming.thenCombine' expects 2 or 3 arguments (other, biFunction[, pool])", span);
+                return ctx_.types.getOrCreateIncoming(kAnyType);
+            }
+            if (ctx_.types.get(argTypes[0]).kind != TypeKind::Incoming) {
+                reportError("'Incoming.thenCombine' first argument must be 'Incoming<U>'", args[0].span);
+            }
+            checkOptionalPool(2, "thenCombine");
+            TypeID retInner = kAnyType;
+            if (const ClassSymbol* fCls = findClassByType(argTypes[1])) {
+                for (const auto& m : fCls->methods) {
+                    if (m.name == "apply") { retInner = m.returnType; break; }
+                }
+            }
+            return ctx_.types.getOrCreateIncoming(retInner);
         }
         return std::nullopt;
     }

@@ -378,6 +378,7 @@ struct VirtualMachine::ConcurrencyRuntime {
         std::condition_variable cv{};
         std::atomic<bool> ready{false};
         bool completed = false;
+        bool cancelled = false;
         std::vector<uint64_t> resultSlots{};
         ObjectHeader* thrownEx = nullptr;
         std::string error{};
@@ -386,11 +387,11 @@ struct VirtualMachine::ConcurrencyRuntime {
         bool joined = false;
         std::vector<std::function<void()>> continuations{};
 
-        void completeWith(std::vector<uint64_t> slots) {
+        bool completeWith(std::vector<uint64_t> slots) {
             std::vector<std::function<void()>> cbs;
             {
                 std::lock_guard<std::mutex> lk(mtx);
-                if (completed) return;
+                if (completed) return false;
                 completed = true;
                 resultSlots = std::move(slots);
                 ready.store(true, std::memory_order_release);
@@ -398,14 +399,16 @@ struct VirtualMachine::ConcurrencyRuntime {
             }
             cv.notify_all();
             for (auto& cb : cbs) cb();
+            return true;
         }
 
-        void failWith(ObjectHeader* ex, std::string msg) {
+        bool failWith(ObjectHeader* ex, std::string msg, bool markCancelled = false) {
             std::vector<std::function<void()>> cbs;
             {
                 std::lock_guard<std::mutex> lk(mtx);
-                if (completed) return;
+                if (completed) return false;
                 completed = true;
+                cancelled = markCancelled;
                 thrownEx = ex;
                 error = std::move(msg);
                 ready.store(true, std::memory_order_release);
@@ -413,6 +416,7 @@ struct VirtualMachine::ConcurrencyRuntime {
             }
             cv.notify_all();
             for (auto& cb : cbs) cb();
+            return true;
         }
 
         void onReady(std::function<void()> cb) {
@@ -505,6 +509,8 @@ struct VirtualMachine::ConcurrencyRuntime {
     std::unordered_map<uint64_t, std::shared_ptr<IncomingBox>> incomings{};
     std::unordered_map<uint64_t, std::shared_ptr<ThreadPoolBox>> threadPools{};
     std::shared_ptr<ThreadPoolBox> defaultPool{};
+    std::vector<std::thread> timeoutWaiters{};
+    std::atomic<bool> shuttingDown{false};
 
     std::shared_ptr<ThreadPoolBox> getOrCreateDefaultPool() {
         std::lock_guard<std::mutex> lk(regMutex);
@@ -658,16 +664,25 @@ struct VirtualMachine::ConcurrencyRuntime {
     }
 
     void shutdownAll(VmHeap& heap, const ir::BytecodeModule& mod) {
+        shuttingDown.store(true, std::memory_order_release);
         std::vector<std::shared_ptr<ThreadBox>> allThreads;
         std::vector<std::shared_ptr<IncomingBox>> allIncomings;
         std::vector<std::shared_ptr<ThreadPoolBox>> allPools;
+        std::vector<std::thread> allWaiters;
         std::shared_ptr<ThreadPoolBox> defPool;
         {
             std::lock_guard<std::mutex> lk(regMutex);
             for (auto& [k, tb] : threads) allThreads.push_back(tb);
             for (auto& [k, ib] : incomings) allIncomings.push_back(ib);
             for (auto& [k, tp] : threadPools) allPools.push_back(tp);
+            allWaiters.swap(timeoutWaiters);
             defPool = std::move(defaultPool);
+        }
+        for (auto& ib : allIncomings) {
+            if (ib) ib->cv.notify_all();
+        }
+        for (auto& w : allWaiters) {
+            if (w.joinable()) w.join();
         }
         if (defPool) defPool->shutdown();
         for (auto& tp : allPools) {
@@ -4931,8 +4946,8 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
             } else if (ib->elemSlots > 0) {
                 std::memcpy(slots.data(), baseRegs + 1, ib->elemSlots * sizeof(uint64_t));
             }
-            ib->completeWith(std::move(slots));
-            baseRegs[0] = 0;
+            const bool transitioned = ib->completeWith(std::move(slots));
+            baseRegs[0] = transitioned ? 1u : 0u;
             return true;
         }
         case HostFuncId::IncomingFail: {
@@ -4944,8 +4959,8 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
             }
             if (!ib) { outError = "NullPointerException in Incoming.fail"; return false; }
             const StringFrame sf = StringFrame::loadFromSlots(baseRegs + 1);
-            ib->failWith(nullptr, std::string(sf.view()));
-            baseRegs[0] = 0;
+            const bool transitioned = ib->failWith(nullptr, std::string(sf.view()));
+            baseRegs[0] = transitioned ? 1u : 0u;
             return true;
         }
         case HostFuncId::IncomingWait: {
@@ -5002,16 +5017,23 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
             return true;
         }
         case HostFuncId::IncomingThen: {
-            // baseRegs[0]=srcId, [1]=fnObj, [2]=vslot, [3]=outElemKind, [4]=outElemSlots
+            // baseRegs[0]=srcId, [1]=fnObj, [2]=vslot, [3]=outElemKind, [4]=outElemSlots, [5]=poolObj (optional 0)
             const uint64_t srcId = baseRegs[0];
             ObjectHeader* fnObj = asObjPtr(baseRegs[1]);
             const uint16_t vslot = static_cast<uint16_t>(baseRegs[2]);
             const uint8_t outKind = static_cast<uint8_t>(baseRegs[3]);
             const uint8_t outSlots = static_cast<uint8_t>(baseRegs[4]);
+            ObjectHeader* poolObj = asObjPtr(baseRegs[5]);
             std::shared_ptr<ConcurrencyRuntime::IncomingBox> src;
+            std::shared_ptr<ConcurrencyRuntime::ThreadPoolBox> pool;
             {
                 std::lock_guard<std::mutex> lk(rt_->regMutex);
                 if (auto it = rt_->incomings.find(srcId); it != rt_->incomings.end()) src = it->second;
+                if (poolObj && poolObj->classIdx < module.classes.size() && heap_.objectSlots(poolObj)[0] != 0) {
+                    if (auto pit = rt_->threadPools.find(heap_.objectSlots(poolObj)[0]); pit != rt_->threadPools.end()) {
+                        pool = pit->second;
+                    }
+                }
             }
             if (!src || !fnObj) { outError = "NullPointerException in Incoming.then"; return false; }
             auto outBox = std::make_shared<ConcurrencyRuntime::IncomingBox>();
@@ -5023,7 +5045,7 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
                 outId = rt_->nextHandle++;
                 rt_->incomings.emplace(outId, outBox);
             }
-            src->onReady([this, &module, src, outBox, fnObj, vslot]() {
+            auto task = [this, &module, src, outBox, fnObj, vslot]() {
                 if (src->thrownEx || !src->error.empty()) {
                     outBox->failWith(src->thrownEx, src->error);
                     return;
@@ -5066,31 +5088,43 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
                 } else {
                     outBox->failWith(cCtx.thrownExceptionObj, std::move(cCtx.error));
                 }
+            };
+            src->onReady([pool, task = std::move(task)]() mutable {
+                if (pool && pool->submit(task)) return;
+                task();
             });
             baseRegs[0] = outId;
             return true;
         }
         case HostFuncId::IncomingThenAccept: {
-            // baseRegs[0]=srcId, [1]=consumerObj, [2]=vslot
+            // baseRegs[0]=srcId, [1]=consumerObj, [2]=vslot, [3]=poolObj (optional 0)
             const uint64_t srcId = baseRegs[0];
             ObjectHeader* fnObj = asObjPtr(baseRegs[1]);
             const uint16_t vslot = static_cast<uint16_t>(baseRegs[2]);
+            ObjectHeader* poolObj = asObjPtr(baseRegs[3]);
             std::shared_ptr<ConcurrencyRuntime::IncomingBox> src;
+            std::shared_ptr<ConcurrencyRuntime::ThreadPoolBox> pool;
             {
                 std::lock_guard<std::mutex> lk(rt_->regMutex);
                 if (auto it = rt_->incomings.find(srcId); it != rt_->incomings.end()) src = it->second;
+                if (poolObj && poolObj->classIdx < module.classes.size() && heap_.objectSlots(poolObj)[0] != 0) {
+                    if (auto pit = rt_->threadPools.find(heap_.objectSlots(poolObj)[0]); pit != rt_->threadPools.end()) {
+                        pool = pit->second;
+                    }
+                }
             }
             if (!src || !fnObj) { outError = "NullPointerException in Incoming.thenAccept"; return false; }
             auto outBox = std::make_shared<ConcurrencyRuntime::IncomingBox>();
             outBox->elemKind = 0;
             outBox->elemSlots = 0;
+            heap_.setMultithreaded(true);
             uint64_t outId = 0;
             {
                 std::lock_guard<std::mutex> lk(rt_->regMutex);
                 outId = rt_->nextHandle++;
                 rt_->incomings.emplace(outId, outBox);
             }
-            src->onReady([this, &module, src, outBox, fnObj, vslot]() {
+            auto task = [this, &module, src, outBox, fnObj, vslot]() {
                 if (src->thrownEx || !src->error.empty()) {
                     outBox->failWith(src->thrownEx, src->error);
                     return;
@@ -5133,19 +5167,30 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
                 } else {
                     outBox->failWith(cCtx.thrownExceptionObj, std::move(cCtx.error));
                 }
+            };
+            src->onReady([pool, task = std::move(task)]() mutable {
+                if (pool && pool->submit(task)) return;
+                task();
             });
             baseRegs[0] = outId;
             return true;
         }
         case HostFuncId::IncomingCatchError: {
-            // baseRegs[0]=srcId, [1]=handlerObj, [2]=vslot
+            // baseRegs[0]=srcId, [1]=handlerObj, [2]=vslot, [3]=poolObj (optional 0)
             const uint64_t srcId = baseRegs[0];
             ObjectHeader* fnObj = asObjPtr(baseRegs[1]);
             const uint16_t vslot = static_cast<uint16_t>(baseRegs[2]);
+            ObjectHeader* poolObj = asObjPtr(baseRegs[3]);
             std::shared_ptr<ConcurrencyRuntime::IncomingBox> src;
+            std::shared_ptr<ConcurrencyRuntime::ThreadPoolBox> pool;
             {
                 std::lock_guard<std::mutex> lk(rt_->regMutex);
                 if (auto it = rt_->incomings.find(srcId); it != rt_->incomings.end()) src = it->second;
+                if (poolObj && poolObj->classIdx < module.classes.size() && heap_.objectSlots(poolObj)[0] != 0) {
+                    if (auto pit = rt_->threadPools.find(heap_.objectSlots(poolObj)[0]); pit != rt_->threadPools.end()) {
+                        pool = pit->second;
+                    }
+                }
             }
             if (!src || !fnObj) { outError = "NullPointerException in Incoming.catchError"; return false; }
             auto outBox = std::make_shared<ConcurrencyRuntime::IncomingBox>();
@@ -5157,7 +5202,7 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
                 outId = rt_->nextHandle++;
                 rt_->incomings.emplace(outId, outBox);
             }
-            src->onReady([this, &module, src, outBox, fnObj, vslot]() {
+            auto task = [this, &module, src, outBox, fnObj, vslot]() {
                 if (!src->thrownEx && src->error.empty()) {
                     if (src->elemKind == 1 && src->resultSlots.size() >= ir::kStringSlots) {
                         std::vector<uint64_t> copy(ir::kStringSlots, 0u);
@@ -5203,7 +5248,578 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
                 } else {
                     outBox->failWith(cCtx.thrownExceptionObj, std::move(cCtx.error));
                 }
+            };
+            src->onReady([pool, task = std::move(task)]() mutable {
+                if (pool && pool->submit(task)) return;
+                task();
             });
+            baseRegs[0] = outId;
+            return true;
+        }
+        case HostFuncId::IncomingThenCompose: {
+            // baseRegs[0]=srcId, [1]=fnObj, [2]=vslot, [3]=outElemKind, [4]=outElemSlots, [5]=poolObj (optional 0)
+            const uint64_t srcId = baseRegs[0];
+            ObjectHeader* fnObj = asObjPtr(baseRegs[1]);
+            const uint16_t vslot = static_cast<uint16_t>(baseRegs[2]);
+            const uint8_t outKind = static_cast<uint8_t>(baseRegs[3]);
+            const uint8_t outSlots = static_cast<uint8_t>(baseRegs[4]);
+            ObjectHeader* poolObj = asObjPtr(baseRegs[5]);
+            std::shared_ptr<ConcurrencyRuntime::IncomingBox> src;
+            std::shared_ptr<ConcurrencyRuntime::ThreadPoolBox> pool;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->incomings.find(srcId); it != rt_->incomings.end()) src = it->second;
+                if (poolObj && poolObj->classIdx < module.classes.size() && heap_.objectSlots(poolObj)[0] != 0) {
+                    if (auto pit = rt_->threadPools.find(heap_.objectSlots(poolObj)[0]); pit != rt_->threadPools.end()) {
+                        pool = pit->second;
+                    }
+                }
+            }
+            if (!src || !fnObj) { outError = "NullPointerException in Incoming.thenCompose"; return false; }
+            auto outBox = std::make_shared<ConcurrencyRuntime::IncomingBox>();
+            outBox->elemKind = outKind;
+            outBox->elemSlots = outSlots;
+            uint64_t outId = 0;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                outId = rt_->nextHandle++;
+                rt_->incomings.emplace(outId, outBox);
+            }
+            auto task = [this, &module, src, outBox, fnObj, vslot]() {
+                if (src->thrownEx || !src->error.empty()) {
+                    outBox->failWith(src->thrownEx, src->error);
+                    return;
+                }
+                if (fnObj->classIdx >= module.classes.size()) {
+                    outBox->failWith(nullptr, "InvalidClassIndexError in Incoming.thenCompose");
+                    return;
+                }
+                const auto& vt = module.classes[fnObj->classIdx].vtable;
+                if (vslot >= vt.size() || vt[vslot] == 0xFFFFu || vt[vslot] >= module.functions.size()) {
+                    outBox->failWith(nullptr, "AbstractMethodError in Incoming.thenCompose");
+                    return;
+                }
+                const uint16_t fnIdx = vt[vslot];
+                ExecContext cCtx;
+                cCtx.isWorker = true;
+                cCtx.stack.assign(kWorkerStackSlots, 0u);
+                cCtx.stack[0] = fromObjPtr(fnObj);
+                if (src->elemKind == 1 && src->resultSlots.size() >= ir::kStringSlots) {
+                    const StringFrame sf = StringFrame::loadFromSlots(src->resultSlots.data());
+                    StringFrame::storeToSlots(cCtx.stack.data() + 1, sf.clone());
+                } else if (!src->resultSlots.empty()) {
+                    std::memcpy(cCtx.stack.data() + 1, src->resultSlots.data(), src->resultSlots.size() * sizeof(uint64_t));
+                }
+                cCtx.frames[cCtx.frameCount++] = CallFrame{
+                    .fn = &module.functions[fnIdx], .base = 0, .ip = 0, .arenaBaseDepth = 0
+                };
+                {
+                    std::lock_guard<std::mutex> lk(activeCtxMutex_);
+                    activeCtxs_.push_back(&cCtx);
+                }
+                const bool ok = runLoop<false>(module, cCtx, nullptr, activeOutput_);
+                {
+                    std::lock_guard<std::mutex> lk(activeCtxMutex_);
+                    auto it = std::find(activeCtxs_.begin(), activeCtxs_.end(), &cCtx);
+                    if (it != activeCtxs_.end()) activeCtxs_.erase(it);
+                }
+                if (!ok) {
+                    outBox->failWith(cCtx.thrownExceptionObj, std::move(cCtx.error));
+                    return;
+                }
+                const uint64_t innerId = cCtx.returnSlots.empty() ? 0 : cCtx.returnSlots[0];
+                std::shared_ptr<ConcurrencyRuntime::IncomingBox> innerBox;
+                {
+                    std::lock_guard<std::mutex> lk(rt_->regMutex);
+                    if (auto it = rt_->incomings.find(innerId); it != rt_->incomings.end()) innerBox = it->second;
+                }
+                if (!innerBox) {
+                    outBox->failWith(nullptr, "NullPointerException in Incoming.thenCompose result");
+                    return;
+                }
+                innerBox->onReady([innerBox, outBox]() {
+                    if (innerBox->thrownEx || !innerBox->error.empty()) {
+                        outBox->failWith(innerBox->thrownEx, innerBox->error);
+                    } else if (innerBox->elemKind == 1 && innerBox->resultSlots.size() >= ir::kStringSlots) {
+                        std::vector<uint64_t> copy(ir::kStringSlots, 0u);
+                        const StringFrame sf = StringFrame::loadFromSlots(innerBox->resultSlots.data());
+                        StringFrame::storeToSlots(copy.data(), sf.clone());
+                        outBox->completeWith(std::move(copy));
+                    } else {
+                        outBox->completeWith(innerBox->resultSlots);
+                    }
+                });
+            };
+            src->onReady([pool, task = std::move(task)]() mutable {
+                if (pool && pool->submit(task)) return;
+                task();
+            });
+            baseRegs[0] = outId;
+            return true;
+        }
+        case HostFuncId::IncomingWaitTimeout: {
+            // baseRegs[0]=id, [1]=timeoutMs
+            const uint64_t id = baseRegs[0];
+            const int64_t timeoutMs = static_cast<int64_t>(baseRegs[1]);
+            std::shared_ptr<ConcurrencyRuntime::IncomingBox> ib;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->incomings.find(id); it != rt_->incomings.end()) ib = it->second;
+            }
+            if (!ib) { outError = "NullPointerException in Incoming.waitTimeout"; return false; }
+            if (!ib->ready.load(std::memory_order_acquire)) {
+                std::unique_lock<std::mutex> lk(ib->mtx);
+                const bool done = ib->cv.wait_for(
+                    lk, std::chrono::milliseconds(std::max<int64_t>(0, timeoutMs)),
+                    [&]() { return ib->ready.load(std::memory_order_acquire); });
+                if (!done) {
+                    outError = "TimeoutException in Incoming.waitTimeout";
+                    return false;
+                }
+            }
+            {
+                std::lock_guard<std::mutex> jlk(ib->joinMtx);
+                if (ib->worker.joinable()) ib->worker.join();
+                ib->joined = true;
+            }
+            if (ib->thrownEx) {
+                if (outException) {
+                    *outException = ib->thrownEx;
+                    ib->thrownEx = nullptr;
+                }
+                outError = std::move(ib->error);
+                return false;
+            }
+            if (!ib->error.empty()) {
+                outError = ib->error;
+                return false;
+            }
+            if (ib->elemKind == 1 && ib->resultSlots.size() >= ir::kStringSlots) {
+                const StringFrame sf = StringFrame::loadFromSlots(ib->resultSlots.data());
+                StringFrame::storeToSlots(baseRegs, sf.clone());
+            } else if (!ib->resultSlots.empty()) {
+                std::memcpy(baseRegs, ib->resultSlots.data(), ib->resultSlots.size() * sizeof(uint64_t));
+            }
+            return true;
+        }
+        case HostFuncId::IncomingOrTimeout: {
+            // baseRegs[0]=srcId, [1]=timeoutMs
+            const uint64_t srcId = baseRegs[0];
+            const int64_t timeoutMs = static_cast<int64_t>(baseRegs[1]);
+            std::shared_ptr<ConcurrencyRuntime::IncomingBox> src;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->incomings.find(srcId); it != rt_->incomings.end()) src = it->second;
+            }
+            if (!src) { outError = "NullPointerException in Incoming.orTimeout"; return false; }
+            auto outBox = std::make_shared<ConcurrencyRuntime::IncomingBox>();
+            outBox->elemKind = src->elemKind;
+            outBox->elemSlots = src->elemSlots;
+            uint64_t outId = 0;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                outId = rt_->nextHandle++;
+                rt_->incomings.emplace(outId, outBox);
+            }
+            src->onReady([src, outBox]() {
+                if (src->thrownEx || !src->error.empty()) {
+                    outBox->failWith(src->thrownEx, src->error);
+                } else if (src->elemKind == 1 && src->resultSlots.size() >= ir::kStringSlots) {
+                    std::vector<uint64_t> copy(ir::kStringSlots, 0u);
+                    const StringFrame sf = StringFrame::loadFromSlots(src->resultSlots.data());
+                    StringFrame::storeToSlots(copy.data(), sf.clone());
+                    outBox->completeWith(std::move(copy));
+                } else {
+                    outBox->completeWith(src->resultSlots);
+                }
+            });
+            if (!outBox->ready.load(std::memory_order_acquire)) {
+                auto rtPtr = rt_.get();
+                std::thread waiter([rtPtr, src, outBox, timeoutMs]() {
+                    std::unique_lock<std::mutex> lk(src->mtx);
+                    const bool done = src->cv.wait_for(
+                        lk, std::chrono::milliseconds(std::max<int64_t>(0, timeoutMs)),
+                        [&]() {
+                            return src->ready.load(std::memory_order_acquire) ||
+                                   outBox->ready.load(std::memory_order_acquire) ||
+                                   rtPtr->shuttingDown.load(std::memory_order_acquire);
+                        });
+                    lk.unlock();
+                    if (!done && !rtPtr->shuttingDown.load(std::memory_order_acquire)) {
+                        outBox->failWith(nullptr, "TimeoutException in Incoming.orTimeout");
+                    }
+                });
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                rt_->timeoutWaiters.push_back(std::move(waiter));
+            }
+            baseRegs[0] = outId;
+            return true;
+        }
+        case HostFuncId::IncomingCancel: {
+            const uint64_t id = baseRegs[0];
+            std::shared_ptr<ConcurrencyRuntime::IncomingBox> ib;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->incomings.find(id); it != rt_->incomings.end()) ib = it->second;
+            }
+            if (!ib) { baseRegs[0] = 0u; return true; }
+            baseRegs[0] = ib->failWith(nullptr, "CancellationException", true) ? 1u : 0u;
+            return true;
+        }
+        case HostFuncId::IncomingIsCancelled: {
+            const uint64_t id = baseRegs[0];
+            std::shared_ptr<ConcurrencyRuntime::IncomingBox> ib;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->incomings.find(id); it != rt_->incomings.end()) ib = it->second;
+            }
+            bool c = false;
+            if (ib) {
+                std::lock_guard<std::mutex> lk(ib->mtx);
+                c = ib->cancelled;
+            }
+            baseRegs[0] = c ? 1u : 0u;
+            return true;
+        }
+        case HostFuncId::IncomingWhenComplete: {
+            // baseRegs[0]=srcId, [1]=biConsumerObj, [2]=vslot, [3]=poolObj (optional 0)
+            const uint64_t srcId = baseRegs[0];
+            ObjectHeader* fnObj = asObjPtr(baseRegs[1]);
+            const uint16_t vslot = static_cast<uint16_t>(baseRegs[2]);
+            ObjectHeader* poolObj = asObjPtr(baseRegs[3]);
+            std::shared_ptr<ConcurrencyRuntime::IncomingBox> src;
+            std::shared_ptr<ConcurrencyRuntime::ThreadPoolBox> pool;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->incomings.find(srcId); it != rt_->incomings.end()) src = it->second;
+                if (poolObj && poolObj->classIdx < module.classes.size() && heap_.objectSlots(poolObj)[0] != 0) {
+                    if (auto pit = rt_->threadPools.find(heap_.objectSlots(poolObj)[0]); pit != rt_->threadPools.end()) {
+                        pool = pit->second;
+                    }
+                }
+            }
+            if (!src || !fnObj) { outError = "NullPointerException in Incoming.whenComplete"; return false; }
+            auto outBox = std::make_shared<ConcurrencyRuntime::IncomingBox>();
+            outBox->elemKind = src->elemKind;
+            outBox->elemSlots = src->elemSlots;
+            uint64_t outId = 0;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                outId = rt_->nextHandle++;
+                rt_->incomings.emplace(outId, outBox);
+            }
+            auto task = [this, &module, src, outBox, fnObj, vslot]() {
+                const bool hasErr = (src->thrownEx != nullptr || !src->error.empty());
+                if (fnObj->classIdx < module.classes.size()) {
+                    const auto& vt = module.classes[fnObj->classIdx].vtable;
+                    if (vslot < vt.size() && vt[vslot] != 0xFFFFu && vt[vslot] < module.functions.size()) {
+                        const uint16_t fnIdx = vt[vslot];
+                        ExecContext cCtx;
+                        cCtx.isWorker = true;
+                        cCtx.stack.assign(kWorkerStackSlots, 0u);
+                        cCtx.stack[0] = fromObjPtr(fnObj);
+                        const uint8_t valSlots = std::max<uint8_t>(1, src->elemSlots);
+                        if (!hasErr) {
+                            if (src->elemKind == 1 && src->resultSlots.size() >= ir::kStringSlots) {
+                                const StringFrame sf = StringFrame::loadFromSlots(src->resultSlots.data());
+                                StringFrame::storeToSlots(cCtx.stack.data() + 1, sf.clone());
+                            } else if (!src->resultSlots.empty()) {
+                                std::memcpy(cCtx.stack.data() + 1, src->resultSlots.data(), src->resultSlots.size() * sizeof(uint64_t));
+                            }
+                        } else if (src->elemKind == 1) {
+                            StringFrame::storeToSlots(cCtx.stack.data() + 1, StringFrame::makeFromView(""));
+                        }
+                        const std::string errStr = hasErr ? (src->error.empty() ? "AsyncException" : src->error) : "";
+                        StringFrame::storeToSlots(cCtx.stack.data() + 1 + valSlots, StringFrame::makeFromView(errStr));
+                        cCtx.frames[cCtx.frameCount++] = CallFrame{
+                            .fn = &module.functions[fnIdx], .base = 0, .ip = 0, .arenaBaseDepth = 0
+                        };
+                        {
+                            std::lock_guard<std::mutex> lk(activeCtxMutex_);
+                            activeCtxs_.push_back(&cCtx);
+                        }
+                        (void)runLoop<false>(module, cCtx, nullptr, activeOutput_);
+                        {
+                            std::lock_guard<std::mutex> lk(activeCtxMutex_);
+                            auto it = std::find(activeCtxs_.begin(), activeCtxs_.end(), &cCtx);
+                            if (it != activeCtxs_.end()) activeCtxs_.erase(it);
+                        }
+                    }
+                }
+                if (hasErr) {
+                    outBox->failWith(src->thrownEx, src->error);
+                } else if (src->elemKind == 1 && src->resultSlots.size() >= ir::kStringSlots) {
+                    std::vector<uint64_t> copy(ir::kStringSlots, 0u);
+                    const StringFrame sf = StringFrame::loadFromSlots(src->resultSlots.data());
+                    StringFrame::storeToSlots(copy.data(), sf.clone());
+                    outBox->completeWith(std::move(copy));
+                } else {
+                    outBox->completeWith(src->resultSlots);
+                }
+            };
+            src->onReady([pool, task = std::move(task)]() mutable {
+                if (pool && pool->submit(task)) return;
+                task();
+            });
+            baseRegs[0] = outId;
+            return true;
+        }
+        case HostFuncId::IncomingHandle: {
+            // baseRegs[0]=srcId, [1]=biFnObj, [2]=vslot, [3]=outElemKind, [4]=outElemSlots, [5]=poolObj (optional 0)
+            const uint64_t srcId = baseRegs[0];
+            ObjectHeader* fnObj = asObjPtr(baseRegs[1]);
+            const uint16_t vslot = static_cast<uint16_t>(baseRegs[2]);
+            const uint8_t outKind = static_cast<uint8_t>(baseRegs[3]);
+            const uint8_t outSlots = static_cast<uint8_t>(baseRegs[4]);
+            ObjectHeader* poolObj = asObjPtr(baseRegs[5]);
+            std::shared_ptr<ConcurrencyRuntime::IncomingBox> src;
+            std::shared_ptr<ConcurrencyRuntime::ThreadPoolBox> pool;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->incomings.find(srcId); it != rt_->incomings.end()) src = it->second;
+                if (poolObj && poolObj->classIdx < module.classes.size() && heap_.objectSlots(poolObj)[0] != 0) {
+                    if (auto pit = rt_->threadPools.find(heap_.objectSlots(poolObj)[0]); pit != rt_->threadPools.end()) {
+                        pool = pit->second;
+                    }
+                }
+            }
+            if (!src || !fnObj) { outError = "NullPointerException in Incoming.handle"; return false; }
+            auto outBox = std::make_shared<ConcurrencyRuntime::IncomingBox>();
+            outBox->elemKind = outKind;
+            outBox->elemSlots = outSlots;
+            uint64_t outId = 0;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                outId = rt_->nextHandle++;
+                rt_->incomings.emplace(outId, outBox);
+            }
+            auto task = [this, &module, src, outBox, fnObj, vslot]() {
+                if (fnObj->classIdx >= module.classes.size()) {
+                    outBox->failWith(nullptr, "InvalidClassIndexError in Incoming.handle");
+                    return;
+                }
+                const auto& vt = module.classes[fnObj->classIdx].vtable;
+                if (vslot >= vt.size() || vt[vslot] == 0xFFFFu || vt[vslot] >= module.functions.size()) {
+                    outBox->failWith(nullptr, "AbstractMethodError in Incoming.handle");
+                    return;
+                }
+                const uint16_t fnIdx = vt[vslot];
+                const bool hasErr = (src->thrownEx != nullptr || !src->error.empty());
+                ExecContext cCtx;
+                cCtx.isWorker = true;
+                cCtx.stack.assign(kWorkerStackSlots, 0u);
+                cCtx.stack[0] = fromObjPtr(fnObj);
+                const uint8_t valSlots = std::max<uint8_t>(1, src->elemSlots);
+                if (!hasErr) {
+                    if (src->elemKind == 1 && src->resultSlots.size() >= ir::kStringSlots) {
+                        const StringFrame sf = StringFrame::loadFromSlots(src->resultSlots.data());
+                        StringFrame::storeToSlots(cCtx.stack.data() + 1, sf.clone());
+                    } else if (!src->resultSlots.empty()) {
+                        std::memcpy(cCtx.stack.data() + 1, src->resultSlots.data(), src->resultSlots.size() * sizeof(uint64_t));
+                    }
+                } else if (src->elemKind == 1) {
+                    StringFrame::storeToSlots(cCtx.stack.data() + 1, StringFrame::makeFromView(""));
+                }
+                const std::string errStr = hasErr ? (src->error.empty() ? "AsyncException" : src->error) : "";
+                StringFrame::storeToSlots(cCtx.stack.data() + 1 + valSlots, StringFrame::makeFromView(errStr));
+                cCtx.frames[cCtx.frameCount++] = CallFrame{
+                    .fn = &module.functions[fnIdx], .base = 0, .ip = 0, .arenaBaseDepth = 0
+                };
+                {
+                    std::lock_guard<std::mutex> lk(activeCtxMutex_);
+                    activeCtxs_.push_back(&cCtx);
+                }
+                const bool ok = runLoop<false>(module, cCtx, nullptr, activeOutput_);
+                {
+                    std::lock_guard<std::mutex> lk(activeCtxMutex_);
+                    auto it = std::find(activeCtxs_.begin(), activeCtxs_.end(), &cCtx);
+                    if (it != activeCtxs_.end()) activeCtxs_.erase(it);
+                }
+                if (ok) {
+                    outBox->completeWith(std::move(cCtx.returnSlots));
+                } else {
+                    outBox->failWith(cCtx.thrownExceptionObj, std::move(cCtx.error));
+                }
+            };
+            src->onReady([pool, task = std::move(task)]() mutable {
+                if (pool && pool->submit(task)) return;
+                task();
+            });
+            baseRegs[0] = outId;
+            return true;
+        }
+        case HostFuncId::IncomingThenCombine: {
+            // baseRegs[0]=srcId, [1]=otherId, [2]=biFnObj, [3]=vslot, [4]=outElemKind, [5]=outElemSlots, [6]=poolObj (optional 0)
+            const uint64_t srcId = baseRegs[0];
+            const uint64_t otherId = baseRegs[1];
+            ObjectHeader* fnObj = asObjPtr(baseRegs[2]);
+            const uint16_t vslot = static_cast<uint16_t>(baseRegs[3]);
+            const uint8_t outKind = static_cast<uint8_t>(baseRegs[4]);
+            const uint8_t outSlots = static_cast<uint8_t>(baseRegs[5]);
+            ObjectHeader* poolObj = asObjPtr(baseRegs[6]);
+            std::shared_ptr<ConcurrencyRuntime::IncomingBox> src;
+            std::shared_ptr<ConcurrencyRuntime::IncomingBox> other;
+            std::shared_ptr<ConcurrencyRuntime::ThreadPoolBox> pool;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->incomings.find(srcId); it != rt_->incomings.end()) src = it->second;
+                if (auto it = rt_->incomings.find(otherId); it != rt_->incomings.end()) other = it->second;
+                if (poolObj && poolObj->classIdx < module.classes.size() && heap_.objectSlots(poolObj)[0] != 0) {
+                    if (auto pit = rt_->threadPools.find(heap_.objectSlots(poolObj)[0]); pit != rt_->threadPools.end()) {
+                        pool = pit->second;
+                    }
+                }
+            }
+            if (!src || !other || !fnObj) { outError = "NullPointerException in Incoming.thenCombine"; return false; }
+            auto outBox = std::make_shared<ConcurrencyRuntime::IncomingBox>();
+            outBox->elemKind = outKind;
+            outBox->elemSlots = outSlots;
+            uint64_t outId = 0;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                outId = rt_->nextHandle++;
+                rt_->incomings.emplace(outId, outBox);
+            }
+            auto remaining = std::make_shared<std::atomic<int>>(2);
+            auto finish = [this, &module, src, other, outBox, fnObj, vslot, pool, remaining]() {
+                if (remaining->fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+                auto task = [this, &module, src, other, outBox, fnObj, vslot]() {
+                    if (src->thrownEx || !src->error.empty()) {
+                        outBox->failWith(src->thrownEx, src->error);
+                        return;
+                    }
+                    if (other->thrownEx || !other->error.empty()) {
+                        outBox->failWith(other->thrownEx, other->error);
+                        return;
+                    }
+                    if (fnObj->classIdx >= module.classes.size()) {
+                        outBox->failWith(nullptr, "InvalidClassIndexError in Incoming.thenCombine");
+                        return;
+                    }
+                    const auto& vt = module.classes[fnObj->classIdx].vtable;
+                    if (vslot >= vt.size() || vt[vslot] == 0xFFFFu || vt[vslot] >= module.functions.size()) {
+                        outBox->failWith(nullptr, "AbstractMethodError in Incoming.thenCombine");
+                        return;
+                    }
+                    const uint16_t fnIdx = vt[vslot];
+                    ExecContext cCtx;
+                    cCtx.isWorker = true;
+                    cCtx.stack.assign(kWorkerStackSlots, 0u);
+                    cCtx.stack[0] = fromObjPtr(fnObj);
+                    const uint8_t sA = std::max<uint8_t>(1, src->elemSlots);
+                    if (src->elemKind == 1 && src->resultSlots.size() >= ir::kStringSlots) {
+                        const StringFrame sf = StringFrame::loadFromSlots(src->resultSlots.data());
+                        StringFrame::storeToSlots(cCtx.stack.data() + 1, sf.clone());
+                    } else if (!src->resultSlots.empty()) {
+                        std::memcpy(cCtx.stack.data() + 1, src->resultSlots.data(), src->resultSlots.size() * sizeof(uint64_t));
+                    }
+                    if (other->elemKind == 1 && other->resultSlots.size() >= ir::kStringSlots) {
+                        const StringFrame sf = StringFrame::loadFromSlots(other->resultSlots.data());
+                        StringFrame::storeToSlots(cCtx.stack.data() + 1 + sA, sf.clone());
+                    } else if (!other->resultSlots.empty()) {
+                        std::memcpy(cCtx.stack.data() + 1 + sA, other->resultSlots.data(), other->resultSlots.size() * sizeof(uint64_t));
+                    }
+                    cCtx.frames[cCtx.frameCount++] = CallFrame{
+                        .fn = &module.functions[fnIdx], .base = 0, .ip = 0, .arenaBaseDepth = 0
+                    };
+                    {
+                        std::lock_guard<std::mutex> lk(activeCtxMutex_);
+                        activeCtxs_.push_back(&cCtx);
+                    }
+                    const bool ok = runLoop<false>(module, cCtx, nullptr, activeOutput_);
+                    {
+                        std::lock_guard<std::mutex> lk(activeCtxMutex_);
+                        auto it = std::find(activeCtxs_.begin(), activeCtxs_.end(), &cCtx);
+                        if (it != activeCtxs_.end()) activeCtxs_.erase(it);
+                    }
+                    if (ok) {
+                        outBox->completeWith(std::move(cCtx.returnSlots));
+                    } else {
+                        outBox->failWith(cCtx.thrownExceptionObj, std::move(cCtx.error));
+                    }
+                };
+                if (pool && pool->submit(task)) return;
+                task();
+            };
+            src->onReady(finish);
+            other->onReady(finish);
+            baseRegs[0] = outId;
+            return true;
+        }
+        case HostFuncId::IncomingRunAsync: {
+            // baseRegs[0]=actionObj, [1]=vslot, [2]=poolObj (optional 0), [3]=ownsAction (0/1)
+            ObjectHeader* actionObj = asObjPtr(baseRegs[0]);
+            const uint16_t vslot = static_cast<uint16_t>(baseRegs[1]);
+            ObjectHeader* poolObj = asObjPtr(baseRegs[2]);
+            const bool ownsAction = (baseRegs[3] != 0);
+            if (!actionObj) { outError = "NullPointerException in Incoming.runAsync"; return false; }
+            std::shared_ptr<ConcurrencyRuntime::ThreadPoolBox> pool;
+            if (poolObj && poolObj->classIdx < module.classes.size() && heap_.objectSlots(poolObj)[0] != 0) {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->threadPools.find(heap_.objectSlots(poolObj)[0]); it != rt_->threadPools.end()) {
+                    pool = it->second;
+                }
+            }
+            if (!pool) pool = rt_->getOrCreateDefaultPool();
+            auto outBox = std::make_shared<ConcurrencyRuntime::IncomingBox>();
+            outBox->elemKind = 0;
+            outBox->elemSlots = 0;
+            heap_.setMultithreaded(true);
+            uint64_t outId = 0;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                outId = rt_->nextHandle++;
+                rt_->incomings.emplace(outId, outBox);
+            }
+            auto task = [this, &module, outBox, actionObj, vslot, ownsAction]() {
+                if (actionObj->classIdx >= module.classes.size()) {
+                    outBox->failWith(nullptr, "InvalidClassIndexError in Incoming.runAsync");
+                    if (ownsAction && actionObj->color == static_cast<uint8_t>(HeapColor::Owned)) {
+                        (void)heap_.freeOwned(actionObj, module);
+                    }
+                    return;
+                }
+                const auto& vt = module.classes[actionObj->classIdx].vtable;
+                if (vslot >= vt.size() || vt[vslot] == 0xFFFFu || vt[vslot] >= module.functions.size()) {
+                    outBox->failWith(nullptr, "AbstractMethodError in Incoming.runAsync");
+                    if (ownsAction && actionObj->color == static_cast<uint8_t>(HeapColor::Owned)) {
+                        (void)heap_.freeOwned(actionObj, module);
+                    }
+                    return;
+                }
+                const uint16_t fnIdx = vt[vslot];
+                ExecContext cCtx;
+                cCtx.isWorker = true;
+                cCtx.stack.assign(kWorkerStackSlots, 0u);
+                cCtx.stack[0] = fromObjPtr(actionObj);
+                cCtx.frames[cCtx.frameCount++] = CallFrame{
+                    .fn = &module.functions[fnIdx], .base = 0, .ip = 0, .arenaBaseDepth = 0
+                };
+                {
+                    std::lock_guard<std::mutex> lk(activeCtxMutex_);
+                    activeCtxs_.push_back(&cCtx);
+                }
+                const bool ok = runLoop<false>(module, cCtx, nullptr, activeOutput_);
+                {
+                    std::lock_guard<std::mutex> lk(activeCtxMutex_);
+                    auto it = std::find(activeCtxs_.begin(), activeCtxs_.end(), &cCtx);
+                    if (it != activeCtxs_.end()) activeCtxs_.erase(it);
+                }
+                if (ownsAction && actionObj->color == static_cast<uint8_t>(HeapColor::Owned)) {
+                    (void)heap_.freeOwned(actionObj, module);
+                }
+                if (ok) {
+                    outBox->completeWith({});
+                } else {
+                    outBox->failWith(cCtx.thrownExceptionObj, std::move(cCtx.error));
+                }
+            };
+            if (!pool->submit(std::move(task))) {
+                if (ownsAction && actionObj->color == static_cast<uint8_t>(HeapColor::Owned)) {
+                    (void)heap_.freeOwned(actionObj, module);
+                }
+                outBox->failWith(nullptr, "RejectedExecutionException: ThreadPool is shutdown");
+            }
             baseRegs[0] = outId;
             return true;
         }
@@ -5213,6 +5829,7 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
             auto outBox = std::make_shared<ConcurrencyRuntime::IncomingBox>();
             outBox->elemKind = 0;
             outBox->elemSlots = 0;
+            heap_.setMultithreaded(true);
             uint64_t outId = 0;
             {
                 std::lock_guard<std::mutex> lk(rt_->regMutex);

@@ -1962,7 +1962,10 @@ ExprPtr Parser::parseBareLambdaExpr() {
     if (check(TokenKind::LBrace)) {
         lm.body = parseBlock();
     } else {
-        lm.exprBody = parseExpression(Precedence::None);
+        const bool prevBare = inBareLambda_;
+        inBareLambda_ = true;
+        lm.exprBody = parseExpression(Precedence::Ternary);
+        inBareLambda_ = prevBare;
     }
     lm.span = mergeSpan(startSpan, previous().span);
     lam.methods.push_back(std::move(lm));
@@ -2250,6 +2253,24 @@ ExprPtr Parser::parseExpression(Precedence minPrec) {
             peek().span.line > previous().span.line) {
             break;
             }
+        if ((peek().kind == TokenKind::Dot || peek().kind == TokenKind::Question) &&
+            peek().span.line > previous().span.line) {
+            if (inBareLambda_) {
+                break;
+            }
+            if (inFlowCallArg_) {
+                const TokenKind prevK = previous().kind;
+                const bool isPrevLiteralOrClose =
+                    prevK == TokenKind::IntLiteral || prevK == TokenKind::FloatLiteral ||
+                    prevK == TokenKind::StringLiteral ||
+                    prevK == TokenKind::KwTrue || prevK == TokenKind::KwFalse ||
+                    prevK == TokenKind::KwNull || prevK == TokenKind::RBrace ||
+                    prevK == TokenKind::RParen || prevK == TokenKind::RBracket;
+                if (peekAt(2).kind == TokenKind::LeftArrow || isPrevLiteralOrClose) {
+                    break;
+                }
+            }
+        }
         Precedence prec = infixPrecedence(peek().kind);
         if (peek().kind == TokenKind::Question && !isNullSafeMemberAtCurrent()) {
             prec = Precedence::Ternary;
@@ -2605,7 +2626,10 @@ ExprPtr Parser::parseFlowCall(ExprPtr callee) {
             reportError("Positional argument cannot follow a named argument", peek().span);
         }
 
+        const bool prevFlowArg = inFlowCallArg_;
+        inFlowCallArg_ = true;
         ExprPtr value = parseExpression(Precedence::FlowCall);
+        inFlowCallArg_ = prevFlowArg;
         if (!value) return nullptr;
 
         const core::Span argSpan = mergeSpan(argStart, value->span);

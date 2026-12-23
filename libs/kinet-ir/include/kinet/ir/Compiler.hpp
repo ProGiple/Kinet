@@ -217,7 +217,8 @@ private:
                                    const frontend::Expr* objExpr,
                                    const std::vector<frontend::CallArg>* args,
                                    uint8_t dst,
-                                   core::Span span);
+                                   core::Span span,
+                                   std::optional<uint8_t> precompiledObjReg = std::nullopt);
     std::optional<uint8_t> tryCompileConcurrencyIntrinsic(const sema::MethodSig& sig,
                                                           std::optional<uint8_t> receiverReg,
                                                           const std::vector<frontend::CallArg>* args,

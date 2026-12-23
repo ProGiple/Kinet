@@ -237,6 +237,15 @@ struct SemaContext {
     std::unordered_map<const frontend::ClassDecl*, std::string> declToFqn;
 
     std::unordered_map<const frontend::Expr*, TypeID> exprTypes;
+    struct ResolvedVarInfo {
+        TypeID type = kErrorType;
+        MemoryColor color = MemoryColor::Safe;
+        bool explicitType = false;
+        bool isLock = false;
+    };
+    std::unordered_map<const frontend::VarDeclStmt*, ResolvedVarInfo> resolvedVars;
+    std::unordered_map<const frontend::FieldDecl*, ResolvedVarInfo> resolvedFields;
+    std::unordered_map<const frontend::ParamDecl*, ResolvedVarInfo> resolvedParams;
     std::unordered_set<const frontend::VarDeclStmt*> capturedBoxedVars;
     std::unordered_map<const frontend::Expr*, bool> implicitVarDecls;
     std::unordered_map<const frontend::Expr*, const MethodSig*> resolvedCalls;
