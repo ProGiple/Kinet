@@ -5465,6 +5465,12 @@ TypeID TypeChecker::checkMemberExpr(const frontend::Expr& exprNode,
         lookupType = info.inner;
     }
 
+    if (expr.member == "toBytes") {
+        if (const ClassSymbol* pCls = findClassByType(lookupType); pCls && pCls->isPacked) {
+            return ctx_.types.getOrCreateArray(kUbyteType);
+        }
+    }
+
     bool isLazyReceiver = false;
     if (ctx_.types.get(lookupType).kind == TypeKind::Lazy) {
         const TypeID innerT = ctx_.types.get(lookupType).inner;
@@ -5739,6 +5745,24 @@ TypeID TypeChecker::checkCallExpr(const frontend::CallExpr& expr, core::Span spa
     if (const auto* id = std::get_if<frontend::IdentExpr>(&target->node); id && currentClass_) {
         hintMethod = pickHintMethod(collectMethodCandidates(currentClass_->typeId, id->name, unifier));
     } else if (const auto* mem = std::get_if<frontend::MemberExpr>(&target->node)) {
+        if (const auto* objId = std::get_if<frontend::IdentExpr>(&mem->object->node);
+            objId && mem->member == "fromBytes") {
+            if (auto pTid = ctx_.types.lookupByName(objId->name)) {
+                if (const ClassSymbol* pCls = findClassByType(*pTid); pCls && pCls->isPacked) {
+                    const TypeID ubyteArrT = ctx_.types.getOrCreateArray(kUbyteType);
+                    if (expr.args.size() != 1) {
+                        reportError("'" + std::string(objId->name) + ".fromBytes' expects 1 ubyte[] argument", span);
+                    } else {
+                        const TypeID aT = checkExpr(*expr.args[0].value, ubyteArrT);
+                        if (!isAssignableWithHierarchy(ubyteArrT, aT)) {
+                            reportError("'" + std::string(objId->name) + ".fromBytes' expects 'ubyte[]', got '" +
+                                        ctx_.types.get(aT).name + "'", expr.args[0].span);
+                        }
+                    }
+                    return pCls->typeId;
+                }
+            }
+        }
         if (const auto* objId = std::get_if<frontend::IdentExpr>(&mem->object->node); objId && objId->name == "Incoming") {
             const std::string_view sm = mem->member;
             if (sm == "completed" || sm == "failed" || sm == "supplyAsync" || sm == "runAsync" || sm == "allOf" || sm == "anyOf") {

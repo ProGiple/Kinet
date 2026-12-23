@@ -27,7 +27,9 @@ public scoped class TcpSocket {
 
     public isOpen (bool) => false;
     public phase Open send (int~) { -arg data: string; return 0; }
+    public phase Open sendBytes (int~) { -arg data: ubyte[]; return 0; }
     public phase Open recv (string~) { -arg maxBytes: int = 4096; return ""; }
+    public phase Open recvBytes (ubyte[]~) { -arg maxBytes: int = 4096; return []; }
     public phase Open close => phase = Closed;
     destructor {}
 }

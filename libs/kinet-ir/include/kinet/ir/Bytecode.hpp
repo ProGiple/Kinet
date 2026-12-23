@@ -549,6 +549,8 @@ enum class HostFuncId : uint16_t {
     IncomingHandle = 921,
     IncomingThenCombine = 922,
     IncomingRunAsync = 923,
+    PackedToBytes = 924,
+    PackedFromBytes = 925,
 
     TypesClassesWithMark = 500,
     ClassFieldsWithMark = 501,
@@ -767,6 +769,8 @@ enum class HostFuncId : uint16_t {
     TcpRecv = 782,
     TcpIsOpen = 783,
     TcpClose = 784,
+    TcpSendBytes = 785,
+    TcpRecvBytes = 786,
     DbStmtExecuteQuery = 718,
     DbStmtReset = 719,
     DbStmtClose = 720,
@@ -917,6 +921,8 @@ struct ClassMetadata {
     uint32_t typeId = 0;
     uint16_t totalSlots = 0;
     bool isPacked = false;
+    bool isContract = false;
+    bool isAbstract = false;
     uint32_t packedByteSize = 0;
     uint64_t refFieldMask = 0;
     std::vector<BitFieldDesc> bitFields{};
@@ -1149,6 +1155,17 @@ inline std::string resolveEntryPoint(const BytecodeModule& mod,
         }
         return base.ends_with("::main") || base.ends_with("::startProgram");
     };
+    auto isNonConcreteEntry = [&](std::string_view fnName) -> bool {
+        const size_t sep = fnName.find("::");
+        if (sep == std::string_view::npos) return false;
+        const std::string_view clsName = fnName.substr(0, sep);
+        for (const auto& cls : mod.classes) {
+            if (cls.name == clsName) {
+                return cls.isContract || cls.isAbstract;
+            }
+        }
+        return false;
+    };
 
     if (!requestedEntry.empty()) {
         std::string noArgMatch;
@@ -1172,6 +1189,7 @@ inline std::string resolveEntryPoint(const BytecodeModule& mod,
     std::string withArgEntry;
     for (const auto& fn : mod.functions) {
         if (!isEntryMethodBase(fn.name, {})) continue;
+        if (isNonConcreteEntry(fn.name)) continue;
         if (fn.entryArgSlot >= 0) {
             if (withArgEntry.empty()) withArgEntry = fn.name;
         } else {

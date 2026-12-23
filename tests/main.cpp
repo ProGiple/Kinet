@@ -9073,6 +9073,85 @@ class Main {
 }
 )kn", "Main::main", {"42", "9", "9", "-1", "42", "1"});
 
+    // 311. Packed frame toBytes / fromBytes roundtrip (6-byte wire format)
+    t.expectVmOutput("311. Packed frame toBytes/fromBytes roundtrip", R"kn(
+namespace test;
+
+*packed
+frame Packet {
+    field size: int;
+    field active: bool;
+    field flag: bit[1];
+    field offset: sbit[12];
+}
+
+class Main {
+    main {
+        p = new Packet {
+            size = 123456;
+            active = true;
+            flag = 1;
+            offset = -42;
+        };
+        raw: ubyte[] = p.toBytes;
+        Console.log <- raw.len;
+        p2 = Packet.fromBytes <- raw;
+        Console.log <- p2.size;
+        Console.log <- p2.active;
+        Console.log <- p2.flag;
+        Console.log <- p2.offset;
+    }
+}
+)kn", "Main::main", {"6", "123456", "true", "1", "-42"});
+
+    // 312. Flexible main in contract (skipped as direct entry, inherited by concrete class)
+    t.expectVmOutput("312. Flexible main inherited from contract", R"kn(
+namespace test;
+
+contract Runnable {
+    main {
+        Console.log <- "from-contract";
+    }
+}
+
+class App {
+    contract this public Runnable;
+}
+)kn", "", {"from-contract"});
+
+    // 313. TcpSocket sendBytes/recvBytes typecheck with packed frame toBytes
+    t.expectSema("313. TcpSocket sendBytes/recvBytes with packed frame", R"kn(
+namespace test;
+import kinet.net.TcpSocket;
+
+*packed
+frame Packet {
+    field id: int;
+    field active: bool;
+}
+
+class NetTest {
+    main {
+        try {
+            sock = TcpSocket.connect <- "127.0.0.1", 9000;
+            if sock.hasException { return; }
+            p = new Packet { id = 7; active = true; };
+            n = sock.sendBytes <- p.toBytes;
+            if n.hasException { return; }
+            buf = sock.recvBytes <- 5;
+            if buf.hasException { return; }
+            p2 = Packet.fromBytes <- buf;
+            sock.close;
+            Console.log <- n;
+            Console.log <- p2.id;
+            sock.suppress;
+            n.suppress;
+            buf.suppress;
+        }
+    }
+}
+)kn", false);
+
     return t.summary();
 }
 

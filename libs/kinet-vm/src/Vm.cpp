@@ -8007,6 +8007,141 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
             baseRegs[ir::kStringSlots] = 0;
             return true;
         }
+        case HostFuncId::TcpSendBytes: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            const uint16_t exClsIdx = static_cast<uint16_t>(baseRegs[1]);
+            auto* arr = reinterpret_cast<ArrayHeader*>(asObjPtr(baseRegs[2]));
+            auto makeSockEx = [&](std::string_view msg) {
+                ObjectHeader* exObj = (exClsIdx != 0xFFFFu && exClsIdx < module.classes.size())
+                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Owned, &module)
+                    : nullptr;
+                if (exObj && !module.classes[exClsIdx].stringFieldOffsets.empty()) {
+                    StringFrame::storeToSlots(heap_.objectSlots(exObj) + module.classes[exClsIdx].stringFieldOffsets[0],
+                                              StringFrame::makeFromView(msg));
+                }
+                baseRegs[0] = 0;
+                baseRegs[1] = fromObjPtr(exObj);
+            };
+            http::sock::SocketHandle fd = http::sock::kInvalid;
+            if (obj && obj->classIdx < module.classes.size() && module.classes[obj->classIdx].totalSlots > 0) {
+                const uint64_t id = heap_.objectSlots(obj)[module.classes[obj->classIdx].totalSlots - 1];
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->tcpSockets.find(id); it != rt_->tcpSockets.end()) fd = it->second;
+            }
+            if (fd == http::sock::kInvalid) {
+                makeSockEx("TcpSocket is closed");
+                return true;
+            }
+            std::vector<uint8_t> raw;
+            if (arr && arr->length > 0) {
+                raw.resize(arr->length);
+                const uint64_t* slots = heap_.arrayData(arr);
+                for (uint64_t i = 0; i < arr->length; ++i) {
+                    raw[i] = static_cast<uint8_t>(slots[i] & 0xFFu);
+                }
+            }
+            size_t totalSent = 0;
+            while (totalSent < raw.size()) {
+#if defined(_WIN32)
+                const int n = ::send(fd, reinterpret_cast<const char*>(raw.data() + totalSent),
+                                     static_cast<int>(raw.size() - totalSent), 0);
+#else
+                const ssize_t n = ::send(fd, raw.data() + totalSent, raw.size() - totalSent, 0);
+#endif
+                if (n <= 0) {
+                    makeSockEx("TcpSocket.sendBytes failed");
+                    return true;
+                }
+                totalSent += static_cast<size_t>(n);
+            }
+            baseRegs[0] = static_cast<uint64_t>(totalSent);
+            baseRegs[1] = 0;
+            return true;
+        }
+        case HostFuncId::TcpRecvBytes: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            const uint16_t exClsIdx = static_cast<uint16_t>(baseRegs[1]);
+            const int64_t reqBytes = asI64(baseRegs[2]);
+            const size_t maxBytes = static_cast<size_t>(std::clamp<int64_t>(reqBytes, 1, 65536));
+            auto makeSockEx = [&](std::string_view msg) {
+                ObjectHeader* exObj = (exClsIdx != 0xFFFFu && exClsIdx < module.classes.size())
+                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Owned, &module)
+                    : nullptr;
+                if (exObj && !module.classes[exClsIdx].stringFieldOffsets.empty()) {
+                    StringFrame::storeToSlots(heap_.objectSlots(exObj) + module.classes[exClsIdx].stringFieldOffsets[0],
+                                              StringFrame::makeFromView(msg));
+                }
+                baseRegs[0] = 0;
+                baseRegs[1] = fromObjPtr(exObj);
+            };
+            http::sock::SocketHandle fd = http::sock::kInvalid;
+            if (obj && obj->classIdx < module.classes.size() && module.classes[obj->classIdx].totalSlots > 0) {
+                const uint64_t id = heap_.objectSlots(obj)[module.classes[obj->classIdx].totalSlots - 1];
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->tcpSockets.find(id); it != rt_->tcpSockets.end()) fd = it->second;
+            }
+            if (fd == http::sock::kInvalid) {
+                makeSockEx("TcpSocket is closed");
+                return true;
+            }
+            std::vector<uint8_t> buf(maxBytes, 0u);
+#if defined(_WIN32)
+            const int n = ::recv(fd, reinterpret_cast<char*>(buf.data()), static_cast<int>(maxBytes), 0);
+#else
+            const ssize_t n = ::recv(fd, buf.data(), maxBytes, 0);
+#endif
+            if (n < 0) {
+                makeSockEx("TcpSocket.recvBytes failed");
+                return true;
+            }
+            ArrayHeader* arr = heap_.allocArray(static_cast<uint64_t>(n), 1, false, HeapColor::Safe, false);
+            uint64_t* slots = heap_.arrayData(arr);
+            for (int64_t i = 0; i < static_cast<int64_t>(n); ++i) {
+                slots[i] = static_cast<uint64_t>(buf[static_cast<size_t>(i)]);
+            }
+            baseRegs[0] = fromObjPtr(&arr->header);
+            baseRegs[1] = 0;
+            return true;
+        }
+        case HostFuncId::PackedToBytes: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (!obj || obj->classIdx >= module.classes.size()) {
+                outError = "NullPointerException in packed frame toBytes";
+                return false;
+            }
+            const auto& meta = module.classes[obj->classIdx];
+            const uint64_t byteLen = meta.packedByteSize;
+            ArrayHeader* arr = heap_.allocArray(byteLen, 1, false, HeapColor::Safe, false);
+            const auto* raw = reinterpret_cast<const uint8_t*>(heap_.objectSlots(obj));
+            uint64_t* slots = heap_.arrayData(arr);
+            for (uint64_t i = 0; i < byteLen; ++i) {
+                slots[i] = static_cast<uint64_t>(raw[i]);
+            }
+            baseRegs[0] = fromObjPtr(&arr->header);
+            return true;
+        }
+        case HostFuncId::PackedFromBytes: {
+            const uint16_t clsIdx = static_cast<uint16_t>(baseRegs[0]);
+            auto* arr = reinterpret_cast<ArrayHeader*>(asObjPtr(baseRegs[1]));
+            const bool allocOwned = (baseRegs[2] != 0);
+            if (clsIdx >= module.classes.size()) {
+                outError = "InvalidClassIndexError in packed frame fromBytes";
+                return false;
+            }
+            const auto& meta = module.classes[clsIdx];
+            ObjectHeader* obj = heap_.allocObject(
+                clsIdx, meta.totalSlots, allocOwned ? HeapColor::Owned : HeapColor::Safe, &module);
+            if (arr && arr->length > 0 && meta.packedByteSize > 0) {
+                auto* dstRaw = reinterpret_cast<uint8_t*>(heap_.objectSlots(obj));
+                const uint64_t* slots = heap_.arrayData(arr);
+                const size_t n = std::min<size_t>(static_cast<size_t>(arr->length), static_cast<size_t>(meta.packedByteSize));
+                for (size_t i = 0; i < n; ++i) {
+                    dstRaw[i] = static_cast<uint8_t>(slots[i] & 0xFFu);
+                }
+            }
+            baseRegs[0] = fromObjPtr(obj);
+            return true;
+        }
         case HostFuncId::TcpIsOpen: {
             ObjectHeader* obj = asObjPtr(baseRegs[0]);
             bool open = false;

@@ -42,7 +42,11 @@ public:
             writeStr(out, cls.name);
             writeU32(out, cls.typeId);
             writeU16(out, cls.totalSlots);
-            writeU8(out, cls.isPacked ? 1u : 0u);
+            const uint8_t clsFlags = static_cast<uint8_t>(
+                (cls.isPacked ? 1u : 0u) |
+                (cls.isContract ? 2u : 0u) |
+                (cls.isAbstract ? 4u : 0u));
+            writeU8(out, clsFlags);
             writeU32(out, cls.packedByteSize);
             writeU64(out, cls.refFieldMask);
 
@@ -304,7 +308,9 @@ public:
                 !readU64(data, pos, cls.refFieldMask)) {
                 return fail("Truncated class metadata");
             }
-            cls.isPacked = (packedFlag != 0);
+            cls.isPacked = (packedFlag & 1u) != 0;
+            cls.isContract = (packedFlag & 2u) != 0;
+            cls.isAbstract = (packedFlag & 4u) != 0;
 
             uint32_t nBf = 0;
             if (!readU32(data, pos, nBf) || !checkCount(nBf, 4)) return fail("Truncated bitfields");
