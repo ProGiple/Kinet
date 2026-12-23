@@ -1884,7 +1884,7 @@ static int runLspServer(const std::vector<LoadedUnit>& coreUnits) {
         if (method == "initialize") {
             const std::string resp = "{\"jsonrpc\":\"2.0\",\"id\":" + (idStr.empty() ? "null" : idStr) +
                 ",\"result\":{\"capabilities\":{\"textDocumentSync\":1},"
-                "\"serverInfo\":{\"name\":\"kinet-lsp\",\"version\":\"1.6.0\"}}}";
+                "\"serverInfo\":{\"name\":\"kinet-lsp\",\"version\":\"1.7.0\"}}}";
             lspSendMessage(resp);
         } else if (method == "shutdown") {
             shutdownRequested = true;
