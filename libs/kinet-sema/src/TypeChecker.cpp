@@ -1533,7 +1533,13 @@ void TypeChecker::collectClassMembers(const frontend::ClassDecl& cls,
             reportError("'lambda-contract' '" + std::string(cls.name) + "' cannot declare fields", declSpan);
             continue;
         }
-        if (f.isEmbody) sym.isAbstract = true;
+        if (f.isEmbody) {
+            if (!sym.isContract) {
+                reportError("'embody' field '" + std::string(f.name) + "' can only be declared in a 'contract'", declSpan);
+            } else {
+                const_cast<ClassSymbol&>(sym).isAbstract = true;
+            }
+        }
         if (f.isChain) {
             const auto* mem = f.initializer ? std::get_if<frontend::MemberExpr>(&f.initializer->node) : nullptr;
             const auto* baseIdent = mem ? std::get_if<frontend::IdentExpr>(&mem->object->node) : nullptr;
@@ -2107,7 +2113,7 @@ void TypeChecker::validateFamilyTree(const ClassSymbol& sym, core::Span declSpan
         }
     }
 
-    if (!sym.isAbstract && !sym.isContract && !sym.isTemplate && !sym.isMark && !sym.isEnum && !sym.isLambdaContract) {
+    if (!sym.isContract && !sym.isTemplate && !sym.isMark && !sym.isEnum && !sym.isLambdaContract) {
         std::unordered_map<std::string, std::string_view> requiredEmbodyMethods;
         std::unordered_map<std::string_view, std::string_view> requiredEmbodyFields;
         std::unordered_set<std::string> implementedMethods;
@@ -2136,14 +2142,14 @@ void TypeChecker::validateFamilyTree(const ClassSymbol& sym, core::Span declSpan
         collectHierarchy(collectHierarchy, &sym);
         for (const auto& [k, mName] : requiredEmbodyMethods) {
             if (!implementedMethods.contains(k)) {
-                reportError("Class '" + (sym.decl ? std::string(sym.decl->name) : sym.fqn) +
-                            "' must implement 'embody' method '" + std::string(mName) + "'", declSpan);
+                const_cast<ClassSymbol&>(sym).isAbstract = true;
+                break;
             }
         }
         for (const auto& [fn, _] : requiredEmbodyFields) {
             if (!implementedFields.contains(fn)) {
                 reportError("Class '" + (sym.decl ? std::string(sym.decl->name) : sym.fqn) +
-                            "' must implement 'embody' field '" + std::string(fn) + "'", declSpan);
+                            "' must explicitly declare 'embody' field '" + std::string(fn) + "'", declSpan);
             }
         }
     }

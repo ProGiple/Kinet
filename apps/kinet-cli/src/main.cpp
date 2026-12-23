@@ -162,6 +162,7 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
     bool quietMode = false;
     bool emitLlvmOnly = false;
     bool forceUpdateDeps = false;
+    bool cleanCache = false;
     std::optional<TargetMode> forcedMode;
     std::optional<TargetSpec> forcedTarget;
     std::string sysrootPath;
@@ -191,6 +192,8 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
             quietMode = true;
         } else if (args[i] == "--update" || args[i] == "-u") {
             forceUpdateDeps = true;
+        } else if (args[i] == "--clean" || args[i] == "--no-cache") {
+            cleanCache = true;
         } else if (args[i] == "--vm") {
             forcedMode = TargetMode::VM;
         } else if (args[i] == "--jit") {
@@ -286,6 +289,108 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
             return EXIT_FAILURE;
         }
         return EXIT_SUCCESS;
+    }
+
+    // Fast `.kbc` build cache for `kn run`: skips LEX/PARSE/SEMA/IR when sources & toolchain are unchanged
+    std::filesystem::path runCacheFile;
+    if (command == "run" && !cleanCache && !debugMode && !disasmMode && !forceUpdateDeps &&
+        !files.empty() && files[0].extension() != ".kar" && files[0].extension() != ".kbc") {
+        auto fnv1a = [](uint64_t& h, std::string_view data) {
+            for (unsigned char c : data) {
+                h ^= static_cast<uint64_t>(c);
+                h *= 1099511628211ULL;
+            }
+        };
+        uint64_t h = 14695981039346656037ULL;
+        fnv1a(h, "kinet-cache-v1:");
+        fnv1a(h, KINET_VERSION);
+        fnv1a(h, entryName);
+        if (forcedMode) fnv1a(h, std::to_string(static_cast<int>(*forcedMode)));
+
+        std::error_code exeEc;
+        if (std::filesystem::exists("/proc/self/exe", exeEc)) {
+            const auto sz = std::filesystem::file_size("/proc/self/exe", exeEc);
+            const auto mt = std::filesystem::last_write_time("/proc/self/exe", exeEc).time_since_epoch().count();
+            fnv1a(h, std::to_string(sz) + ":" + std::to_string(mt));
+        }
+
+        std::vector<std::filesystem::path> hashFiles;
+        std::filesystem::path projectRoot;
+        for (const auto& f : files) {
+            std::error_code ec;
+            const auto cf = std::filesystem::weakly_canonical(f, ec);
+            if (!cf.empty() && std::filesystem::is_regular_file(cf, ec)) {
+                hashFiles.push_back(cf);
+                if (projectRoot.empty()) {
+                    auto cur = cf.parent_path();
+                    for (int up = 0; up < 5 && !cur.empty(); ++up) {
+                        const auto pCand = cur / "props.kn";
+                        if (std::filesystem::is_regular_file(pCand, ec)) {
+                            projectRoot = cur;
+                            hashFiles.push_back(pCand);
+                            break;
+                        }
+                        if (!cur.has_parent_path() || cur.parent_path() == cur) break;
+                        cur = cur.parent_path();
+                    }
+                }
+            }
+        }
+        if (projectRoot.empty() && !hashFiles.empty()) {
+            projectRoot = hashFiles.front().parent_path();
+        }
+        std::sort(hashFiles.begin(), hashFiles.end());
+        hashFiles.erase(std::unique(hashFiles.begin(), hashFiles.end()), hashFiles.end());
+
+        bool hashOk = !hashFiles.empty();
+        for (const auto& hf : hashFiles) {
+            std::ifstream ifs(hf, std::ios::binary);
+            if (!ifs) { hashOk = false; break; }
+            std::string buf((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            fnv1a(h, hf.string());
+            fnv1a(h, "\0");
+            fnv1a(h, buf);
+            fnv1a(h, "\xFF");
+        }
+        if (hashOk && !projectRoot.empty()) {
+            char hexBuf[17];
+            std::snprintf(hexBuf, sizeof(hexBuf), "%016llx", static_cast<unsigned long long>(h));
+            runCacheFile = projectRoot / "build" / ".kinet-cache" / (std::string(hexBuf) + ".kbc");
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(runCacheFile, ec)) {
+                const auto tCache = Clock::now();
+                std::string cacheErr;
+                if (const auto cachedModOpt = KbcSerializer::loadFromFile(runCacheFile.string(), &cacheErr)) {
+                    const BytecodeModule& cachedMod = *cachedModOpt;
+                    const double cacheMs = msSince(tCache);
+                    const std::string resolvedEntry = resolveEntryPoint(cachedMod, entryName, !programArgs.empty());
+                    if (!resolvedEntry.empty()) {
+                        const auto tVm = Clock::now();
+                        VirtualMachine vm;
+                        VmConfig vmCfg{
+                            .debugTrace = debugMode,
+                            .traceOut = &std::cout,
+                            .stdoutStream = &std::cout,
+                            .programArgs = programArgs
+                        };
+                        const VmResult res = vm.execute(cachedMod, resolvedEntry, vmCfg);
+                        const double vmMs = msSince(tVm);
+                        std::vector<PhaseTiming> cPhases;
+                        cPhases.push_back(PhaseTiming{"CACHE", cacheMs, "hit " + runCacheFile.filename().string(), true});
+                        cPhases.push_back(PhaseTiming{"VM", vmMs,
+                            res.ok ? (std::to_string(res.instructionsExecuted) + " ops, leaks=" + std::to_string(res.liveOwnedAfterRun))
+                                   : "runtime error",
+                            res.ok});
+                        if (!quietMode) std::cout << renderer.renderPipelineBanner(resolvedEntry, cPhases, debugMode);
+                        if (!res.ok) {
+                            renderVmError(renderer, res, files.back().filename().string(), {});
+                            return EXIT_FAILURE;
+                        }
+                        return EXIT_SUCCESS;
+                    }
+                }
+            }
+        }
     }
 
     std::vector<LoadedUnit> units;
@@ -986,6 +1091,12 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
 
     phases.push_back(PhaseTiming{"IR", irMs, std::to_string(compiled.module.functions.size()) + " chunks", true});
 
+    if (!runCacheFile.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(runCacheFile.parent_path(), ec);
+        (void)KbcSerializer::saveToFile(runCacheFile.string(), compiled.module);
+    }
+
     entryName = resolveEntryPoint(compiled.module, entryName, !programArgs.empty());
     if (entryName.empty()) {
         std::cerr << renderer.render(Diagnostic{
@@ -1098,7 +1209,7 @@ void printCliUsage(std::ostream& out) {
     out << "Kinet CLI v" << KINET_VERSION << "\n"
         << "Commands:\n"
         << "  kn init    [dir] [--force]          Scaffold props.kn, src/main.kn, AGENTS.md, .gitignore\n"
-        << "  kn run     <files...> [--vm|--jit|--aot] [--target T] [--entry C::m] [-q|--quiet] [--update] [--debug] [--disasm]\n"
+        << "  kn run     <files...> [--vm|--jit|--aot] [--target T] [--entry C::m] [-q|--quiet] [--update] [--clean|--no-cache] [--debug] [--disasm]\n"
         << "  kn build   <files...> [--aot|--emit-llvm] [--target T] [--sysroot P] [-o|--out path] [--update]\n"
         << "  kn targets                          List supported cross-compilation targets\n"
         << "  kn pack    [props.kn|dir] [-o out.kar] [--install] [--stdlib]\n"

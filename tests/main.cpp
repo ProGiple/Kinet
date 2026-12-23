@@ -5562,10 +5562,20 @@ class JsonPerfApp {
 }
 )kn", "JsonPerfApp::main", {"true"});
 
-    t.expectSema("209a. Sema: concrete class missing embody method rejected", R"kn(
+    t.expectSema("209a. Sema: class missing embody method becomes abstract automatically", R"kn(
 contract Greeter { embody greet (string); }
 class BadGreeter { contract this public Greeter; }
-)kn", true, "must implement 'embody'");
+class Main { main { x = new BadGreeter; } }
+)kn", true, "Cannot instantiate abstract/contract type");
+
+    t.expectSema("209a2. Sema: class missing embody field rejected even if abstract", R"kn(
+contract HasField { embody field id: int; embody run; }
+class BadImpl { contract this public HasField; }
+)kn", true, "must explicitly declare 'embody' field");
+
+    t.expectSema("209a3. Sema: embody field directly in class rejected", R"kn(
+class BadClass { embody field id: int; }
+)kn", true, "can only be declared in a 'contract'");
 
     t.expectSema("209b. Sema: inheriting from lock class rejected", R"kn(
 lock class SealedBase {}
