@@ -7195,10 +7195,40 @@ std::optional<TypeID> TypeChecker::checkConcurrencyMethod(TypeID objType,
             }
             if (retInner == kAnyType && args[0].value) {
                 if (const auto* lam = std::get_if<frontend::LambdaExpr>(&args[0].value->node);
-                    lam && !lam->methods.empty() && lam->methods[0].exprBody) {
-                    if (auto eit = ctx_.exprTypes.find(lam->methods[0].exprBody.get());
-                        eit != ctx_.exprTypes.end() && eit->second != kErrorType && eit->second != kNoneType) {
-                        retInner = ctx_.types.materialize(eit->second);
+                    lam && !lam->methods.empty()) {
+                    if (lam->methods[0].exprBody) {
+                        if (auto eit = ctx_.exprTypes.find(lam->methods[0].exprBody.get());
+                            eit != ctx_.exprTypes.end() && eit->second != kErrorType && eit->second != kNoneType) {
+                            retInner = ctx_.types.materialize(eit->second);
+                        }
+                    } else if (lam->methods[0].body) {
+                        std::function<TypeID(const frontend::Stmt*)> findRet = [&](const frontend::Stmt* st) -> TypeID {
+                            if (!st) return kErrorType;
+                            if (const auto* rs = std::get_if<frontend::ReturnStmt>(&st->node)) {
+                                if (!rs->values.empty() && rs->values[0]) {
+                                    if (auto eit = ctx_.exprTypes.find(rs->values[0].get());
+                                        eit != ctx_.exprTypes.end() && eit->second != kErrorType && eit->second != kNoneType) {
+                                        return ctx_.types.materialize(eit->second);
+                                    }
+                                }
+                                return kNoneType;
+                            }
+                            if (const auto* blk = std::get_if<frontend::BlockStmt>(&st->node)) {
+                                for (const auto& s : blk->statements) {
+                                    const TypeID r = findRet(s.get());
+                                    if (r != kErrorType) return r;
+                                }
+                            } else if (const auto* iff = std::get_if<frontend::IfStmt>(&st->node)) {
+                                for (const auto& br : iff->branches) {
+                                    const TypeID r = findRet(br.body.get());
+                                    if (r != kErrorType) return r;
+                                }
+                                if (const TypeID r = findRet(iff->elseBranch.get()); r != kErrorType) return r;
+                            }
+                            return kErrorType;
+                        };
+                        const TypeID blkRet = findRet(lam->methods[0].body.get());
+                        if (blkRet != kErrorType) retInner = blkRet;
                     }
                 }
             }
@@ -7258,10 +7288,40 @@ std::optional<TypeID> TypeChecker::checkConcurrencyMethod(TypeID objType,
             }
             if (retInner == kAnyType && args[0].value) {
                 if (const auto* lam = std::get_if<frontend::LambdaExpr>(&args[0].value->node);
-                    lam && !lam->methods.empty() && lam->methods[0].exprBody) {
-                    if (auto eit = ctx_.exprTypes.find(lam->methods[0].exprBody.get());
-                        eit != ctx_.exprTypes.end() && eit->second != kErrorType && eit->second != kNoneType) {
-                        retInner = ctx_.types.materialize(eit->second);
+                    lam && !lam->methods.empty()) {
+                    if (lam->methods[0].exprBody) {
+                        if (auto eit = ctx_.exprTypes.find(lam->methods[0].exprBody.get());
+                            eit != ctx_.exprTypes.end() && eit->second != kErrorType && eit->second != kNoneType) {
+                            retInner = ctx_.types.materialize(eit->second);
+                        }
+                    } else if (lam->methods[0].body) {
+                        std::function<TypeID(const frontend::Stmt*)> findRet = [&](const frontend::Stmt* st) -> TypeID {
+                            if (!st) return kErrorType;
+                            if (const auto* rs = std::get_if<frontend::ReturnStmt>(&st->node)) {
+                                if (!rs->values.empty() && rs->values[0]) {
+                                    if (auto eit = ctx_.exprTypes.find(rs->values[0].get());
+                                        eit != ctx_.exprTypes.end() && eit->second != kErrorType && eit->second != kNoneType) {
+                                        return ctx_.types.materialize(eit->second);
+                                    }
+                                }
+                                return kNoneType;
+                            }
+                            if (const auto* blk = std::get_if<frontend::BlockStmt>(&st->node)) {
+                                for (const auto& s : blk->statements) {
+                                    const TypeID r = findRet(s.get());
+                                    if (r != kErrorType) return r;
+                                }
+                            } else if (const auto* iff = std::get_if<frontend::IfStmt>(&st->node)) {
+                                for (const auto& br : iff->branches) {
+                                    const TypeID r = findRet(br.body.get());
+                                    if (r != kErrorType) return r;
+                                }
+                                if (const TypeID r = findRet(iff->elseBranch.get()); r != kErrorType) return r;
+                            }
+                            return kErrorType;
+                        };
+                        const TypeID blkRet = findRet(lam->methods[0].body.get());
+                        if (blkRet != kErrorType) retInner = blkRet;
                     }
                 }
             }
