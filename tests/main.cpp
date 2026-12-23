@@ -8983,15 +8983,22 @@ class Main {
 }
 )kn", "Main::main", {"5"});
 
-    // 308. Multiline .then chaining without parens & cascade .. on Incoming
-    t.expectVmOutput("308. Multiline Incoming chaining and cascade", R"kn(
+    // 308. Triple-dot chain (...) on Incoming & regular objects, plus double-dot cascade (..)
+    t.expectVmOutput("308. Triple-dot chain (...) and cascade (..)", R"kn(
 namespace test;
+
+class Calc {
+    public add (int) {
+        -arg x: int;
+        return x + 10;
+    }
+}
 
 class Main {
     main {
         scoped res = startAsync
-            .then <- [i] => i * 2
-            .then <- [i] => i + 1;
+            ...then <- [i] => i * 2
+            ...then <- [i] => i + 1;
         Console.log <- wait res;
 
         scoped p = new Incoming<int>;
@@ -9000,13 +9007,17 @@ class Main {
         }
          ..complete <- 42;
         Console.log <- p.wait;
+
+        c = new Calc;
+        v = c...add <- 5;
+        Console.log <- v;
     }
 
     async startAsync (int) {
         return 5;
     }
 }
-)kn", "Main::main", {"11", "42", "42"});
+)kn", "Main::main", {"11", "42", "42", "15"});
 
     // 309. Incoming complete/fail return bool, cancel/isCancelled, waitTimeout/orTimeout
     t.expectVmOutput("309. Incoming bool complete, cancel, timeouts", R"kn(

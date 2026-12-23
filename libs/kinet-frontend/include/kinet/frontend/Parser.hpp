@@ -144,7 +144,7 @@ private:
     ExprPtr parsePrefix();
     ExprPtr parseInfix(ExprPtr left, Precedence prec);
     ExprPtr parseFlowCall(ExprPtr callee);
-    ExprPtr parseCascade(ExprPtr target);
+    ExprPtr parseCascade(ExprPtr target, bool isChain = false);
     ExprPtr parseIndex(ExprPtr object);
     ExprPtr parseMember(ExprPtr object, bool isNullSafe);
     ExprPtr parseArrayLiteral();
@@ -159,8 +159,6 @@ private:
     uint32_t recursionDepth_ = 0;
     static constexpr uint32_t kMaxRecursionDepth = 256;
     bool inMarkArg_ = false;
-    bool inBareLambda_ = false;
-    bool inFlowCallArg_ = false;
     std::vector<ParseError> errors_;
 
     struct DepthGuard {

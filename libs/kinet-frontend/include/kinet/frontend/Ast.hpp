@@ -193,6 +193,7 @@ struct CascadeExpr {
     std::optional<TokenKind> assignOp{};
     ExprPtr assignRhs{};
     bool hasFlowArgs = false;
+    bool isChain = false;
     std::vector<CallArg> args{};
 };
 

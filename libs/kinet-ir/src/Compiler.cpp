@@ -7840,13 +7840,21 @@ uint8_t Compiler::compileCascade(const frontend::Expr& exprNode,
                                  sema::TypeID targetType,
                                  bool allocOwned,
                                  core::Span span) {
-    const uint8_t objReg = compileExpr(*expr.target, dst, targetType, allocOwned);
-    const uint8_t targetW = std::max<uint8_t>(1, slotWidth(targetType));
-    if (objReg != dst) {
-        emit(encodeABC(OpCode::MovN, dst, objReg, targetW), span.line);
+    const sema::TypeID recvType = expr.isChain ? exprType(*expr.target) : targetType;
+    const uint8_t objSavedTop = regTop_;
+    uint8_t recvReg = dst;
+    if (expr.isChain) {
+        recvReg = compileExpr(*expr.target, std::nullopt, recvType, allocOwned);
+    } else {
+        const uint8_t objReg = compileExpr(*expr.target, dst, targetType, allocOwned);
+        const uint8_t targetW = std::max<uint8_t>(1, slotWidth(targetType));
+        if (objReg != dst) {
+            emit(encodeABC(OpCode::MovN, dst, objReg, targetW), span.line);
+        }
+        recvReg = dst;
     }
 
-    const sema::TypeID baseType = sema_->types.unwrapExact(targetType);
+    const sema::TypeID baseType = sema_->types.unwrapExact(recvType);
 
     if (expr.assignOp.has_value()) {
         const FieldLayout* fl = findFieldLayout(baseType, expr.member);
@@ -7946,34 +7954,48 @@ uint8_t Compiler::compileCascade(const frontend::Expr& exprNode,
     }
     if (!sig && sema_->types.get(baseType).kind == sema::TypeKind::Incoming) {
         const uint8_t savedTop = regTop_;
+        if (expr.isChain) {
+            (void)compileConcurrencyCall(baseType, expr.member, nullptr, &expr.args, dst, span, recvReg);
+            regTop_ = objSavedTop;
+            return dst;
+        }
         const uint8_t tmpDst = allocRegs(std::max<uint8_t>(1, slotWidth(sema_->types.get(baseType).inner)));
-        (void)compileConcurrencyCall(baseType, expr.member, nullptr, &expr.args, tmpDst, span, dst);
+        (void)compileConcurrencyCall(baseType, expr.member, nullptr, &expr.args, tmpDst, span, recvReg);
         regTop_ = savedTop;
         return dst;
     }
     if (!sig) {
+        if (expr.isChain && !expr.hasFlowArgs) {
+            if (const FieldLayout* fl = findFieldLayout(baseType, expr.member)) {
+                emit(encodeABC(fl->type == sema::kStringType ? OpCode::GetFieldStr : OpCode::GetField,
+                               dst, recvReg, fl->slotOffset), span.line);
+                regTop_ = objSavedTop;
+                return dst;
+            }
+        }
         reportError("Unresolved cascade method '" + std::string(expr.member) + "'", span);
+        regTop_ = objSavedTop;
         return dst;
     }
 
     const uint8_t savedTop = regTop_;
-    const uint8_t tmpDst = allocRegs(std::max<uint8_t>(1, slotWidth(sig->returnType)));
+    const uint8_t callDst = expr.isChain ? dst : allocRegs(std::max<uint8_t>(1, slotWidth(sig->returnType)));
     const bool packVararg = sema_->varargCallSites.contains(&exprNode);
 
     if (isHandleClass(sig->ownerClass)) {
-        compileHostCall(*sig, dst, expr.hasFlowArgs ? &expr.args : nullptr, tmpDst, span, packVararg, exprType(exprNode));
+        compileHostCall(*sig, recvReg, expr.hasFlowArgs ? &expr.args : nullptr, callDst, span, packVararg, exprType(exprNode));
     } else if (!expr.hasFlowArgs) {
-        compileZeroArgCall(*sig, dst, tmpDst, span, true, &exprNode);
+        compileZeroArgCall(*sig, recvReg, callDst, span, true, &exprNode);
     } else {
         const bool useVirtual = !sig->isClassManage &&
                                 !(sig->decl && (sig->decl->isConstructor || sig->decl->isDestructor)) &&
                                 !sig->overrideQualifier.has_value();
-        compileMethodCallWithRecv(*sig, dst, expr.args, &exprNode, tmpDst, span, useVirtual, packVararg);
+        compileMethodCallWithRecv(*sig, recvReg, expr.args, &exprNode, callDst, span, useVirtual, packVararg);
     }
-    if (sig->returnType == sema::kStringType) {
-        emit(encodeABC(OpCode::StrFree, tmpDst), span.line);
+    if (!expr.isChain && sig->returnType == sema::kStringType) {
+        emit(encodeABC(OpCode::StrFree, callDst), span.line);
     }
-    regTop_ = savedTop;
+    regTop_ = expr.isChain ? objSavedTop : savedTop;
     return dst;
 }
 

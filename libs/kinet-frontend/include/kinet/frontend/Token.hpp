@@ -110,6 +110,7 @@ enum class TokenKind : uint16_t {
     Colon,
     Dot,
     DotDot,
+    DotDotDot,
     DotDotLess,
     Hash,
     HashBang,

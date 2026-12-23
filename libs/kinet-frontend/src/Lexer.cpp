@@ -486,7 +486,9 @@ LexResult Lexer::tokenize() {
             case '^': kind = TokenKind::Caret; break;
             case '.':
                 if (match('.')) {
-                    kind = match('<') ? TokenKind::DotDotLess : TokenKind::DotDot;
+                    if (match('.'))      kind = TokenKind::DotDotDot;
+                    else if (match('<')) kind = TokenKind::DotDotLess;
+                    else                 kind = TokenKind::DotDot;
                 } else {
                     kind = TokenKind::Dot;
                 }

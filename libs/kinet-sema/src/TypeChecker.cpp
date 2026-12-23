@@ -6227,7 +6227,7 @@ TypeID TypeChecker::checkCascadeExpr(const frontend::Expr& exprNode,
                             "' and '" + ctx_.types.get(rhsType).name + "' (use explicit 'as')", exprNode.span);
             }
         }
-        return targetType;
+        return expr.isChain ? rhsType : targetType;
     }
 
     const MethodSig* hintMethod = nullptr;
@@ -6299,15 +6299,23 @@ TypeID TypeChecker::checkCascadeExpr(const frontend::Expr& exprNode,
 
     if (baseInfo.kind == TypeKind::Incoming) {
         if (auto res = checkConcurrencyMethod(baseType, expr.member, expr.args, argTypes, exprNode.span)) {
-            return targetType;
+            return expr.isChain ? *res : targetType;
         }
         reportError("Unknown method '" + std::string(expr.member) + "' on type '" + baseInfo.name + "'", exprNode.span);
         return targetType;
     }
 
-    (void)invokeMethodOnReceiver(&exprNode, baseType, expr.member, std::nullopt,
-                                 expr.args, argTypes, kErrorType, exprNode.span);
-    return targetType;
+    if (expr.isChain && !expr.hasFlowArgs && expr.args.empty()) {
+        if (const auto cands = collectMethodCandidates(baseType, expr.member, std::nullopt); cands.empty()) {
+            if (const FieldSig* f = findFieldInHierarchy(baseType, expr.member)) {
+                return f->type;
+            }
+        }
+    }
+
+    const TypeID callRet = invokeMethodOnReceiver(&exprNode, baseType, expr.member, std::nullopt,
+                                                  expr.args, argTypes, kErrorType, exprNode.span);
+    return expr.isChain ? callRet : targetType;
 }
 
 TypeID TypeChecker::resolveNewType(const frontend::NewExpr& nw, TypeID expectedType, core::Span span) {
