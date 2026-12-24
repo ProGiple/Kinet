@@ -134,8 +134,7 @@ Kinet supports local paths, `.kar` archives, GitHub shorthands (`github:owner/re
 ## Links
 
 - [Language Specification](Specification.md)
-- [Roadmap](ROADMAP.md)
-- [VS Code Extension](tools/kinet-vscode)
+- [VS Code Extension](https://github.com/ProGiple/kinet-vscode)
 - [AI Agent Guide](llms.txt)
 
 ## License
