@@ -28,7 +28,7 @@ jobs:
 
       - name: Package tarball
         run: |
-          TAG="${GITHUB_REF_NAME:-v1.6.0}"
+          TAG="${GITHUB_REF_NAME:-v1.7.0}"
           PKG="kinet-${TAG}-linux-x64"
           mkdir -p "dist/${PKG}/bin"
           cp build-release/kn "dist/${PKG}/bin/kn"
@@ -60,7 +60,7 @@ jobs:
 
       - name: Package tarball
         run: |
-          TAG="${GITHUB_REF_NAME:-v1.6.0}"
+          TAG="${GITHUB_REF_NAME:-v1.7.0}"
           PKG="kinet-${TAG}-macos-arm64"
           mkdir -p "dist/${PKG}/bin"
           cp build-release/kn "dist/${PKG}/bin/kn"
@@ -108,7 +108,7 @@ jobs:
       - name: Package portable ZIP & .exe installer
         shell: pwsh
         run: |
-          $tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "v1.6.0" }
+          $tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "v1.7.0" }
           $ver = $tag.TrimStart('v')
           $pkg = "kinet-$tag-windows-x64"
           New-Item -ItemType Directory -Force -Path "dist/$pkg/bin" | Out-Null

@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "1.6.0"
+  #define MyAppVersion "1.7.0"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\..\dist\kinet-windows-x64"
@@ -12,11 +12,13 @@
 #endif
 
 [Setup]
-AppName=Kinet
+AppId=Kinet-{#MyAppVersion}
+AppName=Kinet {#MyAppVersion}
 AppVersion={#MyAppVersion}
 AppPublisher=Kinet
-DefaultDirName={autopf}\Kinet
+DefaultDirName={autopf}\Kinet\versions\{#MyAppVersion}
 DefaultGroupName=Kinet
+DisableDirPage=no
 OutputDir={#OutputDir}
 OutputBaseFilename={#OutputBaseName}
 Compression=lzma2
@@ -26,6 +28,10 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
 
+[Tasks]
+Name: "setactive"; Description: "Set Kinet {#MyAppVersion} as the active version ('current' & KINET_STDLIB_DIR)"; Flags: checkedonce
+Name: "addpath"; Description: "Add active Kinet bin directory to User PATH"; Flags: checkedonce
+
 [Files]
 Source: "{#SourceDir}\bin\*"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "{#SourceDir}\stdlib\*"; DestDir: "{app}\stdlib"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -33,10 +39,36 @@ Source: "{#SourceDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Registry]
-Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}\bin"; Check: NeedsAddPath(ExpandConstant('{app}\bin'))
-Root: HKCU; Subkey: "Environment"; ValueType: string; ValueName: "KINET_STDLIB_DIR"; ValueData: "{app}\stdlib"
+Root: HKCU; Subkey: "Environment"; ValueType: string; ValueName: "KINET_HOME"; ValueData: "{code:GetBaseDir}"; Tasks: setactive
+Root: HKCU; Subkey: "Environment"; ValueType: string; ValueName: "KINET_STDLIB_DIR"; ValueData: "{code:GetActiveStdlibDir}"; Tasks: setactive
+Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{code:GetActiveBinDir}"; Check: NeedsAddPath(GetActiveBinDir('')); Tasks: addpath
 
 [Code]
+function GetBaseDir(Param: string): string;
+var
+  AppDir, ParentDir: string;
+begin
+  AppDir := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
+  ParentDir := ExtractFileDir(AppDir);
+  if CompareText(ExtractFileName(ParentDir), 'versions') = 0 then
+    Result := ExtractFileDir(ParentDir)
+  else
+    Result := AppDir;
+end;
+
+function GetActiveBinDir(Param: string): string;
+begin
+  if WizardIsTaskSelected('setactive') then
+    Result := AddBackslash(GetBaseDir('')) + 'current\bin'
+  else
+    Result := AddBackslash(ExpandConstant('{app}')) + 'bin';
+end;
+
+function GetActiveStdlibDir(Param: string): string;
+begin
+  Result := AddBackslash(GetBaseDir('')) + 'current\stdlib';
+end;
+
 function NeedsAddPath(Param: string): boolean;
 var
   OrigPath: string;
@@ -47,4 +79,24 @@ begin
     exit;
   end;
   Result := Pos(';' + Param + ';', ';' + OrigPath + ';') = 0;
+end;
+
+procedure UpdateCurrentJunction();
+var
+  BaseDir, CurrentPath, AppDir, CmdArgs: string;
+  ResultCode: Integer;
+begin
+  BaseDir := GetBaseDir('');
+  AppDir := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
+  if CompareText(BaseDir, AppDir) = 0 then
+    exit;
+  CurrentPath := AddBackslash(BaseDir) + 'current';
+  CmdArgs := '/c if exist "' + CurrentPath + '" rmdir "' + CurrentPath + '" & mklink /J "' + CurrentPath + '" "' + AppDir + '"';
+  Exec(ExpandConstant('{cmd}'), CmdArgs, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if (CurStep = ssPostInstall) and WizardIsTaskSelected('setactive') then
+    UpdateCurrentJunction();
 end;
