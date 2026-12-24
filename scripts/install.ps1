@@ -1,4 +1,4 @@
-# Kinet Toolchain Installer & Version Manager (Windows PowerShell)
+﻿# Kinet Toolchain Installer & Version Manager (Windows PowerShell)
 # Usage:
 #   irm https://raw.githubusercontent.com/ProGiple/Kinet/main/scripts/install.ps1 | iex
 #   .\scripts\install.ps1 [-Prefix "$env:USERPROFILE\.kinet"] [-Repo "ProGiple/Kinet"] [-Version "v1.7.0"] [-Source] [-NoPath] [-NoActivate] [-Yes] [-List] [-Use "1.7.0"] [-Uninstall ["1.7.0"]]
@@ -351,8 +351,20 @@ function Install-FromLocalRepo([string]$Root, [string]$VerName) {
     Write-Host "[kinet] Installed version '$VerName' -> $Dest"
 }
 
+function Detect-WindowsArch {
+    try {
+        $osArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLower()
+        if ($osArch -eq "arm64") { return "arm64" }
+        if ($osArch -eq "x64") { return "x64" }
+        if ($osArch -eq "x86") { return "x86" }
+    } catch {}
+    if ($env:PROCESSOR_ARCHITECTURE -match "ARM64") { return "arm64" }
+    if ([Environment]::Is64BitOperatingSystem) { return "x64" }
+    return "x86"
+}
+
 function Install-FromGitHub([string]$TargetRepo) {
-    $Arch = if ([Environment]::Is64BitOperatingSystem) { "x64" } else { "x86" }
+    $Arch = Detect-WindowsArch
     $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("kinet_install_" + [Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Force -Path $TmpDir | Out-Null
 

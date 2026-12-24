@@ -11,6 +11,13 @@
   #define OutputBaseName "kinet-windows-x64-setup"
 #endif
 
+#ifndef ArchAllowed
+  #define ArchAllowed "x64compatible"
+#endif
+#ifndef ArchMode
+  #define ArchMode "x64compatible"
+#endif
+
 [Setup]
 AppId=Kinet-{#MyAppVersion}
 AppName=Kinet {#MyAppVersion}
@@ -24,8 +31,8 @@ OutputBaseFilename={#OutputBaseName}
 Compression=lzma2
 SolidCompression=yes
 ChangesEnvironment=yes
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
+ArchitecturesAllowed={#ArchAllowed}
+ArchitecturesInstallIn64BitMode={#ArchMode}
 PrivilegesRequired=lowest
 
 [Tasks]

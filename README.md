@@ -55,7 +55,7 @@ cd Kinet/packaging/aur && makepkg -si
 *(When AUR registrations are open, `yay -S kinet` / `paru -S kinet` apply.)*
 
 **Prebuilt archive:**
-Download `kinet-<tag>-linux-x64.tar.gz` from [Releases](https://github.com/ProGiple/Kinet/releases), extract it, and add `bin/` to your `PATH`.
+Download `kinet-<tag>-linux-x64.tar.gz` or `kinet-<tag>-linux-arm64.tar.gz` from [Releases](https://github.com/ProGiple/Kinet/releases), extract it, and add `bin/` to your `PATH`.
 
 ### macOS (Apple Silicon / Intel)
 **One-line install (recommended):**
@@ -67,16 +67,16 @@ If no prebuilt archive matches your architecture, the script automatically clone
 **Prebuilt archive (Apple Silicon):**
 Download `kinet-<tag>-macos-arm64.tar.gz` from [Releases](https://github.com/ProGiple/Kinet/releases), extract it, and add `bin/` to your `PATH`.
 
-### Windows (x64)
+### Windows (x64 / ARM64)
 **One-line PowerShell install (recommended):**
 ```powershell
 irm https://raw.githubusercontent.com/ProGiple/Kinet/main/scripts/install.ps1 | iex
 ```
 
 **Setup installer:**
-Download `kinet-<tag>-windows-x64-setup.exe` from [Releases](https://github.com/ProGiple/Kinet/releases) and run the installer — it installs `kn.exe`, bundled runtime DLLs, `stdlib`, sets `KINET_STDLIB_DIR`, and updates `PATH` automatically.
+Download `kinet-<tag>-windows-x64-setup.exe` or `kinet-<tag>-windows-arm64-setup.exe` from [Releases](https://github.com/ProGiple/Kinet/releases) and run the installer — it installs `kn.exe`, bundled runtime DLLs, `stdlib`, sets `KINET_STDLIB_DIR`, and updates `PATH` automatically.
 
-A portable `kinet-<tag>-windows-x64.zip` is also available.
+Portable `kinet-<tag>-windows-x64.zip` and `kinet-<tag>-windows-arm64.zip` archives are also available.
 
 ### Interactive Setup Wizard & Multi-Version Support
 Both `scripts/install.sh` (Linux/macOS) and `scripts/install.ps1` (Windows) launch an interactive step-by-step wizard:
