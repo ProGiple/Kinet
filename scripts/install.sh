@@ -607,15 +607,29 @@ resolve_latest_tag() {
 }
 
 INSTALLED_VER=""
+TMPDIR_INSTALL=""
+cleanup_tmp() {
+  if [[ -n "${TMPDIR_INSTALL:-}" ]]; then
+    rm -rf "$TMPDIR_INSTALL"
+  fi
+}
+trap cleanup_tmp EXIT
+
+has_missing_shared_libs() {
+  local bin="$1"
+  if [[ "$(uname -s)" != "Linux" ]] || ! command -v ldd >/dev/null 2>&1; then
+    return 1
+  fi
+  ldd "$bin" 2>/dev/null | grep -q "not found"
+}
 
 install_from_github() {
   local repo="$1"
-  local os arch tag tmpdir asset url
+  local os arch tag asset url
   os="$(detect_os)"
   arch="$(detect_arch)"
 
-  tmpdir="$(mktemp -d)"
-  trap 'rm -rf "$tmpdir"' EXIT
+  TMPDIR_INSTALL="$(mktemp -d)"
 
   if [[ "$FORCE_SOURCE" -eq 0 ]] && command -v curl >/dev/null 2>&1; then
     tag="$KINET_VERSION"
@@ -633,12 +647,12 @@ install_from_github() {
     for url in "${candidates[@]}"; do
       asset="$(basename "$url")"
       echo "[kinet] Checking GitHub Release: $url"
-      if curl -fsSL "$url" -o "$tmpdir/$asset" 2>/dev/null; then
-        mkdir -p "$tmpdir/extract"
-        tar -xzf "$tmpdir/$asset" -C "$tmpdir/extract"
+      if curl -fsSL "$url" -o "$TMPDIR_INSTALL/$asset" 2>/dev/null; then
+        mkdir -p "$TMPDIR_INSTALL/extract"
+        tar -xzf "$TMPDIR_INSTALL/$asset" -C "$TMPDIR_INSTALL/extract"
 
         local found_kn
-        found_kn="$(find "$tmpdir/extract" -maxdepth 3 -type f -name kn | head -n 1 || true)"
+        found_kn="$(find "$TMPDIR_INSTALL/extract" -maxdepth 3 -type f -name kn | head -n 1 || true)"
         if [[ -z "$found_kn" ]]; then
           echo "[kinet] Error: 'kn' binary not found in release archive." >&2
           exit 1
@@ -651,12 +665,28 @@ install_from_github() {
         cp "$found_kn" "$dest/bin/kn"
         chmod +x "$dest/bin/kn"
 
+        local found_lib
+        found_lib="$(find "$TMPDIR_INSTALL/extract" -maxdepth 3 -type d -name lib | head -n 1 || true)"
+        if [[ -n "$found_lib" ]]; then
+          rm -rf "$dest/lib"
+          cp -R "$found_lib" "$dest/lib"
+        fi
+
         local found_stdlib
-        found_stdlib="$(find "$tmpdir/extract" -maxdepth 3 -type d -name stdlib | head -n 1 || true)"
+        found_stdlib="$(find "$TMPDIR_INSTALL/extract" -maxdepth 3 -type d -name stdlib | head -n 1 || true)"
         if [[ -n "$found_stdlib" ]]; then
           rm -rf "$dest/stdlib"
           cp -R "$found_stdlib" "$dest/stdlib"
         fi
+
+        if has_missing_shared_libs "$dest/bin/kn"; then
+          echo "[kinet] Warning: prebuilt binary is missing shared libraries on this system:"
+          ldd "$dest/bin/kn" 2>/dev/null | grep "not found" | sed 's/^/  /'
+          echo "[kinet] Falling back to building '${ver_name}' from source..."
+          rm -rf "$dest"
+          break
+        fi
+
         INSTALLED_VER="$ver_name"
         echo "[kinet] Installed prebuilt release '${ver_name}' -> $dest"
         return 0
@@ -671,9 +701,9 @@ install_from_github() {
     clone_args+=("--branch" "$KINET_VERSION")
     ver_name="$(normalize_ver "$KINET_VERSION")"
   fi
-  clone_args+=("https://github.com/${repo}.git" "$tmpdir/src")
+  clone_args+=("https://github.com/${repo}.git" "$TMPDIR_INSTALL/src")
   "${clone_args[@]}"
-  install_from_local_repo "$tmpdir/src" "$ver_name"
+  install_from_local_repo "$TMPDIR_INSTALL/src" "$ver_name"
 }
 
 if [[ "$IS_LOCAL_REPO" -eq 1 ]]; then

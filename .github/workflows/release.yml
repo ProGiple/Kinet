@@ -23,15 +23,22 @@ jobs:
 
       - name: Configure & Build
         run: |
-          cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake -S . -B build-release -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath,\$ORIGIN/../lib"
           cmake --build build-release --target kn -j
 
       - name: Package tarball
         run: |
           TAG="${GITHUB_REF_NAME:-v1.7.0}"
           PKG="kinet-${TAG}-linux-x64"
-          mkdir -p "dist/${PKG}/bin"
+          mkdir -p "dist/${PKG}/bin" "dist/${PKG}/lib"
           cp build-release/kn "dist/${PKG}/bin/kn"
+          # Bundle libsodium so prebuilt binary runs on distros with a different soname (e.g. Arch)
+          SODIUM_SO="$(ldd build-release/kn | awk '/libsodium\.so/ {print $3; exit}')"
+          if [ -n "$SODIUM_SO" ] && [ -f "$SODIUM_SO" ]; then
+            cp -L "$SODIUM_SO" "dist/${PKG}/lib/"
+          fi
           cp -r stdlib "dist/${PKG}/stdlib"
           cp LICENSE README.md "dist/${PKG}/"
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
