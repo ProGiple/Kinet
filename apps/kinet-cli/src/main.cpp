@@ -311,7 +311,7 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
         if (std::filesystem::exists("/proc/self/exe", exeEc)) {
             const auto sz = std::filesystem::file_size("/proc/self/exe", exeEc);
             const auto mt = std::filesystem::last_write_time("/proc/self/exe", exeEc).time_since_epoch().count();
-            fnv1a(h, std::to_string(sz) + ":" + std::to_string(mt));
+            fnv1a(h, std::to_string(static_cast<long long>(sz)) + ":" + std::to_string(static_cast<long long>(mt)));
         }
 
         std::vector<std::filesystem::path> hashFiles;
