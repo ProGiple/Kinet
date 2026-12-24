@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(kinet VERSION 1.7.0 LANGUAGES CXX)
+project(kinet VERSION 1.7.1 LANGUAGES CXX)
 
 find_package(Threads REQUIRED)
 

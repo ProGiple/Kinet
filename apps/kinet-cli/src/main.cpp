@@ -1207,21 +1207,278 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
 
 void printCliUsage(std::ostream& out) {
     out << "Kinet CLI v" << KINET_VERSION << "\n"
-        << "Commands:\n"
-        << "  kn init    [dir] [--force]          Scaffold props.kn, src/main.kn, AGENTS.md, .gitignore\n"
-        << "  kn run     <files...> [--vm|--jit|--aot] [--target T] [--entry C::m] [-q|--quiet] [--update] [--clean|--no-cache] [--debug] [--disasm]\n"
-        << "  kn build   <files...> [--aot|--emit-llvm] [--target T] [--sysroot P] [-o|--out path] [--update]\n"
-        << "  kn targets                          List supported cross-compilation targets\n"
-        << "  kn pack    [props.kn|dir] [-o out.kar] [--install] [--stdlib]\n"
-        << "  kn check   <files...> [--diag=compact|normal|learn] [--update] [--no-color]\n"
-        << "  kn install [props.kn|dir] [--update|-u] [-q|--quiet]\n"
-        << "  kn doc     [symbol_or_module]       Show stdlib API documentation\n"
-        << "  kn clean   [dir] [--all]            Remove build artifacts (and .kinet cache with --all)\n"
-        << "  kn bind    <header.hpp> [--lib lib.so] [--out-dir dir]\n"
-        << "  kn cpp     <dir|header> [--out-dir dir] [--name lib] [--ns ns] [--std c++20] [--no-build]\n"
-        << "  kn version                          Show version and backend info\n"
-        << "  kn help                             Show this help message\n"
-        << "  kn --explain <code>                 Explain a compiler diagnostic code (e.g. E1001)\n";
+        << "Usage:\n"
+        << "  kn <command> [arguments] [options]\n"
+        << "  kn help <command>\n"
+        << "  kn <command> --help | -h\n\n"
+        << "Project & Execution:\n"
+        << "  init       Scaffold a new Kinet project (props.kn, src/main.kn, AGENTS.md, .gitignore)\n"
+        << "  run        Run .kn source files, a .kbc bytecode file, or a .kar archive\n"
+        << "  build      Compile to .kbc bytecode, LLVM IR (.ll), or native AOT executable\n"
+        << "  check      Type-check and analyze Kinet source files without running\n"
+        << "  clean      Remove build artifacts (and optional .kinet cache)\n\n"
+        << "Packages & Toolchains:\n"
+        << "  install    Fetch and cache Git dependencies declared in props.kn\n"
+        << "  pack       Bundle a project (or stdlib) into a portable .kar archive\n"
+        << "  targets    List supported cross-compilation targets\n"
+        << "  target     Inspect, check, or set up a cross-compilation target\n\n"
+        << "FFI & Developer Tools:\n"
+        << "  bind       Generate C++/Kinet bindings from a C/C++ header file\n"
+        << "  cpp        Build a C++ native library and generate Kinet bindings\n"
+        << "  doc        Inspect stdlib API documentation for a module or symbol\n"
+        << "  lsp        Start the built-in Language Server Protocol server (stdio)\n"
+        << "  keywords   Print lexer keywords and primitive type names\n\n"
+        << "General:\n"
+        << "  version    Show Kinet version and backend information\n"
+        << "  help       Show general or per-command help (e.g. kn help run)\n"
+        << "  --explain  Explain a compiler diagnostic code (e.g. kn --explain E1001)\n\n"
+        << "Global Options:\n"
+        << "  --no-color   Disable ANSI colors in CLI output and diagnostics\n"
+        << "  -h, --help   Show help for the CLI or a specific command\n";
+}
+
+bool printCommandHelp(std::ostream& out, std::string_view topic) {
+    if (topic == "init") {
+        out << "kn init — Scaffold a new Kinet project\n\n"
+            << "Usage:\n"
+            << "  kn init [dir] [options]\n\n"
+            << "Arguments:\n"
+            << "  [dir]         Target directory to initialize (default: current directory)\n\n"
+            << "Options:\n"
+            << "  --force, -f   Overwrite existing scaffold files if present\n"
+            << "  --no-color    Disable colored output\n\n"
+            << "Creates:\n"
+            << "  props.kn, src/main.kn, AGENTS.md, .gitignore\n\n"
+            << "Examples:\n"
+            << "  kn init\n"
+            << "  kn init my-app\n"
+            << "  kn init my-app --force\n";
+        return true;
+    }
+    if (topic == "run") {
+        out << "kn run — Compile (with cache) and execute a Kinet program\n\n"
+            << "Usage:\n"
+            << "  kn run <file1.kn|app.kbc|app.kar> [file2.kn ...] [options]\n\n"
+            << "Arguments:\n"
+            << "  <files...>        One or more .kn source files, a .kbc bytecode file, or a .kar archive\n\n"
+            << "Execution Backend:\n"
+            << "  --vm              Execute on the Kinet bytecode VM (default)\n"
+            << "  --jit             Execute using the native x86-64 JIT engine\n"
+            << "  --aot             Compile via LLVM IR to a native executable and run it\n"
+            << "  --emit-llvm       Emit LLVM IR (.ll) without running\n"
+            << "  --target <T>      Cross-compilation target triple/short name (see `kn targets`)\n"
+            << "  --sysroot <P>     Custom sysroot path for cross-compilation\n\n"
+            << "Options:\n"
+            << "  --entry <C::m>    Explicit entry point (default: auto-detect main)\n"
+            << "  --clean, --no-cache  Bypass and rebuild the cached .kbc bytecode\n"
+            << "  --update, -u      Force-update cached remote Git dependencies before running\n"
+            << "  --diag=compact|normal|learn  Select diagnostic formatting style\n"
+            << "  --debug           Print debug information during compilation/execution\n"
+            << "  --disasm          Print compiled bytecode disassembly\n"
+            << "  -q, --quiet       Suppress informational messages\n"
+            << "  --no-color        Disable colored output\n\n"
+            << "Examples:\n"
+            << "  kn run src/main.kn\n"
+            << "  kn run src/main.kn --jit\n"
+            << "  kn run src/main.kn --aot --entry App::main\n"
+            << "  kn run src/main.kn --clean --debug\n";
+        return true;
+    }
+    if (topic == "build") {
+        out << "kn build — Compile Kinet sources to bytecode, LLVM IR, or native binary\n\n"
+            << "Usage:\n"
+            << "  kn build <file1.kn> [file2.kn ...] [options]\n\n"
+            << "Arguments:\n"
+            << "  <files...>        One or more .kn source files to compile\n\n"
+            << "Options:\n"
+            << "  --vm              Emit .kbc bytecode (default)\n"
+            << "  --jit             Use JIT compilation target mode\n"
+            << "  --aot             Compile via LLVM IR to a standalone native executable\n"
+            << "  --emit-llvm       Write LLVM IR (.ll) text output instead of linking\n"
+            << "  --target <T>      Target platform (e.g. linux-x64, windows-x64; see `kn targets`)\n"
+            << "  --sysroot <P>     Custom sysroot path for cross-compilation\n"
+            << "  -o, --out <path>  Output file path\n"
+            << "  --entry <C::m>    Explicit entry point (default: auto-detect main)\n"
+            << "  --update, -u      Force-update cached remote Git dependencies before building\n"
+            << "  --diag=compact|normal|learn  Select diagnostic formatting style\n"
+            << "  --debug           Print debug compilation details\n"
+            << "  --disasm          Print compiled bytecode disassembly\n"
+            << "  -q, --quiet       Suppress informational messages\n"
+            << "  --no-color        Disable colored output\n\n"
+            << "Examples:\n"
+            << "  kn build src/main.kn -o build/app.kbc\n"
+            << "  kn build src/main.kn --aot -o build/app\n"
+            << "  kn build src/main.kn --emit-llvm -o build/app.ll\n";
+        return true;
+    }
+    if (topic == "check") {
+        out << "kn check — Parse and type-check Kinet files without executing\n\n"
+            << "Usage:\n"
+            << "  kn check <file1.kn> [file2.kn ...] [options]\n\n"
+            << "Options:\n"
+            << "  --diag=compact|normal|learn  Diagnostic verbosity style\n"
+            << "  --update, -u      Force-update cached remote Git dependencies before checking\n"
+            << "  --debug           Print extra semantic analysis details\n"
+            << "  -q, --quiet       Suppress informational messages\n"
+            << "  --no-color        Disable colored output\n\n"
+            << "Examples:\n"
+            << "  kn check src/main.kn\n"
+            << "  kn check src/main.kn --diag=learn\n";
+        return true;
+    }
+    if (topic == "install") {
+        out << "kn install — Fetch and cache Git dependencies declared in props.kn\n\n"
+            << "Usage:\n"
+            << "  kn install [props.kn|dir] [options]\n\n"
+            << "Arguments:\n"
+            << "  [props.kn|dir]    Project directory or path to props.kn (default: current directory)\n\n"
+            << "Options:\n"
+            << "  --update, -u      Force-update already-cached remote Git repositories\n"
+            << "  -q, --quiet       Suppress progress messages\n"
+            << "  --no-color        Disable colored output\n\n"
+            << "Notes:\n"
+            << "  - Reads plugins, depends, shade, compileOnly, runtimeOnly, and testDepends.\n"
+            << "  - Caches packages under ~/.kinet/repo/ (override with KINET_REPO_DIR).\n"
+            << "  - Trusted prefixes (ProGiple/* and trusted.txt) resolve without prop repositories.\n"
+            << "  - Other remote Git repos must be listed in `prop repositories` in props.kn.\n"
+            << "  - Set KINET_OFFLINE=1 to skip refreshing trusted.txt over the network.\n\n"
+            << "Examples:\n"
+            << "  kn install\n"
+            << "  kn install ./my-app --update\n";
+        return true;
+    }
+    if (topic == "pack") {
+        out << "kn pack — Bundle a Kinet project (or stdlib) into a portable .kar archive\n\n"
+            << "Usage:\n"
+            << "  kn pack [props.kn|dir] [options]\n\n"
+            << "Arguments:\n"
+            << "  [props.kn|dir]    Project directory or path to props.kn (default: current directory)\n\n"
+            << "Options:\n"
+            << "  -o, --out <path>  Output .kar archive path\n"
+            << "  --install         Also install the built .kar into ~/.kinet/repo/<name>/<ver>/\n"
+            << "  --stdlib          Pack the Kinet standard library into ~/.kinet/lib/kinet-std.kar\n"
+            << "  -q, --quiet       Suppress progress messages\n"
+            << "  --no-color        Disable colored output\n\n"
+            << "Examples:\n"
+            << "  kn pack\n"
+            << "  kn pack --install\n"
+            << "  kn pack -o dist/my-lib-1.0.0.kar\n"
+            << "  kn pack --stdlib\n";
+        return true;
+    }
+    if (topic == "targets" || topic == "target") {
+        out << "kn target(s) — List, check, or set up cross-compilation targets\n\n"
+            << "Usage:\n"
+            << "  kn targets\n"
+            << "  kn target list\n"
+            << "  kn target check <target> [--sysroot P]\n"
+            << "  kn target setup <target> [--sysroot P] [--force|-f]\n\n"
+            << "Subcommands:\n"
+            << "  list              Show all built-in targets and toolchain/runtime status\n"
+            << "  check <target>    Verify whether a target's compiler and runtime are ready\n"
+            << "  setup <target>    Build/install the runtime support for a target\n\n"
+            << "Options:\n"
+            << "  --sysroot <P>     Custom sysroot path for the target\n"
+            << "  --force, -f       Rebuild/reinstall target runtime even if already present\n\n"
+            << "Examples:\n"
+            << "  kn targets\n"
+            << "  kn target check linux-arm64\n"
+            << "  kn target setup windows-x64 --force\n";
+        return true;
+    }
+    if (topic == "clean") {
+        out << "kn clean — Remove build artifacts and cached bytecode\n\n"
+            << "Usage:\n"
+            << "  kn clean [dir] [options]\n\n"
+            << "Arguments:\n"
+            << "  [dir]        Project directory (default: current directory)\n\n"
+            << "Options:\n"
+            << "  --all, -a    Also remove local .kinet cache inside the project directory\n"
+            << "  --no-color   Disable colored output\n\n"
+            << "Examples:\n"
+            << "  kn clean\n"
+            << "  kn clean --all\n";
+        return true;
+    }
+    if (topic == "doc") {
+        out << "kn doc — Show stdlib API documentation\n\n"
+            << "Usage:\n"
+            << "  kn doc [symbol_or_module]\n\n"
+            << "Arguments:\n"
+            << "  [symbol_or_module]  Module name, class, or symbol (e.g. Console, Math, File)\n\n"
+            << "Examples:\n"
+            << "  kn doc\n"
+            << "  kn doc Console\n"
+            << "  kn doc kinet.util.Math\n";
+        return true;
+    }
+    if (topic == "bind") {
+        out << "kn bind — Generate Kinet bindings for a C/C++ header\n\n"
+            << "Usage:\n"
+            << "  kn bind <header.hpp> [options]\n\n"
+            << "Arguments:\n"
+            << "  <header.hpp>      Path to the C or C++ header file\n\n"
+            << "Options:\n"
+            << "  --lib <name>      Shared library name to bind against (e.g. libfoo.so)\n"
+            << "  --out-dir <dir>   Output directory for generated binding files\n\n"
+            << "Examples:\n"
+            << "  kn bind include/mylib.hpp --lib libmylib.so --out-dir bindings\n";
+        return true;
+    }
+    if (topic == "cpp") {
+        out << "kn cpp — Compile a C++ library and generate Kinet bindings\n\n"
+            << "Usage:\n"
+            << "  kn cpp <dir|header> [options]\n\n"
+            << "Arguments:\n"
+            << "  <dir|header>      Source directory or header file\n\n"
+            << "Options:\n"
+            << "  --out-dir <dir>   Output directory for build and generated bindings\n"
+            << "  --name <lib>      Output shared library base name\n"
+            << "  --ns <ns>         Target Kinet namespace for generated bindings\n"
+            << "  --std <std>       C++ standard version (default: c++20)\n"
+            << "  --no-build        Generate bindings without compiling the C++ library\n\n"
+            << "Examples:\n"
+            << "  kn cpp native/ --name mylib --ns app.native --std c++20\n"
+            << "  kn cpp native/api.hpp --no-build --out-dir src/gen\n";
+        return true;
+    }
+    if (topic == "lsp") {
+        out << "kn lsp — Start the built-in Kinet Language Server Protocol server\n\n"
+            << "Usage:\n"
+            << "  kn lsp\n\n"
+            << "Communicates over stdio using JSON-RPC 2.0 (used by VS Code and editors).\n";
+        return true;
+    }
+    if (topic == "keywords") {
+        out << "kn keywords — Print all Kinet lexer keywords and primitive types\n\n"
+            << "Usage:\n"
+            << "  kn keywords\n";
+        return true;
+    }
+    if (topic == "version") {
+        out << "kn version — Show Kinet CLI version and enabled backends\n\n"
+            << "Usage:\n"
+            << "  kn version\n"
+            << "  kn --version | -v\n";
+        return true;
+    }
+    if (topic == "explain" || topic == "--explain") {
+        out << "kn --explain — Explain a compiler diagnostic code\n\n"
+            << "Usage:\n"
+            << "  kn --explain <code>\n\n"
+            << "Examples:\n"
+            << "  kn --explain E1001\n";
+        return true;
+    }
+    if (topic == "help") {
+        out << "kn help — Display help for Kinet CLI commands\n\n"
+            << "Usage:\n"
+            << "  kn help\n"
+            << "  kn help <command>\n"
+            << "  kn <command> --help\n";
+        return true;
+    }
+    return false;
 }
 
 } // namespace
@@ -1884,7 +2141,7 @@ static int runLspServer(const std::vector<LoadedUnit>& coreUnits) {
         if (method == "initialize") {
             const std::string resp = "{\"jsonrpc\":\"2.0\",\"id\":" + (idStr.empty() ? "null" : idStr) +
                 ",\"result\":{\"capabilities\":{\"textDocumentSync\":1},"
-                "\"serverInfo\":{\"name\":\"kinet-lsp\",\"version\":\"1.7.0\"}}}";
+                "\"serverInfo\":{\"name\":\"kinet-lsp\",\"version\":\"1.7.1\"}}}";
             lspSendMessage(resp);
         } else if (method == "shutdown") {
             shutdownRequested = true;
@@ -1927,6 +2184,33 @@ int main(int argc, char** argv) {
     bool useColor = true;
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--no-color") useColor = false;
+    }
+
+    if (argc >= 2) {
+        const std::string_view firstArg = argv[1];
+        if (firstArg == "help" || firstArg == "--help" || firstArg == "-h") {
+            if (argc >= 3 && firstArg == "help") {
+                if (!printCommandHelp(std::cout, argv[2])) {
+                    std::cerr << "Unknown help topic: '" << argv[2] << "'\n\n";
+                    printCliUsage(std::cerr);
+                    return EXIT_FAILURE;
+                }
+                return EXIT_SUCCESS;
+            }
+            printCliUsage(std::cout);
+            return EXIT_SUCCESS;
+        }
+        // Support `kn <command> --help` / `-h` for every subcommand
+        for (int i = 2; i < argc; ++i) {
+            const std::string_view a = argv[i];
+            if (a == "--help" || a == "-h") {
+                if (printCommandHelp(std::cout, firstArg)) {
+                    return EXIT_SUCCESS;
+                }
+                printCliUsage(std::cout);
+                return EXIT_SUCCESS;
+            }
+        }
     }
 
     if (argc >= 3 && std::string_view(argv[1]) == "--explain") {

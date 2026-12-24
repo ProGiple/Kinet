@@ -1,4 +1,4 @@
-﻿# Kinet Toolchain Installer & Version Manager (Windows PowerShell)
+# Kinet Toolchain Installer & Version Manager (Windows PowerShell)
 # Usage:
 #   irm https://raw.githubusercontent.com/ProGiple/Kinet/main/scripts/install.ps1 | iex
 #   .\scripts\install.ps1 [-Prefix "$env:USERPROFILE\.kinet"] [-Repo "ProGiple/Kinet"] [-Version "v1.7.0"] [-Source] [-NoPath] [-NoActivate] [-Yes] [-List] [-Use "1.7.0"] [-Uninstall ["1.7.0"]]
@@ -218,6 +218,151 @@ function Select-Menu([string]$Title, [string[]]$Items) {
     }
 }
 
+function Select-MultiMenu([string]$Title, [string[]]$Labels) {
+    $Count = $Labels.Count
+    $Checked = New-Object bool[] $Count
+    $Window = 7
+    $Selected = 0
+    $Offset = 0
+    $StartTop = [Console]::CursorTop
+    $CursorWasVisible = $true
+    try { $CursorWasVisible = [Console]::CursorVisible; [Console]::CursorVisible = $false } catch {}
+
+    try {
+        while ($true) {
+            try { [Console]::SetCursorPosition(0, $StartTop) } catch {}
+            Write-Host ($Title + " " * 20) -ForegroundColor White
+
+            if ($Offset -gt 0) {
+                Write-Host ("  ↑ $Offset more above" + " " * 30) -ForegroundColor DarkGray
+            } else {
+                Write-Host (" " * 50)
+            }
+
+            $End = [Math]::Min($Offset + $Window, $Count)
+            for ($i = $Offset; $i -lt $End; $i++) {
+                $Mark = if ($Checked[$i]) { "[x]" } else { "[ ]" }
+                $Line = "$Mark $($Labels[$i])"
+                if ($i -eq $Selected) {
+                    Write-Host ("  > $Line" + " " * 20) -ForegroundColor Cyan
+                } else {
+                    Write-Host ("    $Line" + " " * 20)
+                }
+            }
+
+            $Below = $Count - $End
+            if ($Below -gt 0) {
+                Write-Host ("  ↓ $Below more below" + " " * 30) -ForegroundColor DarkGray
+            } else {
+                Write-Host (" " * 50)
+            }
+
+            Write-Host "(↑/↓ move, Space toggle, a toggle all, Enter confirm, q cancel)" -ForegroundColor DarkGray
+
+            $Key = [Console]::ReadKey($true)
+            switch ($Key.Key) {
+                "UpArrow" {
+                    if ($Selected -gt 0) {
+                        $Selected--
+                        if ($Selected -lt $Offset) { $Offset = $Selected }
+                    }
+                }
+                "DownArrow" {
+                    if ($Selected -lt ($Count - 1)) {
+                        $Selected++
+                        if ($Selected -ge ($Offset + $Window)) { $Offset = $Selected - $Window + 1 }
+                    }
+                }
+                "K" {
+                    if ($Selected -gt 0) {
+                        $Selected--
+                        if ($Selected -lt $Offset) { $Offset = $Selected }
+                    }
+                }
+                "J" {
+                    if ($Selected -lt ($Count - 1)) {
+                        $Selected++
+                        if ($Selected -ge ($Offset + $Window)) { $Offset = $Selected - $Window + 1 }
+                    }
+                }
+                "Spacebar" {
+                    $Checked[$Selected] = -not $Checked[$Selected]
+                }
+                "A" {
+                    $AnyUnchecked = $Checked -contains $false
+                    for ($i = 0; $i -lt $Count; $i++) { $Checked[$i] = $AnyUnchecked }
+                }
+                "Enter" {
+                    $Out = @()
+                    for ($i = 0; $i -lt $Count; $i++) {
+                        if ($Checked[$i]) { $Out += $i }
+                    }
+                    return $Out
+                }
+                "Q" {
+                    Write-Host "[kinet] Cancelled."
+                    exit 0
+                }
+            }
+        }
+    } finally {
+        try { [Console]::CursorVisible = $CursorWasVisible } catch {}
+    }
+}
+
+$script:VersionsToRemove = @()
+
+function Get-ExistingVersions {
+    $Vers = New-Object System.Collections.Generic.List[string]
+    $Labels = New-Object System.Collections.Generic.List[string]
+    $Active = ""
+    if (Test-Path $CurrentLink) {
+        $item = Get-Item $CurrentLink -Force
+        if ($item.Target) {
+            $Active = Split-Path -Leaf ($item.Target | Select-Object -First 1)
+        }
+    }
+    if (Test-Path $VersionsRoot) {
+        foreach ($d in (Get-ChildItem -Path $VersionsRoot -Directory | Sort-Object Name)) {
+            $Vers.Add($d.Name)
+            if ($d.Name -eq $Active) { $Labels.Add("$($d.Name) (active)") } else { $Labels.Add($d.Name) }
+        }
+    }
+    $LegacyBin = Join-Path $Prefix "bin\kn.exe"
+    if (Test-Path $LegacyBin) {
+        $Vers.Add("__legacy__")
+        $Labels.Add("Legacy install ($LegacyBin)")
+    }
+    return @{ Vers = $Vers.ToArray(); Labels = $Labels.ToArray() }
+}
+
+function Remove-SelectedVersions {
+    if ($script:VersionsToRemove.Count -eq 0) { return }
+    $Active = ""
+    if (Test-Path $CurrentLink) {
+        $item = Get-Item $CurrentLink -Force
+        if ($item.Target) {
+            $Active = Split-Path -Leaf ($item.Target | Select-Object -First 1)
+        }
+    }
+    foreach ($v in $script:VersionsToRemove) {
+        if ($v -eq "__legacy__") {
+            foreach ($lp in @((Join-Path $Prefix "bin\kn.exe"), (Join-Path $Prefix "stdlib"))) {
+                if (Test-Path $lp) { Remove-Item $lp -Recurse -Force }
+            }
+            Write-Host "[kinet] Removed legacy install from $Prefix"
+        } else {
+            $Target = Join-Path $VersionsRoot $v
+            if (Test-Path $Target) { Remove-Item $Target -Recurse -Force }
+            Write-Host "[kinet] Removed version '$v' from $VersionsRoot"
+            if ($v -eq $Active -and (Test-Path $CurrentLink)) {
+                (Get-Item $CurrentLink -Force).Delete()
+                $Active = ""
+            }
+        }
+    }
+}
+
 function Prompt-YesNo([string]$Prompt, [bool]$DefaultYes) {
     $Hint = if ($DefaultYes) { "Y/n" } else { "y/N" }
     $Ans = Read-Host "$Prompt [$Hint]"
@@ -281,6 +426,32 @@ if ($IsInteractive -and (-not $VersionExplicit -or -not $PrefixExplicit)) {
         Write-Host ""
     }
 
+    # Optional step: detect existing Kinet installations and offer cleanup
+    $Existing = Get-ExistingVersions
+    if ($Existing.Vers.Count -gt 0) {
+        $CleanupOpts = @(
+            "Keep existing versions (do nothing)",
+            "Remove all existing versions ($($Existing.Vers.Count) found)",
+            "Select specific versions to uninstall"
+        )
+        $CleanupPick = Select-Menu "Existing Kinet detected in $Prefix. Clean up?" $CleanupOpts
+        Write-Host "Cleanup: $($CleanupOpts[$CleanupPick])" -ForegroundColor Green
+        if ($CleanupPick -eq 1) {
+            $script:VersionsToRemove = $Existing.Vers
+        } elseif ($CleanupPick -eq 2) {
+            Write-Host ""
+            $Indices = @(Select-MultiMenu "Select versions to uninstall:" $Existing.Labels)
+            $script:VersionsToRemove = @($Indices | ForEach-Object { $Existing.Vers[$_] })
+            if ($script:VersionsToRemove.Count -gt 0) {
+                $DisplayRem = ($script:VersionsToRemove | ForEach-Object { if ($_ -eq "__legacy__") { "legacy" } else { $_ } }) -join ", "
+                Write-Host "Will remove: $DisplayRem" -ForegroundColor Yellow
+            } else {
+                Write-Host "No versions selected for removal." -ForegroundColor DarkGray
+            }
+        }
+        Write-Host ""
+    }
+
     if (-not $NoPath.IsPresent) {
         $Activate = Prompt-YesNo "Step 3/4: Set this version as active ('current')?" $true
         if ($Activate) {
@@ -295,6 +466,10 @@ if ($IsInteractive -and (-not $VersionExplicit -or -not $PrefixExplicit)) {
     Write-Host "Step 4/4: Ready to install" -ForegroundColor White
     Write-Host "  Version:      $VerLabel"
     Write-Host "  Base dir:     $Prefix"
+    if ($script:VersionsToRemove.Count -gt 0) {
+        $DisplayRem = ($script:VersionsToRemove | ForEach-Object { if ($_ -eq "__legacy__") { "legacy" } else { $_ } }) -join ", "
+        Write-Host "  Will remove:  $DisplayRem"
+    }
     Write-Host "  Set active:   $(if ($Activate) { 'yes' } else { 'no' })"
     Write-Host "  Update PATH:  $(if ($UpdatePath) { 'yes' } else { 'no' })"
     Write-Host ""
@@ -303,6 +478,7 @@ if ($IsInteractive -and (-not $VersionExplicit -or -not $PrefixExplicit)) {
         return
     }
     Write-Host ""
+    Remove-SelectedVersions
 }
 
 $script:InstalledVer = ""

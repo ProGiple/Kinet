@@ -1,6 +1,6 @@
 # Maintainer: progiple <progiple@users.noreply.github.com>
 pkgname=kinet
-pkgver=1.7.0
+pkgver=1.7.1
 pkgrel=1
 pkgdesc="Modern statically typed programming language with flow calls, tri-color memory, packed frames, and VM/JIT/AOT backends"
 arch=('x86_64')

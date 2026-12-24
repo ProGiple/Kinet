@@ -412,6 +412,192 @@ select_menu() {
   done
 }
 
+# Interactive multi-select checkbox menu reading from /dev/tty
+# Uses global EXISTING_LABELS / EXISTING_VERS arrays and fills VERSIONS_TO_REMOVE
+select_multi_menu() {
+  local title="$1"
+  local count="${#EXISTING_VERS[@]}"
+  local checked=()
+  local i
+  for ((i = 0; i < count; i++)); do
+    checked+=("0")
+  done
+  local window=7
+  local selected=0
+  local offset=0
+  local rendered_lines=0
+
+  cleanup_cursor_multi() {
+    printf '\033[?25h' >/dev/tty 2>/dev/null || true
+  }
+  trap cleanup_cursor_multi RETURN INT TERM
+
+  printf '\033[?25l' >/dev/tty
+
+  while true; do
+    if [[ "$rendered_lines" -gt 0 ]]; then
+      printf '\033[%dA' "$rendered_lines" >/dev/tty
+    fi
+    rendered_lines=0
+
+    printf '\r\033[K%s%s%s\n' "$C_BOLD" "$title" "$C_RESET" >/dev/tty
+    rendered_lines=$((rendered_lines + 1))
+
+    if [[ "$offset" -gt 0 ]]; then
+      printf '\r\033[K  %s↑ %d more above%s\n' "$C_DIM" "$offset" "$C_RESET" >/dev/tty
+    else
+      printf '\r\033[K\n' >/dev/tty
+    fi
+    rendered_lines=$((rendered_lines + 1))
+
+    local end=$((offset + window))
+    if [[ "$end" -gt "$count" ]]; then end="$count"; fi
+    for ((i = offset; i < end; i++)); do
+      local mark="[ ]"
+      if [[ "${checked[$i]}" -eq 1 ]]; then mark="${C_YELLOW}[x]${C_RESET}"; fi
+      if [[ "$i" -eq "$selected" ]]; then
+        printf '\r\033[K  %s❯%s %s %s%s%s\n' "$C_CYAN$C_BOLD" "$C_RESET" "$mark" "$C_CYAN$C_BOLD" "${EXISTING_LABELS[$i]}" "$C_RESET" >/dev/tty
+      else
+        printf '\r\033[K    %s %s\n' "$mark" "${EXISTING_LABELS[$i]}" >/dev/tty
+      fi
+      rendered_lines=$((rendered_lines + 1))
+    done
+
+    local below=$((count - end))
+    if [[ "$below" -gt 0 ]]; then
+      printf '\r\033[K  %s↓ %d more below%s\n' "$C_DIM" "$below" "$C_RESET" >/dev/tty
+    else
+      printf '\r\033[K\n' >/dev/tty
+    fi
+    rendered_lines=$((rendered_lines + 1))
+
+    printf '\r\033[K%s(↑/↓ move, Space toggle, a toggle all, Enter confirm, q cancel)%s\n' "$C_DIM" "$C_RESET" >/dev/tty
+    rendered_lines=$((rendered_lines + 1))
+
+    local key rest
+    IFS= read -rsn1 key </dev/tty || key=""
+    case "$key" in
+      $'\x1b')
+        IFS= read -rsn2 -t 0.1 rest </dev/tty || rest=""
+        case "$rest" in
+          "[A"|"OA")
+            if [[ "$selected" -gt 0 ]]; then
+              selected=$((selected - 1))
+              if [[ "$selected" -lt "$offset" ]]; then offset="$selected"; fi
+            fi
+            ;;
+          "[B"|"OB")
+            if [[ "$selected" -lt $((count - 1)) ]]; then
+              selected=$((selected + 1))
+              if [[ "$selected" -ge $((offset + window)) ]]; then
+                offset=$((selected - window + 1))
+              fi
+            fi
+            ;;
+        esac
+        ;;
+      k|K)
+        if [[ "$selected" -gt 0 ]]; then
+          selected=$((selected - 1))
+          if [[ "$selected" -lt "$offset" ]]; then offset="$selected"; fi
+        fi
+        ;;
+      j|J)
+        if [[ "$selected" -lt $((count - 1)) ]]; then
+          selected=$((selected + 1))
+          if [[ "$selected" -ge $((offset + window)) ]]; then
+            offset=$((selected - window + 1))
+          fi
+        fi
+        ;;
+      " ")
+        if [[ "${checked[$selected]}" -eq 1 ]]; then
+          checked[$selected]="0"
+        else
+          checked[$selected]="1"
+        fi
+        ;;
+      a|A)
+        local any_unchecked=0
+        for ((i = 0; i < count; i++)); do
+          if [[ "${checked[$i]}" -eq 0 ]]; then any_unchecked=1; break; fi
+        done
+        for ((i = 0; i < count; i++)); do
+          checked[$i]="$any_unchecked"
+        done
+        ;;
+      ""|$'\n'|$'\r')
+        VERSIONS_TO_REMOVE=()
+        for ((i = 0; i < count; i++)); do
+          if [[ "${checked[$i]}" -eq 1 ]]; then
+            VERSIONS_TO_REMOVE+=("${EXISTING_VERS[$i]}")
+          fi
+        done
+        return 0
+        ;;
+      q|Q)
+        echo "" >/dev/tty
+        echo "[kinet] Cancelled." >/dev/tty
+        exit 0
+        ;;
+    esac
+  done
+}
+
+EXISTING_VERS=()
+EXISTING_LABELS=()
+VERSIONS_TO_REMOVE=()
+
+detect_existing_versions() {
+  EXISTING_VERS=()
+  EXISTING_LABELS=()
+  local active=""
+  if [[ -L "$KINET_HOME/current" ]]; then
+    active="$(basename "$(readlink "$KINET_HOME/current")")"
+  fi
+  if [[ -d "$KINET_HOME/versions" ]]; then
+    local d name
+    for d in "$KINET_HOME/versions"/*; do
+      [[ -d "$d" ]] || continue
+      name="$(basename "$d")"
+      EXISTING_VERS+=("$name")
+      if [[ "$name" == "$active" ]]; then
+        EXISTING_LABELS+=("$name (active)")
+      else
+        EXISTING_LABELS+=("$name")
+      fi
+    done
+  fi
+  if [[ -f "$KINET_HOME/bin/kn" || -L "$KINET_HOME/bin/kn" ]]; then
+    EXISTING_VERS+=("__legacy__")
+    EXISTING_LABELS+=("Legacy install ($KINET_HOME/bin/kn)")
+  fi
+}
+
+remove_selected_versions() {
+  if [[ "${#VERSIONS_TO_REMOVE[@]}" -eq 0 ]]; then
+    return 0
+  fi
+  local active=""
+  if [[ -L "$KINET_HOME/current" ]]; then
+    active="$(basename "$(readlink "$KINET_HOME/current")")"
+  fi
+  local v
+  for v in "${VERSIONS_TO_REMOVE[@]}"; do
+    if [[ "$v" == "__legacy__" ]]; then
+      rm -rf "$KINET_HOME/bin/kn" "$KINET_HOME/stdlib"
+      echo "[kinet] Removed legacy install from $KINET_HOME"
+    else
+      rm -rf "$KINET_HOME/versions/$v"
+      echo "[kinet] Removed version '$v' from $KINET_HOME/versions"
+      if [[ "$v" == "$active" ]]; then
+        rm -f "$KINET_HOME/current"
+        active=""
+      fi
+    fi
+  done
+}
+
 prompt_line() {
   local prompt="$1"
   local default_val="$2"
@@ -508,6 +694,34 @@ run_wizard() {
     echo "" >/dev/tty
   fi
 
+  # Optional step: detect existing Kinet installations and offer cleanup
+  detect_existing_versions
+  if [[ "${#EXISTING_VERS[@]}" -gt 0 ]]; then
+    local cleanup_pick=0
+    local cleanup_opts=(
+      "Keep existing versions (do nothing)"
+      "Remove all existing versions (${#EXISTING_VERS[@]} found)"
+      "Select specific versions to uninstall"
+    )
+    select_menu "Existing Kinet detected in $KINET_HOME. Clean up?" cleanup_pick "${cleanup_opts[@]}"
+    echo "${C_GREEN}Cleanup:${C_RESET} ${cleanup_opts[$cleanup_pick]}" >/dev/tty
+    case "$cleanup_pick" in
+      1)
+        VERSIONS_TO_REMOVE=("${EXISTING_VERS[@]}")
+        ;;
+      2)
+        echo "" >/dev/tty
+        select_multi_menu "Select versions to uninstall:"
+        if [[ "${#VERSIONS_TO_REMOVE[@]}" -gt 0 ]]; then
+          echo "${C_YELLOW}Will remove:${C_RESET} ${VERSIONS_TO_REMOVE[*]/__legacy__/legacy}" >/dev/tty
+        else
+          echo "${C_DIM}No versions selected for removal.${C_RESET}" >/dev/tty
+        fi
+        ;;
+    esac
+    echo "" >/dev/tty
+  fi
+
   # Step 3: Active version & PATH options
   if [[ "$NO_PATH_EXPLICIT" -eq 0 ]]; then
     if prompt_yes_no "${C_BOLD}Step 3/4: Set this version as active ('current')?${C_RESET}" 1; then
@@ -542,6 +756,9 @@ run_wizard() {
   echo "${C_BOLD}Step 4/4: Ready to install${C_RESET}" >/dev/tty
   echo "  Version:      $ver_label" >/dev/tty
   echo "  Base dir:     $KINET_HOME" >/dev/tty
+  if [[ "${#VERSIONS_TO_REMOVE[@]}" -gt 0 ]]; then
+    echo "  Will remove:  ${VERSIONS_TO_REMOVE[*]/__legacy__/legacy}" >/dev/tty
+  fi
   echo "  Set active:   $([[ "$ACTIVATE" -eq 1 ]] && echo "yes" || echo "no")" >/dev/tty
   echo "  Update PATH:  $([[ "$MODIFY_PATH" -eq 1 ]] && echo "yes" || echo "no")" >/dev/tty
   echo "" >/dev/tty
@@ -550,6 +767,7 @@ run_wizard() {
     exit 0
   fi
   echo "" >/dev/tty
+  remove_selected_versions
 }
 
 if has_tty && [[ "$VERSION_EXPLICIT" -eq 0 || "$PREFIX_EXPLICIT" -eq 0 ]]; then

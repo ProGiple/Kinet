@@ -2,7 +2,7 @@
 
 A statically typed programming language with flow-call syntax (`<-`), tri-color memory management (`safe`, `scoped`, `manual`, `arena`), bit-packed frames (`*packed`, `bit[N]`, `sbit[N]`), and three execution backends (**VM**, **JIT**, and **LLVM AOT**).
 
-> **Version:** `1.7.0` · **Docs:** Official documentation coming soon (see [Specification.md](Specification.md) in the meantime).
+> **Version:** `1.7.1` · **Docs:** Official documentation coming soon (see [Specification.md](Specification.md) in the meantime).
 
 ## Quick Example
 
@@ -91,7 +91,7 @@ Each version is stored side-by-side in `<KINET_HOME>/versions/<version>/` (simil
 - List installed versions: `--list` / `-List`
 - Switch active version: `--use <ver>` / `-Use <ver>`
 - Custom prefix: `--prefix <dir>` / `-Prefix <dir>` (default: `~/.kinet`)
-- Specific tag: `--version v1.7.0` / `-Version v1.7.0`
+- Specific tag: `--version v1.7.1` / `-Version v1.7.1`
 - Force source build: `--source` / `-Source`
 - Keep previous active version: `--no-activate` / `-NoActivate`
 - Skip interactive wizard: `--yes` / `-Yes`
