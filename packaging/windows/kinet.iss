@@ -41,7 +41,7 @@ Source: "{#SourceDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 [Registry]
 Root: HKCU; Subkey: "Environment"; ValueType: string; ValueName: "KINET_HOME"; ValueData: "{code:GetBaseDir}"; Tasks: setactive
 Root: HKCU; Subkey: "Environment"; ValueType: string; ValueName: "KINET_STDLIB_DIR"; ValueData: "{code:GetActiveStdlibDir}"; Tasks: setactive
-Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{code:GetActiveBinDir}"; Check: NeedsAddPath(GetActiveBinDir('')); Tasks: addpath
+Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{code:GetActiveBinDir}"; Check: NeedsAddActivePath; Tasks: addpath
 
 [Code]
 function GetBaseDir(Param: string): string;
@@ -79,6 +79,11 @@ begin
     exit;
   end;
   Result := Pos(';' + Param + ';', ';' + OrigPath + ';') = 0;
+end;
+
+function NeedsAddActivePath(): boolean;
+begin
+  Result := NeedsAddPath(GetActiveBinDir(''));
 end;
 
 procedure UpdateCurrentJunction();
